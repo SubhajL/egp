@@ -9,9 +9,16 @@ from typing import TYPE_CHECKING
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
 from egp_api.services.entitlement_service import TenantEntitlementService
-from egp_shared_types.enums import ArtifactBucket, ClosedReason, NotificationType, ProjectState
+from egp_shared_types.enums import (
+    ArtifactBucket,
+    CaptureCompletionStatus,
+    ClosedReason,
+    NotificationType,
+    ProjectState,
+)
 
 if TYPE_CHECKING:
+    from egp_db.repositories.capture_completion_repo import SqlCaptureCompletionRepository
     from egp_db.repositories.document_repo import SqlDocumentRepository
     from egp_db.repositories.project_repo import ProjectDetail, ProjectRecord, SqlProjectRepository
     from egp_notifications.dispatcher import NotificationDispatcher
@@ -77,14 +84,27 @@ def _derive_artifact_bucket(
     return document_repository.get_artifact_bucket(tenant_id, project_id)
 
 
+_PRE_TOR_STATES = frozenset(
+    {
+        ProjectState.DISCOVERED,
+        ProjectState.OPEN_INVITATION,
+        ProjectState.OPEN_CONSULTING,
+        ProjectState.OPEN_PUBLIC_HEARING,
+    }
+)
+
+
 def _derive_tor_downloaded(
     *,
     project: ProjectRecord,
     artifact_bucket: ArtifactBucket,
+    latest_capture_incomplete: bool = False,
 ) -> str:
-    if artifact_bucket is ArtifactBucket.FINAL_TOR_DOWNLOADED:
-        return "Yes"
     if project.project_state is ProjectState.TOR_DOWNLOADED:
+        return "Yes"
+    if latest_capture_incomplete and project.project_state in _PRE_TOR_STATES:
+        return "No"
+    if artifact_bucket is ArtifactBucket.FINAL_TOR_DOWNLOADED:
         return "Yes"
     return "No"
 
@@ -102,6 +122,7 @@ def _project_to_row(
     project: ProjectRecord,
     detail: ProjectDetail | None,
     artifact_bucket: ArtifactBucket,
+    latest_capture_incomplete: bool = False,
 ) -> list[str | float | None]:
     budget = float(project.budget_amount) if project.budget_amount else None
     return [
@@ -112,7 +133,11 @@ def _project_to_row(
         budget,
         project.proposal_submission_date,
         _latest_keyword(detail),
-        _derive_tor_downloaded(project=project, artifact_bucket=artifact_bucket),
+        _derive_tor_downloaded(
+            project=project,
+            artifact_bucket=artifact_bucket,
+            latest_capture_incomplete=latest_capture_incomplete,
+        ),
         _derive_prelim_pricing(project),
         _last_alias_value(detail, "search_name"),
         project.project_state.value,
@@ -127,11 +152,13 @@ class ExportService:
         project_repository: SqlProjectRepository,
         *,
         document_repository: SqlDocumentRepository | None = None,
+        capture_completion_repository: SqlCaptureCompletionRepository | None = None,
         entitlement_service: TenantEntitlementService | None = None,
         notification_dispatcher: NotificationDispatcher | None = None,
     ) -> None:
         self._repository = project_repository
         self._document_repository = document_repository
+        self._capture_completion_repository = capture_completion_repository
         self._entitlement_service = entitlement_service
         self._notification_dispatcher = notification_dispatcher
 
@@ -198,10 +225,23 @@ class ExportService:
                 tenant_id=tenant_id,
                 project_id=project.id,
             )
+            latest_capture_incomplete = False
+            if self._capture_completion_repository is not None:
+                latest_op = self._capture_completion_repository.get_latest_operation_for_project(
+                    tenant_id=tenant_id,
+                    project_id=project.id,
+                    origins=("worker", "close_check"),
+                )
+                if latest_op is not None and (
+                    latest_op.status is not CaptureCompletionStatus.COMPLETED
+                    or not latest_op.collection_complete
+                ):
+                    latest_capture_incomplete = True
             row_data = _project_to_row(
                 project=project,
                 detail=detail,
                 artifact_bucket=artifact_bucket,
+                latest_capture_incomplete=latest_capture_incomplete,
             )
             for col_idx, value in enumerate(row_data, start=1):
                 cell = ws.cell(row=row_idx, column=col_idx, value=value)

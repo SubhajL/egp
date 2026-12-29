@@ -50,13 +50,20 @@ def _ingest_document(
     source_label: str,
     source_status_text: str,
 ) -> dict[str, object]:
+    from tests.support.artifact_fixtures import valid_pdf
+
+    payload_bytes = (
+        valid_pdf(content.decode("utf-8", errors="replace"))
+        if file_name.lower().endswith(".pdf") and not content.startswith(b"%PDF-")
+        else content
+    )
     response = client.post(
         "/v1/documents/ingest",
         json={
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": file_name,
-            "content_base64": base64.b64encode(content).decode("ascii"),
+            "content_base64": base64.b64encode(payload_bytes).decode("ascii"),
             "source_label": source_label,
             "source_status_text": source_status_text,
         },

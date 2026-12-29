@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from egp_crawler_core.closure_rules import check_winner_closure
+from egp_crawler_core.document_collection import DocumentCollectionResult
 from egp_crawler_core.invitation_rules import is_preliminary_pricing_status
 from egp_db.google_drive import GoogleDriveOAuthConfig
 from egp_db.onedrive import OneDriveOAuthConfig
@@ -151,8 +152,22 @@ def run_close_check_workflow(
                     payload=safe_observation,
                 )
                 run_repository.mark_task_started(task.id)
-                downloaded_documents = list(observation.get("downloaded_documents") or [])
-                if downloaded_documents:
+                raw_downloaded = observation.get("downloaded_documents")
+                downloaded_documents = (
+                    raw_downloaded
+                    if isinstance(raw_downloaded, DocumentCollectionResult)
+                    else list(raw_downloaded or [])
+                )
+                capture_execution_sink: list[object] = []
+                should_ingest_docs = bool(downloaded_documents) or (
+                    isinstance(downloaded_documents, DocumentCollectionResult)
+                    and downloaded_documents.status in {"failed", "timeout"}
+                )
+                capture_doc_count: int | None = None
+                capture_failed = False
+                capture_failure_reason: str | None = None
+                capture_promoted = False
+                if should_ingest_docs:
                     ingest_downloaded_documents(
                         artifact_root=artifact_root,
                         database_url=database_url,
@@ -169,7 +184,28 @@ def run_close_check_workflow(
                         tenant_id=tenant_id,
                         project_id=str(observation["project_id"]),
                         downloaded_documents=downloaded_documents,
+                        run_id=run.id,
+                        task_id=task.id,
+                        origin="close_check",
+                        source_status_text=str(observation.get("source_status_text") or ""),
+                        raw_snapshot=safe_observation,
+                        allow_promotion=True,
+                        execution_result_sink=capture_execution_sink,
                     )
+                    if capture_execution_sink:
+                        execution = capture_execution_sink[-1]
+                        capture_doc_count = execution.operation.distinct_stored_document_count
+                        capture_promoted = bool(execution.promoted)
+                        if execution.operation.status.value == "failed":
+                            capture_failed = True
+                            capture_failure_reason = (
+                                execution.operation.failure_reason or "capture_completion_failed"
+                            )
+                effective_doc_count = (
+                    capture_doc_count
+                    if capture_doc_count is not None
+                    else len(downloaded_documents)
+                )
                 source_status_text = str(observation.get("source_status_text") or "")
                 if is_preliminary_pricing_status(source_status_text):
                     project = project_event_sink.record_status_update(
@@ -186,18 +222,65 @@ def run_close_check_workflow(
                         "project_id": project.id,
                         "next_state": project.project_state.value,
                     }
-                    if downloaded_documents:
-                        result_json["document_count"] = len(downloaded_documents)
-                    run_repository.mark_task_finished(
-                        task.id, status="succeeded", result_json=result_json
-                    )
+                    if effective_doc_count:
+                        result_json["document_count"] = effective_doc_count
+                    if capture_failed:
+                        error_count += 1
+                        result_json["capture_error"] = capture_failure_reason
+                        run_repository.mark_task_finished(
+                            task.id, status="failed", result_json=result_json
+                        )
+                    else:
+                        run_repository.mark_task_finished(
+                            task.id, status="succeeded", result_json=result_json
+                        )
                     updated_projects.append(project)
                     continue
                 closed_reason = check_winner_closure(source_status_text)
                 if closed_reason is None:
-                    result_json: dict[str, object] = {"matched": False}
-                    if downloaded_documents:
-                        result_json["document_count"] = len(downloaded_documents)
+                    if capture_failed:
+                        error_count += 1
+                        result_json = {
+                            "matched": False,
+                            "error": capture_failure_reason,
+                        }
+                        if effective_doc_count:
+                            result_json["document_count"] = effective_doc_count
+                        run_repository.mark_task_finished(
+                            task.id, status="failed", result_json=result_json
+                        )
+                        continue
+                    if capture_promoted and (
+                        project_repository is not None or database_url is not None
+                    ):
+                        refreshed_repo = (
+                            project_repository
+                            if project_repository is not None
+                            else SqlProjectRepository(
+                                database_url=str(database_url),
+                                bootstrap_schema=False,
+                            )
+                        )
+                        promoted_project = refreshed_repo.get_project(
+                            tenant_id=tenant_id,
+                            project_id=str(observation["project_id"]),
+                        )
+                        result_json = {
+                            "project_id": str(observation["project_id"]),
+                            "next_state": ProjectState.TOR_DOWNLOADED.value,
+                            "promoted": True,
+                        }
+                        if effective_doc_count:
+                            result_json["document_count"] = effective_doc_count
+                        run_repository.mark_task_finished(
+                            task.id, status="succeeded", result_json=result_json
+                        )
+                        if promoted_project is not None:
+                            updated_projects.append(promoted_project)
+                        continue
+                    result_json = {"matched": False}
+                    if effective_doc_count:
+                        result_json["document_count"] = effective_doc_count
                     run_repository.mark_task_finished(
                         task.id, status="skipped", result_json=result_json
                     )
@@ -212,19 +295,25 @@ def run_close_check_workflow(
                         raw_snapshot=safe_observation,
                     )
                 )
-                run_repository.mark_task_finished(
-                    task.id,
-                    status="succeeded",
-                    result_json={
-                        "project_id": project.id,
-                        "next_state": project.project_state.value,
-                        **(
-                            {"document_count": len(downloaded_documents)}
-                            if downloaded_documents
-                            else {}
-                        ),
-                    },
-                )
+                close_result_json: dict[str, object] = {
+                    "project_id": project.id,
+                    "next_state": project.project_state.value,
+                    **({"document_count": effective_doc_count} if effective_doc_count else {}),
+                }
+                if capture_failed:
+                    error_count += 1
+                    close_result_json["capture_error"] = capture_failure_reason
+                    run_repository.mark_task_finished(
+                        task.id,
+                        status="failed",
+                        result_json=close_result_json,
+                    )
+                else:
+                    run_repository.mark_task_finished(
+                        task.id,
+                        status="succeeded",
+                        result_json=close_result_json,
+                    )
                 updated_projects.append(project)
             except Exception as exc:
                 error_count += 1

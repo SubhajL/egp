@@ -15,6 +15,7 @@ from sqlalchemy import (
     Integer,
     String,
     Table,
+    UniqueConstraint,
     and_,
     desc,
     func,
@@ -163,6 +164,7 @@ CRAWL_RUNS_TABLE = Table(
     Column("summary_json", JSON, nullable=True),
     Column("error_count", Integer, nullable=False, default=0),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("tenant_id", "id", name="crawl_runs_tenant_id_id_key"),
     CheckConstraint(
         "trigger_type IN ('schedule', 'manual', 'retry', 'backfill')",
         name="runs_trigger_check",

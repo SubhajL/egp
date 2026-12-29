@@ -22,6 +22,7 @@ from .document_delivery import DocumentDeliveryMixin
 from .document_diffs import DocumentDiffMixin
 from .document_models import (
     DocumentArtifactReadError,
+    DocumentArtifactUnverifiedError,
     DocumentContentResult,
     DocumentContentStream,
     DocumentDiffRecord,
@@ -50,6 +51,7 @@ __all__ = [
     "DOCUMENT_REVIEW_EVENTS_TABLE",
     "METADATA",
     "DocumentArtifactReadError",
+    "DocumentArtifactUnverifiedError",
     "DocumentContentResult",
     "DocumentContentStream",
     "DocumentDiffRecord",

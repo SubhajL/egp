@@ -210,13 +210,20 @@ def _ingest_document(
     file_name: str,
     content: bytes,
 ) -> None:
+    from tests.support.artifact_fixtures import valid_pdf
+
+    payload_bytes = (
+        valid_pdf(content.decode("utf-8", errors="replace"))
+        if file_name.lower().endswith(".pdf") and not content.startswith(b"%PDF-")
+        else content
+    )
     response = client.post(
         "/v1/documents/ingest",
         json={
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": file_name,
-            "content_base64": base64.b64encode(content).decode("ascii"),
+            "content_base64": base64.b64encode(payload_bytes).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -367,11 +374,15 @@ def test_dashboard_summary_endpoint_returns_repository_backed_metrics(tmp_path) 
         closed_reason=ClosedReason.WINNER_ANNOUNCED,
     )
 
+    from tests.support.artifact_fixtures import valid_pdf
+
+    tor_v1_pdf = valid_pdf("tor-v1")
+    tor_v2_pdf = valid_pdf("tor-v2")
     _ingest_document(
-        client, project_id=weekly_winner.id, file_name="tor-v1.pdf", content=b"tor-v1"
+        client, project_id=weekly_winner.id, file_name="tor-v1.pdf", content=tor_v1_pdf
     )
     _ingest_document(
-        client, project_id=weekly_winner.id, file_name="tor-v2.pdf", content=b"tor-v2"
+        client, project_id=weekly_winner.id, file_name="tor-v2.pdf", content=tor_v2_pdf
     )
 
     _create_run(
@@ -462,7 +473,7 @@ def test_dashboard_summary_endpoint_returns_repository_backed_metrics(tmp_path) 
         "storage": {
             "estimated_cost_thb": "0.06",
             "document_count": 2,
-            "total_bytes": 12,
+            "total_bytes": len(tor_v1_pdf) + len(tor_v2_pdf),
         },
         "notifications": {
             "estimated_cost_thb": "0.20",

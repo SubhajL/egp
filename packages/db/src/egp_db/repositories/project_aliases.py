@@ -22,23 +22,27 @@ from .project_utils import (
 
 class ProjectAliasMixin:
     def _find_existing_row(
-        self, connection, *, tenant_id: str, record: ProjectUpsertRecord
+        self,
+        connection,
+        *,
+        tenant_id: str,
+        record: ProjectUpsertRecord,
+        for_update: bool = False,
     ):
-        row = (
-            connection.execute(
-                select(PROJECTS_TABLE)
-                .where(
-                    and_(
-                        PROJECTS_TABLE.c.tenant_id == tenant_id,
-                        PROJECTS_TABLE.c.canonical_project_id
-                        == record.canonical_project_id,
-                    )
+        canonical_stmt = (
+            select(PROJECTS_TABLE)
+            .where(
+                and_(
+                    PROJECTS_TABLE.c.tenant_id == tenant_id,
+                    PROJECTS_TABLE.c.canonical_project_id
+                    == record.canonical_project_id,
                 )
-                .limit(1)
             )
-            .mappings()
-            .first()
+            .limit(1)
         )
+        if for_update and connection.dialect.name == "postgresql":
+            canonical_stmt = canonical_stmt.with_for_update()
+        row = connection.execute(canonical_stmt).mappings().first()
         if row is not None:
             return row
 
@@ -49,9 +53,9 @@ class ProjectAliasMixin:
         ]
         if not alias_values:
             return None
-        return (
+        alias_match = (
             connection.execute(
-                select(PROJECTS_TABLE)
+                select(PROJECTS_TABLE.c.id)
                 .join(
                     PROJECT_ALIASES_TABLE,
                     PROJECT_ALIASES_TABLE.c.project_id == PROJECTS_TABLE.c.id,
@@ -68,6 +72,21 @@ class ProjectAliasMixin:
             .mappings()
             .first()
         )
+        if alias_match is None:
+            return None
+        project_stmt = (
+            select(PROJECTS_TABLE)
+            .where(
+                and_(
+                    PROJECTS_TABLE.c.tenant_id == tenant_id,
+                    PROJECTS_TABLE.c.id == alias_match["id"],
+                )
+            )
+            .limit(1)
+        )
+        if for_update and connection.dialect.name == "postgresql":
+            project_stmt = project_stmt.with_for_update()
+        return connection.execute(project_stmt).mappings().first()
 
     def _upsert_aliases(
         self,

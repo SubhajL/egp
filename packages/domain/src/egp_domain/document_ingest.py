@@ -6,18 +6,26 @@ import base64
 import binascii
 from dataclasses import dataclass
 import logging
+import os
 from typing import TYPE_CHECKING, Protocol
+from uuid import uuid4
 
+from egp_db.repositories.audit_repo import SqlAuditRepository
+from egp_db.repositories.capture_completion_repo import SqlCaptureCompletionRepository
 from egp_db.repositories.document_capture_attempt_repo import (
     DocumentCaptureAttemptRecord,
     SqlDocumentCaptureAttemptRepository,
 )
-from egp_db.repositories.audit_repo import SqlAuditRepository
+from egp_db.repositories.document_models import DocumentRecord
 from egp_db.repositories.document_repo import (
     DocumentContentResult,
     DocumentContentStream,
     SqlDocumentRepository,
     StoreDocumentResult,
+)
+from egp_document_classifier.artifact_validation import (
+    ArtifactValidationError,
+    DEFAULT_POLICY,
 )
 from egp_shared_types.enums import (
     DocumentReviewAction,
@@ -34,6 +42,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 EXTERNAL_DIRECT_DOWNLOAD_PREFIXES = ("google_drive:", "onedrive:")
+_MAX_BASE64_INPUT_CHARS = ((DEFAULT_POLICY.max_input_bytes + 2) // 3) * 4
+
+
+def _resolve_verified_serving_enforced(override: bool | None) -> bool:
+    if override is not None:
+        return override
+    raw = os.getenv("EGP_VERIFIED_ARTIFACT_SERVING_ENFORCED", "true").strip().lower()
+    if not raw or raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise RuntimeError(
+        "EGP_VERIFIED_ARTIFACT_SERVING_ENFORCED must be a boolean (true/false)"
+    )
 
 
 class CapabilityEntitlementService(Protocol):
@@ -93,15 +115,25 @@ class DocumentIngestService:
         entitlement_service: CapabilityEntitlementService | None = None,
         project_repository: SqlProjectRepository | None = None,
         capture_attempt_repository: SqlDocumentCaptureAttemptRepository | None = None,
+        capture_completion_repository: SqlCaptureCompletionRepository | None = None,
         notification_dispatcher: NotificationDispatcher | None = None,
         audit_repository: SqlAuditRepository | None = None,
+        verified_artifact_serving_enforced: bool | None = None,
     ) -> None:
         self._repository = repository
         self._entitlement_service = entitlement_service
         self._project_repository = project_repository
         self._capture_attempt_repository = capture_attempt_repository
+        self._capture_completion_repository = capture_completion_repository
         self._notification_dispatcher = notification_dispatcher
         self._audit_repository = audit_repository
+        self._verified_artifact_serving_enforced = verified_artifact_serving_enforced
+
+    @property
+    def verified_artifact_serving_enforced(self) -> bool:
+        return _resolve_verified_serving_enforced(
+            self._verified_artifact_serving_enforced
+        )
 
     def _resolve_project_context(
         self,
@@ -110,17 +142,17 @@ class DocumentIngestService:
         project_id: str,
         source_status_text: str,
         project_state: str | None = None,
-    ) -> tuple[str, str | None]:
+    ) -> tuple[str, str | None, bool]:
         if self._project_repository is None:
-            return (source_status_text, project_state)
+            return (source_status_text, project_state, False)
         project = self._project_repository.get_project(
             tenant_id=tenant_id, project_id=project_id
         )
         if project is None:
-            return (source_status_text, project_state)
+            return (source_status_text, project_state, False)
         resolved_status_text = source_status_text or (project.source_status_text or "")
         resolved_project_state = project_state or project.project_state.value
-        return (resolved_status_text, resolved_project_state)
+        return (resolved_status_text, resolved_project_state, True)
 
     def ingest_document_bytes(
         self,
@@ -136,11 +168,13 @@ class DocumentIngestService:
         actor_subject: str | None = None,
     ) -> StoreDocumentResult:
         resolved_actor_subject = actor_subject or "system:api"
-        resolved_status_text, resolved_project_state = self._resolve_project_context(
-            tenant_id=tenant_id,
-            project_id=project_id,
-            source_status_text=source_status_text,
-            project_state=project_state,
+        resolved_status_text, resolved_project_state, project_exists = (
+            self._resolve_project_context(
+                tenant_id=tenant_id,
+                project_id=project_id,
+                source_status_text=source_status_text,
+                project_state=project_state,
+            )
         )
         logger.info(
             "Canonical document ingest started for %s",
@@ -157,32 +191,90 @@ class DocumentIngestService:
                 "actor_subject": resolved_actor_subject,
             },
         )
-        result = self._repository.store_document(
-            tenant_id=tenant_id,
-            project_id=project_id,
-            file_name=file_name,
-            file_bytes=file_bytes,
-            source_label=source_label,
-            source_status_text=resolved_status_text,
-            source_page_text=source_page_text,
-            project_state=resolved_project_state,
+        use_capture_operation = self._capture_completion_repository is not None and (
+            project_exists or self._project_repository is None
         )
-        if self._audit_repository is not None and result.created:
-            self._audit_repository.record_event(
+        if use_capture_operation:
+            from egp_domain.capture_completion import CaptureCompletionCoordinator
+
+            origin = (
+                "worker_cli"
+                if resolved_actor_subject == "system:worker"
+                else "manual_api"
+            )
+            coordinator = CaptureCompletionCoordinator(
+                document_repository=self._repository,
+                capture_completion_repository=self._capture_completion_repository,
+                project_repository=self._project_repository,
+                audit_repository=self._audit_repository,
+            )
+            execution = coordinator.execute_capture(
                 tenant_id=tenant_id,
-                source="document",
-                entity_type="document",
-                entity_id=result.document.id,
                 project_id=project_id,
-                document_id=result.document.id,
+                operation_key=f"{origin}:{uuid4()}",
+                origin=origin,
+                downloaded_documents=[
+                    {
+                        "file_name": file_name,
+                        "file_bytes": file_bytes,
+                        "source_label": source_label,
+                        "source_status_text": resolved_status_text,
+                        "source_page_text": source_page_text,
+                        "project_state": resolved_project_state,
+                    }
+                ],
+                source_status_text=resolved_status_text,
+                source_page_text=source_page_text,
+                project_state=resolved_project_state,
                 actor_subject=resolved_actor_subject,
-                event_type="document.created",
-                summary=f"Stored document {result.document.file_name}",
-                metadata_json={
-                    "document_type": result.document.document_type.value,
-                    "document_phase": result.document.document_phase.value,
-                    "file_name": result.document.file_name,
-                },
+                allow_promotion=False,
+                require_audit=self._audit_repository is not None,
+            )
+            if not execution.stored_documents:
+                raise ArtifactValidationError(
+                    execution.operation.failure_reason or "invalid_input"
+                )
+            result = execution.stored_documents[0]
+        else:
+
+            def _record_audit_in_connection(
+                connection: object,
+                stored_doc: DocumentRecord,
+                created: bool,
+            ) -> None:
+                if self._audit_repository is not None and created:
+                    self._audit_repository.record_event_in_connection(
+                        connection,
+                        tenant_id=tenant_id,
+                        source="document",
+                        entity_type="document",
+                        entity_id=stored_doc.id,
+                        project_id=project_id,
+                        document_id=stored_doc.id,
+                        actor_subject=resolved_actor_subject,
+                        event_type="document.created",
+                        summary=f"Stored document {stored_doc.file_name}",
+                        metadata_json={
+                            "document_type": stored_doc.document_type.value,
+                            "document_phase": stored_doc.document_phase.value,
+                            "file_name": stored_doc.file_name,
+                        },
+                    )
+
+            result = self._repository.store_document(
+                tenant_id=tenant_id,
+                project_id=project_id,
+                file_name=file_name,
+                file_bytes=file_bytes,
+                source_label=source_label,
+                source_status_text=resolved_status_text,
+                source_page_text=source_page_text,
+                project_state=resolved_project_state,
+                on_persisted_in_connection=(
+                    _record_audit_in_connection
+                    if self._audit_repository is not None
+                    else None
+                ),
             )
         logger.info(
             "Canonical document ingest succeeded for %s",
@@ -215,10 +307,19 @@ class DocumentIngestService:
         source_page_text: str = "",
         actor_subject: str | None = None,
     ) -> StoreDocumentResult:
+        # Cap raw string length BEFORE whitespace splitting or decoding (handles line-wrapped MIME base64 up to ~5% overhead)
+        max_raw_chars = _MAX_BASE64_INPUT_CHARS + (_MAX_BASE64_INPUT_CHARS // 32) + 64
+        if len(content_base64) > max_raw_chars:
+            raise ArtifactValidationError("input_too_large")
+        compact_base64 = "".join(content_base64.split())
+        if len(compact_base64) > _MAX_BASE64_INPUT_CHARS:
+            raise ArtifactValidationError("input_too_large")
         try:
-            file_bytes = base64.b64decode(content_base64, validate=True)
+            file_bytes = base64.b64decode(compact_base64, validate=True)
         except (binascii.Error, ValueError) as exc:
             raise ValueError("content_base64 must be valid base64") from exc
+        if len(file_bytes) > DEFAULT_POLICY.max_input_bytes:
+            raise ArtifactValidationError("input_too_large")
 
         return self.ingest_document_bytes(
             tenant_id=tenant_id,
@@ -359,6 +460,7 @@ class DocumentIngestService:
             tenant_id=tenant_id,
             document_id=document_id,
             expires_in=expires_in,
+            enforce_verified=self.verified_artifact_serving_enforced,
         )
 
     def download_document(
@@ -371,6 +473,12 @@ class DocumentIngestService:
             self._entitlement_service.require_capability(
                 tenant_id=tenant_id,
                 capability="document_downloads",
+            )
+        if self.verified_artifact_serving_enforced:
+            return self._repository.get_verified_document_content(
+                tenant_id=tenant_id,
+                document_id=document_id,
+                enforce_verified=True,
             )
         return self._repository.get_document_content(
             tenant_id=tenant_id,
@@ -395,6 +503,24 @@ class DocumentIngestService:
                 tenant_id=tenant_id,
                 capability="document_downloads",
             )
+        if self.verified_artifact_serving_enforced:
+            verified = self._repository.get_verified_document_content(
+                tenant_id=tenant_id,
+                document_id=document_id,
+                enforce_verified=True,
+            )
+            step = chunk_size if chunk_size is not None and chunk_size > 0 else 65_536
+
+            def _verified_chunks():
+                data = verified.file_bytes
+                for offset in range(0, len(data), step):
+                    yield data[offset : offset + step]
+
+            return DocumentContentStream(
+                document=verified.document,
+                chunks=_verified_chunks(),
+                content_type=verified.content_type,
+            )
         if chunk_size is None:
             return self._repository.iter_document_bytes(
                 tenant_id=tenant_id,
@@ -415,7 +541,8 @@ class DocumentIngestService:
         """Return document metadata after the entitlement check.
 
         Used by the download route to short-circuit ``If-None-Match`` requests
-        without ever fetching the artifact bytes.
+        without ever fetching the artifact bytes when serving enforcement is
+        explicitly disabled via rollback.
         """
         if self._entitlement_service is not None:
             self._entitlement_service.require_capability(
@@ -438,18 +565,32 @@ class DocumentIngestService:
     ) -> DocumentDownloadLink:
         """Resolve a browser-usable download link for ``document_id``.
 
-        Performs the entitlement check, loads document metadata for the link
-        payload, and attempts to obtain a signed URL from the resolved
-        artifact store. When the store returns a value that is not an HTTP(S)
-        URL (for example, the local filesystem store returns a filesystem
-        path), the returned ``DocumentDownloadLink.url`` is ``None`` and the
-        caller is expected to fall back to the proxied download endpoint.
+        While ``EGP_VERIFIED_ARTIFACT_SERVING_ENFORCED`` is enabled, verifies
+        the document status and stored bytes and always returns a proxied link
+        (``url=None``) so external direct links cannot bypass verification.
+        When rolled back (``false``), restores legacy direct external URLs.
         """
         if self._entitlement_service is not None:
             self._entitlement_service.require_capability(
                 tenant_id=tenant_id,
                 capability="document_downloads",
             )
+        if self.verified_artifact_serving_enforced:
+            verified = self._repository.get_verified_document_content(
+                tenant_id=tenant_id,
+                document_id=document_id,
+                enforce_verified=True,
+            )
+            document = verified.document
+            return DocumentDownloadLink(
+                url=None,
+                filename=document.file_name,
+                size_bytes=document.size_bytes
+                if document.size_bytes is not None
+                else len(verified.file_bytes),
+                sha256=document.sha256,
+            )
+
         document = self._repository.get_document(
             tenant_id=tenant_id, document_id=document_id
         )
@@ -463,6 +604,7 @@ class DocumentIngestService:
                     tenant_id=tenant_id,
                     document_id=document_id,
                     expires_in=expires_in,
+                    enforce_verified=False,
                 )
             except Exception:  # noqa: BLE001 - fall back to proxy on any resolver error
                 signed_url = None
@@ -480,6 +622,6 @@ class DocumentIngestService:
         return DocumentDownloadLink(
             url=signed_url,
             filename=document.file_name,
-            size_bytes=document.size_bytes,
+            size_bytes=document.size_bytes or 0,
             sha256=document.sha256,
         )

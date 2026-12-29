@@ -646,6 +646,8 @@ def test_api_project_event_sink_preserves_existing_state_on_duplicate_rediscover
             internal_worker_token=INTERNAL_WORKER_TOKEN,
         )
     )
+    from tests.support.artifact_fixtures import valid_pdf
+
     seeded = client.app.state.project_repository.upsert_project(
         build_project_upsert_record(
             tenant_id=TENANT_ID,
@@ -657,10 +659,27 @@ def test_api_project_event_sink_preserves_existing_state_on_duplicate_rediscover
             proposal_submission_date="2026-05-01",
             budget_amount="1500000.00",
             procurement_type=ProcurementType.SERVICES,
-            project_state=ProjectState.TOR_DOWNLOADED,
+            project_state=ProjectState.OPEN_INVITATION,
         ),
-        source_status_text="เอกสารประกวดราคา",
+        source_status_text="ประกาศเชิญชวน",
     )
+    execution = client.app.state.capture_completion_coordinator.execute_capture(
+        tenant_id=TENANT_ID,
+        project_id=seeded.id,
+        operation_key="seed-verified-tor-3100",
+        origin="worker",
+        downloaded_documents=[
+            {
+                "file_name": "tor.pdf",
+                "file_bytes": valid_pdf("verified tor"),
+                "source_label": "เอกสารประกวดราคา",
+                "source_status_text": "ประกาศเชิญชวน",
+            }
+        ],
+        source_status_text="ประกาศเชิญชวน",
+        allow_promotion=True,
+    )
+    assert execution.promoted is True
     sink = ApiProjectEventSink(
         base_url=str(client.base_url),
         worker_token=INTERNAL_WORKER_TOKEN,

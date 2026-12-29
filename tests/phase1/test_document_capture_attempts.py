@@ -145,11 +145,13 @@ def test_candidate_selection_skips_invitation_or_tor_docs(tmp_path) -> None:
     ) = _create_repositories(tmp_path)
     _create_profile(profile_repository)
     project = _create_project(project_repository)
+    from tests.support.artifact_fixtures import valid_pdf
+
     document_repository.store_document(
         tenant_id=TENANT_ID,
         project_id=project.id,
         file_name="invite.pdf",
-        file_bytes=b"invite",
+        file_bytes=valid_pdf("invite"),
         source_label="ประกาศเชิญชวน",
         source_status_text="หนังสือเชิญชวน/ประกาศเชิญชวน",
     )

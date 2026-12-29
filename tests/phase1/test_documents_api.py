@@ -23,8 +23,21 @@ from egp_shared_types.enums import (
     ProcurementType,
     ProjectState,
 )
+from tests.support.artifact_fixtures import valid_pdf, valid_txt
 
 TENANT_ID = "11111111-1111-1111-1111-111111111111"
+TOR_PDF = valid_pdf("tor-bytes")
+TOR_V1_PDF = valid_pdf("tor-v1")
+TOR_V2_PDF = valid_pdf("tor-v2")
+DRAFT_TOR_PDF = valid_pdf("draft-tor")
+SAME_BYTES_PDF = valid_pdf("same-bytes")
+MID_PRICE_PDF = valid_pdf("mid-price")
+HEARING_TOR_PDF = valid_pdf("hearing-tor")
+PAGE_HEARING_TOR_PDF = valid_pdf("page-hearing-tor")
+SAME_PHASE_PDF = valid_pdf("same-phase-transition")
+DRIVE_PDF = valid_pdf("drive-pdf-bytes")
+ONEDRIVE_PDF = valid_pdf("onedrive-pdf-bytes")
+BACKUP_TOR_PDF = valid_pdf("backup-tor-bytes")
 
 
 class FakeSupabaseBucket:
@@ -480,7 +493,7 @@ def ingest_changed_tor_pair(
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor-v1.pdf",
-            "content_base64": base64.b64encode(b"tor-v1").decode("ascii"),
+            "content_base64": base64.b64encode(TOR_V1_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -491,7 +504,7 @@ def ingest_changed_tor_pair(
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor-v2.pdf",
-            "content_base64": base64.b64encode(b"tor-v2").decode("ascii"),
+            "content_base64": base64.b64encode(TOR_V2_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -512,7 +525,7 @@ def test_ingest_document_endpoint_persists_and_classifies_document(tmp_path) -> 
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"draft-tor").decode("ascii"),
+            "content_base64": base64.b64encode(DRAFT_TOR_PDF).decode("ascii"),
             "source_label": "ร่างขอบเขตของงาน",
             "source_status_text": "เปิดรับฟังคำวิจารณ์",
         },
@@ -532,7 +545,7 @@ def test_ingest_document_endpoint_is_idempotent_for_duplicate_bytes(tmp_path) ->
         "tenant_id": TENANT_ID,
         "project_id": project_id,
         "file_name": "tor.pdf",
-        "content_base64": base64.b64encode(b"same-bytes").decode("ascii"),
+        "content_base64": base64.b64encode(SAME_BYTES_PDF).decode("ascii"),
         "source_label": "ร่างขอบเขตของงาน",
         "source_status_text": "เปิดรับฟังคำวิจารณ์",
     }
@@ -555,7 +568,7 @@ def test_list_documents_endpoint_returns_persisted_documents(tmp_path) -> None:
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "mid-price.pdf",
-            "content_base64": base64.b64encode(b"mid-price").decode("ascii"),
+            "content_base64": base64.b64encode(MID_PRICE_PDF).decode("ascii"),
             "source_label": "ประกาศราคากลาง",
             "source_status_text": "ประกาศราคากลาง",
         },
@@ -621,7 +634,7 @@ def test_ingest_document_endpoint_keeps_same_bytes_for_different_phase(
         "/v1/documents/ingest",
         json={
             **payload,
-            "file_name": "tor-hearing.pdf",
+            "file_name": "tor-hearing.txt",
             "source_label": "ร่างขอบเขตของงาน",
             "source_status_text": "เปิดรับฟังคำวิจารณ์",
         },
@@ -630,7 +643,7 @@ def test_ingest_document_endpoint_keeps_same_bytes_for_different_phase(
         "/v1/documents/ingest",
         json={
             **payload,
-            "file_name": "tor-final.pdf",
+            "file_name": "tor-final.txt",
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -662,8 +675,8 @@ def test_ingest_document_endpoint_keeps_same_bytes_for_different_phase(
                 "old_size_bytes": len(b"same-tor-bytes"),
                 "new_size_bytes": len(b"same-tor-bytes"),
                 "size_delta_bytes": 0,
-                "old_file_name": "tor-hearing.pdf",
-                "new_file_name": "tor-final.pdf",
+                "old_file_name": "tor-hearing.txt",
+                "new_file_name": "tor-final.txt",
                 "added_line_count": 0,
                 "removed_line_count": 0,
                 "changed_line_count": 0,
@@ -702,7 +715,7 @@ def test_ingest_document_endpoint_uses_project_state_for_hearing_phase(
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"hearing-tor").decode("ascii"),
+            "content_base64": base64.b64encode(HEARING_TOR_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "",
         },
@@ -722,7 +735,7 @@ def test_ingest_document_endpoint_uses_page_text_for_hearing_phase(tmp_path) -> 
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"page-hearing-tor").decode("ascii"),
+            "content_base64": base64.b64encode(PAGE_HEARING_TOR_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "",
             "source_page_text": "เอกสารนี้เผยแพร่เพื่อรับฟังความคิดเห็นและประชาพิจารณ์",
@@ -779,7 +792,7 @@ def test_ingest_document_endpoint_duplicate_hash_does_not_emit_tor_changed_notif
         "tenant_id": TENANT_ID,
         "project_id": project_id,
         "file_name": "tor-v1.pdf",
-        "content_base64": base64.b64encode(b"same-bytes").decode("ascii"),
+        "content_base64": base64.b64encode(SAME_BYTES_PDF).decode("ascii"),
         "source_label": "เอกสารประกวดราคา",
         "source_status_text": "ประกาศเชิญชวน",
     }
@@ -808,9 +821,7 @@ def test_ingest_document_endpoint_phase_transition_same_bytes_does_not_emit_tor_
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor-hearing.pdf",
-            "content_base64": base64.b64encode(b"same-phase-transition").decode(
-                "ascii"
-            ),
+            "content_base64": base64.b64encode(SAME_PHASE_PDF).decode("ascii"),
             "source_label": "ร่างขอบเขตของงาน",
             "source_status_text": "เปิดรับฟังคำวิจารณ์",
         },
@@ -821,9 +832,7 @@ def test_ingest_document_endpoint_phase_transition_same_bytes_does_not_emit_tor_
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor-final.pdf",
-            "content_base64": base64.b64encode(b"same-phase-transition").decode(
-                "ascii"
-            ),
+            "content_base64": base64.b64encode(SAME_PHASE_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -951,7 +960,7 @@ def test_document_diff_endpoints_surface_project_change_alerts(tmp_path) -> None
         json={
             "tenant_id": TENANT_ID,
             "project_id": project_id,
-            "file_name": "tor-hearing.pdf",
+            "file_name": "tor-hearing.txt",
             "content_base64": base64.b64encode(b"draft line\nshared line\n").decode(
                 "ascii"
             ),
@@ -964,7 +973,7 @@ def test_document_diff_endpoints_surface_project_change_alerts(tmp_path) -> None
         json={
             "tenant_id": TENANT_ID,
             "project_id": project_id,
-            "file_name": "tor-final.pdf",
+            "file_name": "tor-final.txt",
             "content_base64": base64.b64encode(b"final line\nshared line\n").decode(
                 "ascii"
             ),
@@ -1009,7 +1018,7 @@ def test_document_download_endpoint_streams_local_artifact_bytes(tmp_path) -> No
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"tor-bytes").decode("ascii"),
+            "content_base64": base64.b64encode(TOR_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -1022,7 +1031,7 @@ def test_document_download_endpoint_streams_local_artifact_bytes(tmp_path) -> No
     )
 
     assert response.status_code == 200
-    assert response.content == b"tor-bytes"
+    assert response.content == TOR_PDF
     assert response.headers["content-type"] == "application/pdf"
     assert "attachment;" in response.headers["content-disposition"]
     assert "tor.pdf" in response.headers["content-disposition"]
@@ -1042,7 +1051,7 @@ def test_document_download_endpoint_exposes_content_disposition_for_cors_origin(
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"tor-bytes").decode("ascii"),
+            "content_base64": base64.b64encode(TOR_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -1090,7 +1099,7 @@ def test_document_download_endpoint_streams_supabase_backed_bytes(tmp_path) -> N
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"tor-bytes").decode("ascii"),
+            "content_base64": base64.b64encode(TOR_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -1103,7 +1112,7 @@ def test_document_download_endpoint_streams_supabase_backed_bytes(tmp_path) -> N
     )
 
     assert response.status_code == 200
-    assert response.content == b"tor-bytes"
+    assert response.content == TOR_PDF
     assert response.headers["content-type"] == "application/pdf"
     assert "tor.pdf" in response.headers["content-disposition"]
 
@@ -1111,7 +1120,7 @@ def test_document_download_endpoint_streams_supabase_backed_bytes(tmp_path) -> N
 def test_document_download_endpoint_streams_google_drive_bytes_for_prefixed_storage_key(
     tmp_path,
 ) -> None:
-    google_client = FakeGoogleDriveDownloadClient(download_bytes=b"drive-pdf-bytes")
+    google_client = FakeGoogleDriveDownloadClient(download_bytes=DRIVE_PDF)
     client = create_test_client(
         tmp_path,
         storage_credentials_secret="phase1-storage-secret",
@@ -1125,7 +1134,7 @@ def test_document_download_endpoint_streams_google_drive_bytes_for_prefixed_stor
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"tor-bytes").decode("ascii"),
+            "content_base64": base64.b64encode(DRIVE_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -1142,7 +1151,7 @@ def test_document_download_endpoint_streams_google_drive_bytes_for_prefixed_stor
     )
 
     assert response.status_code == 200
-    assert response.content == b"drive-pdf-bytes"
+    assert response.content == DRIVE_PDF
     assert google_client.refresh_calls == ["provider-refresh-token"]
     assert google_client.download_file_calls == ["drive-file-id"]
 
@@ -1150,7 +1159,7 @@ def test_document_download_endpoint_streams_google_drive_bytes_for_prefixed_stor
 def test_document_download_endpoint_streams_onedrive_bytes_for_prefixed_storage_key(
     tmp_path,
 ) -> None:
-    onedrive_client = FakeOneDriveDownloadClient(download_bytes=b"onedrive-pdf-bytes")
+    onedrive_client = FakeOneDriveDownloadClient(download_bytes=ONEDRIVE_PDF)
     client = create_test_client(
         tmp_path,
         storage_credentials_secret="phase1-storage-secret",
@@ -1164,7 +1173,7 @@ def test_document_download_endpoint_streams_onedrive_bytes_for_prefixed_storage_
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"tor-bytes").decode("ascii"),
+            "content_base64": base64.b64encode(ONEDRIVE_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -1181,7 +1190,7 @@ def test_document_download_endpoint_streams_onedrive_bytes_for_prefixed_storage_
     )
 
     assert response.status_code == 200
-    assert response.content == b"onedrive-pdf-bytes"
+    assert response.content == ONEDRIVE_PDF
     assert onedrive_client.refresh_calls == ["provider-refresh-token"]
     assert onedrive_client.download_file_calls == ["onedrive-item-id"]
 
@@ -1205,7 +1214,7 @@ def test_document_download_endpoint_streams_managed_backup_when_provider_read_fa
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"backup-tor-bytes").decode("ascii"),
+            "content_base64": base64.b64encode(BACKUP_TOR_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -1228,7 +1237,7 @@ def test_document_download_endpoint_streams_managed_backup_when_provider_read_fa
     )
 
     assert response.status_code == 200
-    assert response.content == b"backup-tor-bytes"
+    assert response.content == BACKUP_TOR_PDF
     assert google_client.download_file_calls == ["drive-file-id"]
 
 
@@ -1250,7 +1259,7 @@ def test_document_download_endpoint_returns_422_when_external_provider_download_
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"tor-bytes").decode("ascii"),
+            "content_base64": base64.b64encode(TOR_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -1273,7 +1282,7 @@ def test_document_download_endpoint_returns_422_when_external_provider_download_
 def test_document_download_endpoint_includes_content_length_and_etag(tmp_path) -> None:
     client = create_test_client(tmp_path)
     project_id = seed_project(client)
-    payload = b"tor-bytes"
+    payload = TOR_PDF
     ingest_response = client.post(
         "/v1/documents/ingest",
         json={
@@ -1310,7 +1319,7 @@ def test_document_download_link_falls_back_to_proxy_url_for_local_store(
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"tor-bytes").decode("ascii"),
+            "content_base64": base64.b64encode(TOR_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -1345,7 +1354,7 @@ def test_document_download_link_uses_forwarded_https_proxy_url(
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"tor-bytes").decode("ascii"),
+            "content_base64": base64.b64encode(TOR_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -1389,7 +1398,7 @@ def test_document_download_link_returns_proxy_url_for_managed_supabase_store(
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"tor-bytes").decode("ascii"),
+            "content_base64": base64.b64encode(TOR_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -1417,7 +1426,13 @@ def test_document_download_link_returns_signed_url_for_prefixed_provider_key(
 ) -> None:
     from egp_db.repositories import document_repo
 
-    client = create_test_client(tmp_path)
+    google_client = FakeGoogleDriveDownloadClient(download_bytes=TOR_PDF)
+    client = create_test_client(
+        tmp_path,
+        storage_credentials_secret="phase1-storage-secret",
+        google_drive_oauth_config=_google_config(),
+        google_drive_client=google_client,
+    )
     project_id = seed_project(client)
     ingest_response = client.post(
         "/v1/documents/ingest",
@@ -1425,12 +1440,13 @@ def test_document_download_link_returns_signed_url_for_prefixed_provider_key(
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"tor-bytes").decode("ascii"),
+            "content_base64": base64.b64encode(TOR_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
     )
     document_id = ingest_response.json()["document"]["id"]
+    seed_external_storage(client, provider="google_drive")
     set_document_storage_key(
         client, document_id=document_id, storage_key="google_drive:drive-file-id"
     )
@@ -1439,9 +1455,25 @@ def test_document_download_link_returns_signed_url_for_prefixed_provider_key(
     monkeypatch.setattr(
         document_repo.SqlDocumentRepository,
         "get_download_url",
-        lambda self, *, tenant_id, document_id, expires_in=300: signed,
+        lambda self, *, tenant_id, document_id, expires_in=300, enforce_verified=True: (
+            signed
+        ),
     )
 
+    # Under C1-E verified serving enforcement (default), /download-link stays proxy-only
+    enforced_response = client.get(
+        f"/v1/documents/{document_id}/download-link",
+        params={"tenant_id": TENANT_ID},
+    )
+    assert enforced_response.status_code == 200
+    assert enforced_response.json()["direct"] is False
+    assert enforced_response.json()["url"].endswith(
+        f"/v1/documents/{document_id}/download"
+    )
+
+    # With rollback flag disabled, direct signed URLs are restored
+    monkeypatch.setenv("EGP_VERIFIED_ARTIFACT_SERVING_ENFORCED", "false")
+    client.app.state.document_ingest_service._verified_artifact_serving_enforced = None
     response = client.get(
         f"/v1/documents/{document_id}/download-link",
         params={"tenant_id": TENANT_ID},
@@ -1470,7 +1502,7 @@ def test_document_download_endpoint_returns_304_for_matching_if_none_match(
 ) -> None:
     client = create_test_client(tmp_path)
     project_id = seed_project(client)
-    payload = b"tor-bytes"
+    payload = TOR_PDF
     ingest_response = client.post(
         "/v1/documents/ingest",
         json={
@@ -1508,7 +1540,7 @@ def test_document_download_endpoint_returns_200_when_if_none_match_mismatches(
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"tor-bytes").decode("ascii"),
+            "content_base64": base64.b64encode(TOR_PDF).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },
@@ -1522,7 +1554,7 @@ def test_document_download_endpoint_returns_200_when_if_none_match_mismatches(
     )
 
     assert response.status_code == 200
-    assert response.content == b"tor-bytes"
+    assert response.content == TOR_PDF
 
 
 def test_document_download_endpoint_streams_local_artifact_in_chunks(tmp_path) -> None:
@@ -1531,13 +1563,13 @@ def test_document_download_endpoint_streams_local_artifact_in_chunks(tmp_path) -
     client = create_test_client(tmp_path)
     project_id = seed_project(client)
     # Big enough to span multiple 64 KiB chunks.
-    payload = b"A" * (200 * 1024)
+    payload = valid_txt("A" * (200 * 1024))
     ingest_response = client.post(
         "/v1/documents/ingest",
         json={
             "tenant_id": TENANT_ID,
             "project_id": project_id,
-            "file_name": "tor.pdf",
+            "file_name": "tor.txt",
             "content_base64": base64.b64encode(payload).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",

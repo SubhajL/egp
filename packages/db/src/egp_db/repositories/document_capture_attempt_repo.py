@@ -29,6 +29,7 @@ from sqlalchemy.engine import Engine, RowMapping
 from egp_db.connection import DB_METADATA, create_shared_engine
 from egp_db.db_utils import UUID_SQL_TYPE, normalize_database_url, normalize_uuid_string
 from egp_shared_types.enums import (
+    ArtifactVerificationStatus,
     DocumentCaptureAttemptStatus,
     DocumentCaptureReason,
     DocumentType,
@@ -55,6 +56,7 @@ DOCUMENT_CAPTURE_ATTEMPTS_TABLE = Table(
         nullable=False,
     ),
     Column("run_id", UUID_SQL_TYPE, nullable=True),
+    Column("operation_id", UUID_SQL_TYPE, nullable=True),
     Column("status", String, nullable=False),
     Column("reason", String, nullable=True),
     Column("doc_count", Integer, nullable=False, default=0),
@@ -86,6 +88,14 @@ Index(
     "idx_document_capture_attempts_run",
     DOCUMENT_CAPTURE_ATTEMPTS_TABLE.c.run_id,
 )
+Index(
+    "idx_document_capture_attempts_operation_uq",
+    DOCUMENT_CAPTURE_ATTEMPTS_TABLE.c.tenant_id,
+    DOCUMENT_CAPTURE_ATTEMPTS_TABLE.c.operation_id,
+    unique=True,
+    postgresql_where=DOCUMENT_CAPTURE_ATTEMPTS_TABLE.c.operation_id.is_not(None),
+    sqlite_where=DOCUMENT_CAPTURE_ATTEMPTS_TABLE.c.operation_id.is_not(None),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +109,7 @@ class DocumentCaptureAttemptRecord:
     doc_count: int
     attempted_at: str
     created_at: str
+    operation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +167,7 @@ def _dt_to_iso(value: datetime | None) -> str | None:
 
 
 def _attempt_from_mapping(row: RowMapping) -> DocumentCaptureAttemptRecord:
+    raw_operation_id = row.get("operation_id")
     return DocumentCaptureAttemptRecord(
         id=str(row["id"]),
         tenant_id=str(row["tenant_id"]),
@@ -166,6 +178,7 @@ def _attempt_from_mapping(row: RowMapping) -> DocumentCaptureAttemptRecord:
         doc_count=int(row["doc_count"]),
         attempted_at=_dt_to_iso(row["attempted_at"]) or "",
         created_at=_dt_to_iso(row["created_at"]) or "",
+        operation_id=str(raw_operation_id) if raw_operation_id is not None else None,
     )
 
 
@@ -183,6 +196,18 @@ def _candidate_from_mapping(row: RowMapping) -> DocumentCaptureBackfillCandidate
         latest_attempted_at=_dt_to_iso(row["latest_attempted_at"]),
         target_document_count=int(row["target_document_count"] or 0),
     )
+
+
+def _dialect_insert(table, connection):
+    if connection.dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+
+        return postgresql_insert(table)
+    if connection.dialect.name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        return sqlite_insert(table)
+    return insert(table)
 
 
 def _normalize_status(
@@ -282,6 +307,7 @@ class SqlDocumentCaptureAttemptRepository:
         reason: str | DocumentCaptureReason | None = None,
         doc_count: int = 0,
         run_id: str | None = None,
+        operation_id: str | None = None,
         attempted_at: datetime | str | None = None,
     ) -> DocumentCaptureAttemptRecord:
         normalized_status = _normalize_status(status)
@@ -291,24 +317,67 @@ class SqlDocumentCaptureAttemptRepository:
             "tenant_id": normalize_uuid_string(tenant_id),
             "project_id": normalize_uuid_string(project_id),
             "run_id": normalize_uuid_string(run_id) if run_id else None,
+            "operation_id": (
+                normalize_uuid_string(operation_id) if operation_id else None
+            ),
             "status": normalized_status.value,
             "reason": str(reason).strip()[:1000] if reason else None,
             "doc_count": max(0, int(doc_count)),
             "attempted_at": now,
             "created_at": _now(),
         }
+        created = True
         with self._engine.begin() as connection:
-            connection.execute(insert(DOCUMENT_CAPTURE_ATTEMPTS_TABLE).values(**values))
-            row = (
-                connection.execute(
-                    select(DOCUMENT_CAPTURE_ATTEMPTS_TABLE)
-                    .where(DOCUMENT_CAPTURE_ATTEMPTS_TABLE.c.id == values["id"])
-                    .limit(1)
+            if values["operation_id"] is not None:
+                stmt = _dialect_insert(
+                    DOCUMENT_CAPTURE_ATTEMPTS_TABLE, connection
+                ).values(**values)
+                if hasattr(stmt, "on_conflict_do_nothing"):
+                    if connection.dialect.name == "postgresql":
+                        stmt = stmt.on_conflict_do_nothing(
+                            index_elements=[
+                                DOCUMENT_CAPTURE_ATTEMPTS_TABLE.c.tenant_id,
+                                DOCUMENT_CAPTURE_ATTEMPTS_TABLE.c.operation_id,
+                            ],
+                            index_where=DOCUMENT_CAPTURE_ATTEMPTS_TABLE.c.operation_id.is_not(
+                                None
+                            ),
+                        )
+                    else:
+                        stmt = stmt.on_conflict_do_nothing()
+                insert_result = connection.execute(stmt)
+                created = insert_result.rowcount == 1
+                row = (
+                    connection.execute(
+                        select(DOCUMENT_CAPTURE_ATTEMPTS_TABLE)
+                        .where(
+                            and_(
+                                DOCUMENT_CAPTURE_ATTEMPTS_TABLE.c.tenant_id
+                                == values["tenant_id"],
+                                DOCUMENT_CAPTURE_ATTEMPTS_TABLE.c.operation_id
+                                == values["operation_id"],
+                            )
+                        )
+                        .limit(1)
+                    )
+                    .mappings()
+                    .one()
                 )
-                .mappings()
-                .one()
-            )
-        record_document_capture_attempt(status=normalized_status.value)
+            else:
+                connection.execute(
+                    insert(DOCUMENT_CAPTURE_ATTEMPTS_TABLE).values(**values)
+                )
+                row = (
+                    connection.execute(
+                        select(DOCUMENT_CAPTURE_ATTEMPTS_TABLE)
+                        .where(DOCUMENT_CAPTURE_ATTEMPTS_TABLE.c.id == values["id"])
+                        .limit(1)
+                    )
+                    .mappings()
+                    .one()
+                )
+        if created:
+            record_document_capture_attempt(status=normalized_status.value)
         return _attempt_from_mapping(row)
 
     def find_project_by_number(
@@ -444,6 +513,18 @@ class SqlDocumentCaptureAttemptRepository:
             .group_by(attempts_table.c.tenant_id, attempts_table.c.project_id)
             .subquery()
         )
+        latest_succeeded = (
+            select(
+                attempts_table.c.tenant_id.label("tenant_id"),
+                attempts_table.c.project_id.label("project_id"),
+                func.max(attempts_table.c.attempted_at).label("latest_succeeded_at"),
+            )
+            .where(
+                attempts_table.c.status == DocumentCaptureAttemptStatus.SUCCEEDED.value
+            )
+            .group_by(attempts_table.c.tenant_id, attempts_table.c.project_id)
+            .subquery()
+        )
         target_documents = (
             select(
                 DOCUMENTS_TABLE.c.tenant_id.label("tenant_id"),
@@ -451,8 +532,13 @@ class SqlDocumentCaptureAttemptRepository:
                 func.count().label("target_document_count"),
             )
             .where(
-                DOCUMENTS_TABLE.c.document_type.in_(
-                    [DocumentType.INVITATION.value, DocumentType.TOR.value]
+                and_(
+                    DOCUMENTS_TABLE.c.document_type.in_(
+                        [DocumentType.INVITATION.value, DocumentType.TOR.value]
+                    ),
+                    DOCUMENTS_TABLE.c.is_current.is_(True),
+                    DOCUMENTS_TABLE.c.artifact_verification_status
+                    == ArtifactVerificationStatus.VERIFIED.value,
                 )
             )
             .group_by(DOCUMENTS_TABLE.c.tenant_id, DOCUMENTS_TABLE.c.project_id)
@@ -491,6 +577,7 @@ class SqlDocumentCaptureAttemptRepository:
         no_doc_latest = no_doc_stats.c.no_documents_latest_at
         no_doc_first = no_doc_stats.c.no_documents_first_at
         enqueued_latest = latest_enqueued.c.latest_enqueued_at
+        succeeded_latest = latest_succeeded.c.latest_succeeded_at
         # Ties (equal latest timestamps) resolve to the transient branch.
         latest_is_no_documents = and_(
             no_doc_latest.is_not(None),
@@ -499,6 +586,10 @@ class SqlDocumentCaptureAttemptRepository:
         latest_is_transient = and_(
             transient_latest.is_not(None),
             or_(no_doc_latest.is_(None), transient_latest >= no_doc_latest),
+        )
+        latest_is_incomplete_transient = and_(
+            latest_is_transient,
+            or_(succeeded_latest.is_(None), transient_latest > succeeded_latest),
         )
         # True "latest terminal" timestamp (ties -> transient). coalesce() is
         # wrong here (it always prefers transient even when no_documents is
@@ -575,6 +666,13 @@ class SqlDocumentCaptureAttemptRepository:
                 ),
             )
             .outerjoin(
+                latest_succeeded,
+                and_(
+                    latest_succeeded.c.tenant_id == PROJECTS_TABLE.c.tenant_id,
+                    latest_succeeded.c.project_id == PROJECTS_TABLE.c.id,
+                ),
+            )
+            .outerjoin(
                 target_documents,
                 and_(
                     target_documents.c.tenant_id == PROJECTS_TABLE.c.tenant_id,
@@ -589,7 +687,10 @@ class SqlDocumentCaptureAttemptRepository:
                     PROJECTS_TABLE.c.proposal_submission_date.is_(None),
                     PROJECTS_TABLE.c.proposal_submission_date >= effective_now.date(),
                 ),
-                func.coalesce(target_documents.c.target_document_count, 0) == 0,
+                or_(
+                    func.coalesce(target_documents.c.target_document_count, 0) == 0,
+                    latest_is_incomplete_transient,
+                ),
                 not_(active_enqueue_throttle),
                 not_(transient_exhausted),
                 not_(no_documents_exhausted),

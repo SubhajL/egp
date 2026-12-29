@@ -52,6 +52,7 @@ PROJECTS_TABLE = Table(
     UniqueConstraint(
         "tenant_id", "canonical_project_id", name="projects_tenant_canonical_uq"
     ),
+    UniqueConstraint("tenant_id", "id", name="projects_tenant_id_id_key"),
     CheckConstraint(
         "project_state IN ("
         "'discovered',"

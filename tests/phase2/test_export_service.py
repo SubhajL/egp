@@ -246,13 +246,20 @@ def _ingest_document(
     source_label: str,
     source_status_text: str,
 ) -> None:
+    from tests.support.artifact_fixtures import valid_pdf
+
+    payload_bytes = (
+        valid_pdf(content.decode("utf-8", errors="replace"))
+        if file_name.lower().endswith(".pdf") and not content.startswith(b"%PDF-")
+        else content
+    )
     response = client.post(
         "/v1/documents/ingest",
         json={
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": file_name,
-            "content_base64": base64.b64encode(content).decode("ascii"),
+            "content_base64": base64.b64encode(payload_bytes).decode("ascii"),
             "source_label": source_label,
             "source_status_text": source_status_text,
         },
@@ -296,11 +303,13 @@ def test_export_to_excel_derives_legacy_state_columns_from_db_and_documents(
         source_status_text="ประกาศผู้ชนะการเสนอราคา",
         raw_snapshot={"keyword": "สุขภาพดิจิทัล"},
     )
+    from tests.support.artifact_fixtures import valid_pdf
+
     document_repo.store_document(
         tenant_id=TENANT_ID,
         project_id=project.id,
         file_name="tor-final.pdf",
-        file_bytes=b"final-tor",
+        file_bytes=valid_pdf("final-tor"),
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )

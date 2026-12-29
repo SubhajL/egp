@@ -19,6 +19,12 @@ from egp_db.storage_credentials import StorageCredentialCipher
 from egp_db.artifact_store import S3ArtifactStore, SupabaseArtifactStore
 from egp_worker.browser_downloads import ingest_downloaded_documents
 from egp_worker.workflows.document_ingest import ingest_document_artifact
+from tests.support.artifact_fixtures import valid_pdf
+
+DRAFT_TOR_PDF = valid_pdf("draft-tor")
+WORKER_TOR_PDF = valid_pdf("worker-tor")
+TOR_V1_PDF = valid_pdf("tor-v1")
+ANNOUNCE_V1_PDF = valid_pdf("announce-v1")
 
 TENANT_ID = "11111111-1111-1111-1111-111111111111"
 PROJECT_ID = "22222222-2222-2222-2222-222222222222"
@@ -408,7 +414,7 @@ def test_create_app_uses_database_url_override_for_document_metadata(tmp_path) -
             "tenant_id": TENANT_ID,
             "project_id": PROJECT_ID,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"draft-tor").decode("ascii"),
+            "content_base64": base64.b64encode(DRAFT_TOR_PDF).decode("ascii"),
             "source_label": "ร่างขอบเขตของงาน",
             "source_status_text": "เปิดรับฟังคำวิจารณ์",
         },
@@ -433,7 +439,7 @@ def test_worker_document_ingest_uses_database_url_override(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"worker-tor",
+        file_bytes=WORKER_TOR_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -461,14 +467,14 @@ def test_ingest_downloaded_documents_persists_multiple_downloads(tmp_path) -> No
         downloaded_documents=[
             {
                 "file_name": "tor.pdf",
-                "file_bytes": b"tor-v1",
+                "file_bytes": TOR_V1_PDF,
                 "source_label": "ร่างขอบเขตของงาน",
                 "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
                 "source_page_text": "ประชาพิจารณ์",
             },
             {
                 "file_name": "announcement.pdf",
-                "file_bytes": b"announce-v1",
+                "file_bytes": ANNOUNCE_V1_PDF,
                 "source_label": "ประกาศเชิญชวน",
                 "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
                 "source_page_text": "",
@@ -520,7 +526,7 @@ def test_ingest_downloaded_documents_forwards_artifact_storage_config(
         downloaded_documents=[
             {
                 "file_name": "tor.pdf",
-                "file_bytes": b"tor-v1",
+                "file_bytes": TOR_V1_PDF,
                 "source_label": "ร่างขอบเขตของงาน",
                 "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
             }
@@ -547,7 +553,7 @@ def test_ingest_downloaded_documents_logs_start_and_success(tmp_path, caplog) ->
         downloaded_documents=[
             {
                 "file_name": "tor.pdf",
-                "file_bytes": b"tor-v1",
+                "file_bytes": TOR_V1_PDF,
                 "source_label": "ร่างขอบเขตของงาน",
                 "source_status_text": "เปิดรับฟังคำวิจารณ์",
             }
@@ -592,7 +598,7 @@ def test_ingest_downloaded_documents_logs_failure_before_reraise(
             downloaded_documents=[
                 {
                     "file_name": "tor.pdf",
-                    "file_bytes": b"tor-v1",
+                    "file_bytes": TOR_V1_PDF,
                     "source_label": "ร่างขอบเขตของงาน",
                     "source_status_text": "เปิดรับฟังคำวิจารณ์",
                 }
@@ -713,7 +719,7 @@ def test_create_app_supports_supabase_storage_backend(tmp_path) -> None:
             "tenant_id": TENANT_ID,
             "project_id": PROJECT_ID,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"draft-tor").decode("ascii"),
+            "content_base64": base64.b64encode(DRAFT_TOR_PDF).decode("ascii"),
             "source_label": "ร่างขอบเขตของงาน",
             "source_status_text": "เปิดรับฟังคำวิจารณ์",
         },
@@ -748,7 +754,7 @@ def test_api_document_ingest_uses_google_drive_for_connected_tenant(tmp_path) ->
             "tenant_id": TENANT_ID,
             "project_id": PROJECT_ID,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"draft-tor").decode("ascii"),
+            "content_base64": base64.b64encode(DRAFT_TOR_PDF).decode("ascii"),
             "source_label": "ร่างขอบเขตของงาน",
             "source_status_text": "เปิดรับฟังคำวิจารณ์",
         },
@@ -785,7 +791,7 @@ def test_api_document_ingest_dual_writes_managed_backup_for_google_drive_tenant(
             "tenant_id": TENANT_ID,
             "project_id": PROJECT_ID,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"draft-tor").decode("ascii"),
+            "content_base64": base64.b64encode(DRAFT_TOR_PDF).decode("ascii"),
             "source_label": "ร่างขอบเขตของงาน",
             "source_status_text": "เปิดรับฟังคำวิจารณ์",
         },
@@ -799,7 +805,7 @@ def test_api_document_ingest_dual_writes_managed_backup_for_google_drive_tenant(
     assert row is not None
     assert row[0] == "google_drive:drive-file-id"
     assert row[1] is not None
-    assert (tmp_path / "artifacts" / row[1]).read_bytes() == b"draft-tor"
+    assert (tmp_path / "artifacts" / row[1]).read_bytes() == DRAFT_TOR_PDF
 
 
 def test_worker_document_ingest_supports_supabase_storage_backend(tmp_path) -> None:
@@ -819,7 +825,7 @@ def test_worker_document_ingest_supports_supabase_storage_backend(tmp_path) -> N
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"worker-tor",
+        file_bytes=WORKER_TOR_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -852,7 +858,7 @@ def test_worker_document_ingest_uses_google_drive_for_connected_tenant(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"worker-tor",
+        file_bytes=WORKER_TOR_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -884,7 +890,7 @@ def test_api_document_ingest_uses_onedrive_for_connected_tenant(tmp_path) -> Non
             "tenant_id": TENANT_ID,
             "project_id": PROJECT_ID,
             "file_name": "tor.pdf",
-            "content_base64": base64.b64encode(b"draft-tor").decode("ascii"),
+            "content_base64": base64.b64encode(DRAFT_TOR_PDF).decode("ascii"),
             "source_label": "ร่างขอบเขตของงาน",
             "source_status_text": "เปิดรับฟังคำวิจารณ์",
         },
@@ -913,7 +919,7 @@ def test_worker_document_ingest_uses_onedrive_for_connected_tenant(tmp_path) -> 
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"worker-tor",
+        file_bytes=WORKER_TOR_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -941,7 +947,7 @@ def test_worker_document_ingest_dual_writes_managed_backup_for_onedrive_tenant(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"worker-tor",
+        file_bytes=WORKER_TOR_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -951,4 +957,4 @@ def test_worker_document_ingest_dual_writes_managed_backup_for_onedrive_tenant(
     assert result.document.managed_backup_storage_key is not None
     assert (
         tmp_path / "artifacts" / result.document.managed_backup_storage_key
-    ).read_bytes() == b"worker-tor"
+    ).read_bytes() == WORKER_TOR_PDF

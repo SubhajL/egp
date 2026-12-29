@@ -43,10 +43,17 @@ class ProjectPersistenceMixin:
 
         with self._engine.begin() as connection:
             existing_row = self._find_existing_row(
-                connection, tenant_id=tenant_id, record=record
+                connection,
+                tenant_id=tenant_id,
+                record=record,
+                for_update=True,
             )
 
             if existing_row is None:
+                if record.project_state is ProjectState.TOR_DOWNLOADED:
+                    raise ValueError(
+                        "tor_downloaded requires verified capture completion"
+                    )
                 candidate_project_id = str(uuid4())
                 row = self._upsert_project_by_canonical(
                     connection,
@@ -65,6 +72,13 @@ class ProjectPersistenceMixin:
 
             if existing_row is not None:
                 existing = _project_from_mapping(existing_row)
+                if (
+                    record.project_state is ProjectState.TOR_DOWNLOADED
+                    and existing.project_state is not ProjectState.TOR_DOWNLOADED
+                ):
+                    raise ValueError(
+                        "tor_downloaded requires verified capture completion"
+                    )
                 transition = transition_state(
                     current_state=existing.project_state,
                     next_state=record.project_state,
@@ -229,21 +243,20 @@ class ProjectPersistenceMixin:
                 },
             )
         connection.execute(statement)
-        return (
-            connection.execute(
-                select(PROJECTS_TABLE)
-                .where(
-                    and_(
-                        PROJECTS_TABLE.c.tenant_id == tenant_id,
-                        PROJECTS_TABLE.c.canonical_project_id
-                        == record.canonical_project_id,
-                    )
+        fetch_stmt = (
+            select(PROJECTS_TABLE)
+            .where(
+                and_(
+                    PROJECTS_TABLE.c.tenant_id == tenant_id,
+                    PROJECTS_TABLE.c.canonical_project_id
+                    == record.canonical_project_id,
                 )
-                .limit(1)
             )
-            .mappings()
-            .one()
+            .limit(1)
         )
+        if connection.dialect.name == "postgresql":
+            fetch_stmt = fetch_stmt.with_for_update()
+        return connection.execute(fetch_stmt).mappings().one()
 
 
 def _dialect_insert(table, connection):

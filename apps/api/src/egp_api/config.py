@@ -49,6 +49,32 @@ def get_crawler_agent_protocol(
     raise RuntimeError("EGP_CRAWLER_AGENT_PROTOCOL must be one of: off, shadow, primary")
 
 
+def get_verified_artifact_serving_enforced(
+    override: bool | str | None = None,
+) -> bool:
+    """Resolve whether verified artifact serving enforcement is active (C1-E).
+
+    Defaults to ``True`` so unverified/tampered artifacts are never served as
+    approved. Setting ``EGP_VERIFIED_ARTIFACT_SERVING_ENFORCED=false`` enables
+    the documented legacy serving rollback path; malformed values fail closed
+    at startup with ``RuntimeError``.
+    """
+
+    if override is not None:
+        if isinstance(override, bool):
+            return override
+        raw = str(override).strip().lower()
+    else:
+        raw = os.getenv("EGP_VERIFIED_ARTIFACT_SERVING_ENFORCED", "true").strip().lower()
+    if not raw:
+        return True
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise RuntimeError("EGP_VERIFIED_ARTIFACT_SERVING_ENFORCED must be a boolean (true/false)")
+
+
 def validate_background_runtime_topology(
     *,
     database_url: str,

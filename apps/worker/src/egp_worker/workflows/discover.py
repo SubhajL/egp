@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
@@ -19,6 +20,7 @@ from egp_crawler_core.discovery_authorization import (
     require_discovery_authorization,
 )
 from egp_crawler_core.candidate_key import compute_candidate_key
+from egp_crawler_core.document_collection import DocumentCollectionResult
 from egp_crawler_core.invitation_rules import is_discoverable_stage_status
 from egp_db.google_drive import GoogleDriveOAuthConfig
 from egp_db.abnormal_run_completion import complete_abnormal_run
@@ -28,6 +30,9 @@ from egp_db.repositories.candidate_attempt_repo import (
     SqlCandidateAttemptRepository,
     create_candidate_attempt_repository,
 )
+from egp_db.repositories.capture_completion_repo import (
+    create_capture_completion_repository,
+)
 from egp_db.repositories.document_capture_attempt_repo import (
     DocumentCaptureAttemptRecord,
     SqlDocumentCaptureAttemptRepository,
@@ -36,7 +41,11 @@ from egp_db.repositories.document_capture_attempt_repo import (
 from egp_db.repositories.billing_repo import create_billing_repository
 from egp_db.repositories.document_repo import DocumentRecord, StoreDocumentResult
 from egp_db.repositories.profile_repo import create_profile_repository
-from egp_db.repositories.project_repo import ProjectRecord, SqlProjectRepository
+from egp_db.repositories.project_repo import (
+    ProjectRecord,
+    SqlProjectRepository,
+    create_project_repository,
+)
 from egp_db.repositories.run_repo import CrawlRunDetail, SqlRunRepository, create_run_repository
 from egp_shared_types.project_events import DiscoveredProjectEvent
 from egp_shared_types.enums import (
@@ -434,14 +443,16 @@ def _build_discover_task_failure_result(
 def _document_capture_attempt_status_for_payload(
     *,
     discovered: dict[str, object],
-    downloaded_documents: list[object],
+    downloaded_documents: list[object] | DocumentCollectionResult,
     failed: bool = False,
 ) -> DocumentCaptureAttemptStatus:
-    if failed:
-        return DocumentCaptureAttemptStatus.FAILED
     collection_status = str(discovered.get("document_collection_status") or "").strip()
+    if not collection_status and isinstance(downloaded_documents, DocumentCollectionResult):
+        collection_status = downloaded_documents.status
     if collection_status == "timeout":
         return DocumentCaptureAttemptStatus.TIMEOUT
+    if failed:
+        return DocumentCaptureAttemptStatus.FAILED
     if collection_status == "failed":
         return DocumentCaptureAttemptStatus.FAILED
     if downloaded_documents:
@@ -467,11 +478,14 @@ def _document_capture_attempt_reason_for_payload(
     discovered: dict[str, object],
     failed_error: str | None = None,
 ) -> str | None:
-    if failed_error:
-        return DocumentCaptureReason.FAILED.value
     collection_status = str(discovered.get("document_collection_status") or "").strip()
+    raw_downloaded = discovered.get("downloaded_documents")
+    if not collection_status and isinstance(raw_downloaded, DocumentCollectionResult):
+        collection_status = raw_downloaded.status
     if collection_status == "timeout":
         return DocumentCaptureReason.TIMEOUT.value
+    if failed_error:
+        return DocumentCaptureReason.FAILED.value
     if collection_status == "failed":
         return DocumentCaptureReason.FAILED.value
     raw_reason = str(discovered.get("document_collection_reason") or "").strip()
@@ -916,13 +930,23 @@ def run_discover_workflow(
         *,
         project_id: str,
         discovered: dict[str, object],
-        downloaded_documents: list[object],
+        downloaded_documents: Sequence[object],
         failed: bool = False,
         failed_error: str | None = None,
+        doc_count_override: int | None = None,
+        operation_id: str | None = None,
     ) -> DocumentCaptureAttemptRecord | None:
-        if database_url is None or (
-            not _is_backfill_trigger(trigger_type) and exact_canary_target is None
-        ):
+        collection_status = str(discovered.get("document_collection_status") or "").strip()
+        if not collection_status and isinstance(downloaded_documents, DocumentCollectionResult):
+            collection_status = downloaded_documents.status
+        should_record = (
+            _is_backfill_trigger(trigger_type)
+            or exact_canary_target is not None
+            or operation_id is not None
+            or failed
+            or collection_status in {"failed", "timeout"}
+        )
+        if database_url is None or not should_record:
             return None
         repository = create_document_capture_attempt_repository(
             database_url=database_url,
@@ -930,19 +954,29 @@ def run_discover_workflow(
         )
         status = _document_capture_attempt_status_for_payload(
             discovered=discovered,
-            downloaded_documents=downloaded_documents,
+            downloaded_documents=(
+                downloaded_documents
+                if isinstance(downloaded_documents, DocumentCollectionResult)
+                else list(downloaded_documents)
+            ),
             failed=failed,
+        )
+        resolved_doc_count = (
+            doc_count_override
+            if doc_count_override is not None
+            else (0 if failed else len(downloaded_documents))
         )
         capture_attempt = repository.record_attempt(
             tenant_id=tenant_id,
             project_id=project_id,
             run_id=run.id,
+            operation_id=operation_id,
             status=status,
             reason=_document_capture_attempt_reason_for_payload(
                 discovered=discovered,
                 failed_error=failed_error,
             ),
-            doc_count=len(downloaded_documents),
+            doc_count=resolved_doc_count,
         )
         capture_recorded_project_ids.add(project_id)
         return capture_attempt
@@ -1059,8 +1093,22 @@ def run_discover_workflow(
                 raw_snapshot=safe_discovered,
             )
             project = project_event_sink.record_discovery(event)
-            downloaded_documents = list(discovered.get("downloaded_documents") or [])
-            if downloaded_documents:
+            raw_downloaded = discovered.get("downloaded_documents")
+            downloaded_documents = (
+                raw_downloaded
+                if isinstance(raw_downloaded, DocumentCollectionResult)
+                else list(raw_downloaded or [])
+            )
+            capture_execution_sink: list[object] = []
+            capture_operation_id: str | None = None
+            capture_operation_failed = False
+            capture_operation_failure_reason: str | None = None
+            canonical_doc_count: int | None = None
+            should_ingest_docs = bool(downloaded_documents) or (
+                isinstance(downloaded_documents, DocumentCollectionResult)
+                and downloaded_documents.status in {"failed", "timeout"}
+            )
+            if should_ingest_docs:
                 logger.info(
                     "Project document ingest started for %s",
                     project.id,
@@ -1090,11 +1138,52 @@ def run_discover_workflow(
                     tenant_id=tenant_id,
                     project_id=project.id,
                     downloaded_documents=downloaded_documents,
+                    run_id=run.id,
+                    task_id=task.id,
+                    origin="worker",
+                    source_status_text=str(discovered.get("source_status_text") or ""),
+                    raw_snapshot=safe_discovered,
+                    allow_promotion=True,
+                    execution_result_sink=capture_execution_sink,
                 )
+                if capture_execution_sink:
+                    execution = capture_execution_sink[-1]
+                    capture_operation_id = execution.operation.id
+                    canonical_doc_count = execution.operation.distinct_stored_document_count
+                    if execution.operation.status.value == "failed":
+                        capture_operation_failed = True
+                        capture_operation_failure_reason = execution.operation.failure_reason
+                    if execution.promoted and (
+                        project_repository is not None or database_url is not None
+                    ):
+                        refreshed_repo = (
+                            project_repository
+                            if project_repository is not None
+                            else create_project_repository(
+                                database_url=str(database_url),
+                                bootstrap_schema=False,
+                            )
+                        )
+                        refreshed_project = refreshed_repo.get_project(
+                            tenant_id=tenant_id,
+                            project_id=project.id,
+                        )
+                        if refreshed_project is not None:
+                            project = refreshed_project
+                elif ingested_documents:
+                    distinct_ids = {
+                        getattr(getattr(item, "document", None), "id", None) or f"idx:{idx}"
+                        for idx, item in enumerate(ingested_documents)
+                    }
+                    canonical_doc_count = len(distinct_ids)
             capture_attempt = _record_capture_attempt(
                 project_id=project.id,
                 discovered=discovered,
                 downloaded_documents=downloaded_documents,
+                failed=capture_operation_failed,
+                failed_error=capture_operation_failure_reason,
+                doc_count_override=canonical_doc_count,
+                operation_id=capture_operation_id,
             )
             run_repository.mark_task_finished(
                 task.id, status="succeeded", result_json={"project_id": project.id}
@@ -1142,12 +1231,36 @@ def run_discover_workflow(
             )
             if project is not None and project.id not in capture_recorded_project_ids:
                 try:
+                    failed_doc_count = 0
+                    failed_operation_id: str | None = None
+                    if database_url is not None:
+                        try:
+                            latest_op = create_capture_completion_repository(
+                                database_url=database_url,
+                                bootstrap_schema=False,
+                            ).get_latest_operation_for_project(
+                                tenant_id=tenant_id,
+                                project_id=project.id,
+                            )
+                            if latest_op is not None and latest_op.run_id == run.id:
+                                failed_doc_count = latest_op.distinct_stored_document_count
+                                failed_operation_id = latest_op.id
+                        except Exception:
+                            failed_doc_count = 0
+                    raw_downloaded_for_error = discovered.get("downloaded_documents")
+                    preserved_downloaded = (
+                        raw_downloaded_for_error
+                        if isinstance(raw_downloaded_for_error, DocumentCollectionResult)
+                        else list(raw_downloaded_for_error or [])
+                    )
                     _record_capture_attempt(
                         project_id=project.id,
                         discovered=discovered,
-                        downloaded_documents=list(discovered.get("downloaded_documents") or []),
+                        downloaded_documents=preserved_downloaded,
                         failed=True,
                         failed_error=str(exc),
+                        doc_count_override=failed_doc_count,
+                        operation_id=failed_operation_id,
                     )
                 except Exception:
                     logger.warning(

@@ -53,6 +53,13 @@ class ProjectIngestService:
             raise ValueError(
                 "discovery must originate from an in-scope (invitation/pre-award) stage"
             )
+        requested_state = (
+            event.project_state
+            if isinstance(event.project_state, ProjectState)
+            else ProjectState(str(event.project_state))
+        )
+        if requested_state is ProjectState.TOR_DOWNLOADED:
+            raise ValueError("tor_downloaded requires verified capture completion")
         record = build_project_upsert_record(
             tenant_id=event.tenant_id,
             project_number=event.project_number,
@@ -126,6 +133,13 @@ class ProjectIngestService:
         *,
         event: ProjectStatusUpdateEvent,
     ) -> ProjectRecord:
+        requested_state = (
+            event.project_state
+            if isinstance(event.project_state, ProjectState)
+            else ProjectState(str(event.project_state))
+        )
+        if requested_state is ProjectState.TOR_DOWNLOADED:
+            raise ValueError("tor_downloaded requires verified capture completion")
         return self._repository.transition_project(
             tenant_id=event.tenant_id,
             project_id=event.project_id,

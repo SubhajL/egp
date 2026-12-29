@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from datetime import UTC, datetime
 import logging
 import mimetypes
 
@@ -15,11 +17,25 @@ from egp_db.tenant_storage_resolver import (
     decode_provider_storage_key,
     encode_provider_storage_key,
 )
+from egp_document_classifier.artifact_validation import (
+    DEFAULT_POLICY,
+    validate_artifact,
+)
 from egp_document_classifier.classifier import derive_artifact_bucket
 from egp_document_classifier.diff_engine import ComparisonScope
-from egp_shared_types.enums import ArtifactBucket, DocumentPhase, DocumentType
+from egp_shared_types.enums import (
+    ArtifactBucket,
+    ArtifactVerificationStatus,
+    DocumentPhase,
+    DocumentType,
+)
 
-from .document_models import DocumentDiffRecord, DocumentRecord, StoreDocumentResult
+from .document_models import (
+    DocumentArtifactUnverifiedError,
+    DocumentDiffRecord,
+    DocumentRecord,
+    StoreDocumentResult,
+)
 from .document_schema import DOCUMENTS_TABLE, DOCUMENT_DIFFS_TABLE, METADATA
 from .document_utils import (
     _document_from_mapping,
@@ -87,6 +103,13 @@ class DocumentPersistenceMixin:
             size_bytes=stored_document.size_bytes,
             is_current=stored_document.is_current,
             supersedes_document_id=stored_document.supersedes_document_id,
+            artifact_verification_status=stored_document.artifact_verification_status,
+            artifact_verified_format=stored_document.artifact_verified_format,
+            artifact_verified_at=(
+                _to_db_timestamp(stored_document.artifact_verified_at)
+                if stored_document.artifact_verified_at is not None
+                else None
+            ),
             created_at=_to_db_timestamp(stored_document.created_at),
         )
         if hasattr(statement, "on_conflict_do_nothing"):
@@ -289,12 +312,16 @@ class DocumentPersistenceMixin:
         source_status_text: str,
         source_page_text: str = "",
         project_state: str | None = None,
+        on_persisted_in_connection: Callable[[object, DocumentRecord, bool], None]
+        | None = None,
     ) -> StoreDocumentResult:
+        validated_artifact = validate_artifact(file_bytes, file_name=file_name)
+        verified_at_iso = datetime.now(UTC).isoformat()
         tenant_id = normalize_uuid_string(tenant_id)
         project_id = normalize_uuid_string(project_id)
         from egp_db.repositories import document_repo
 
-        document_sha256 = document_repo.hash_file(file_bytes)
+        document_sha256 = validated_artifact.sha256
         document_type, document_phase = document_repo.classify_document(
             label=source_label,
             source_status_text=source_status_text,
@@ -314,6 +341,9 @@ class DocumentPersistenceMixin:
             sha256=document_sha256,
             document_type=document_type,
             document_phase=document_phase,
+            artifact_verification_status=ArtifactVerificationStatus.VERIFIED.value,
+            artifact_verified_format=validated_artifact.format,
+            artifact_verified_at=verified_at_iso,
         )
         safe_name = _sanitize_file_name(file_name)
         blob_key = f"tenants/{tenant_id}/projects/{project_id}/artifacts/{draft_document.sha256}/{safe_name}"
@@ -332,7 +362,15 @@ class DocumentPersistenceMixin:
                     document_phase=draft_document.document_phase,
                 )
                 if existing is not None:
+                    if (
+                        existing.artifact_verification_status
+                        == ArtifactVerificationStatus.QUARANTINED.value
+                    ):
+                        raise DocumentArtifactUnverifiedError(
+                            "document_quarantined", document_id=existing.id
+                        )
                     repaired_existing = existing
+                    repaired_storage = False
                     if not self._document_artifact_exists(
                         tenant_id=tenant_id,
                         document=existing,
@@ -344,6 +382,57 @@ class DocumentPersistenceMixin:
                             file_bytes=file_bytes,
                             content_type=content_type,
                         )
+                        repaired_storage = True
+                    if (
+                        repaired_existing.artifact_verification_status
+                        != ArtifactVerificationStatus.VERIFIED.value
+                    ):
+                        # Legacy unattested row: bounded primary-first readback before upgrading status
+                        verified_content, _ = self._read_and_verify_document_content(
+                            tenant_id=tenant_id,
+                            document=repaired_existing,
+                            enforce_verified=False,
+                            policy=DEFAULT_POLICY,
+                        )
+                        rechecked = validate_artifact(
+                            verified_content.file_bytes,
+                            file_name=repaired_existing.file_name,
+                        )
+                        if rechecked.sha256 != repaired_existing.sha256:
+                            raise DocumentArtifactUnverifiedError(
+                                "stored_digest_mismatch",
+                                document_id=repaired_existing.id,
+                            )
+                        connection.execute(
+                            update(DOCUMENTS_TABLE)
+                            .where(
+                                and_(
+                                    DOCUMENTS_TABLE.c.tenant_id == tenant_id,
+                                    DOCUMENTS_TABLE.c.id == repaired_existing.id,
+                                )
+                            )
+                            .values(
+                                size_bytes=rechecked.size_bytes,
+                                artifact_verification_status=ArtifactVerificationStatus.VERIFIED.value,
+                                artifact_verified_format=rechecked.format,
+                                artifact_verified_at=_to_db_timestamp(verified_at_iso),
+                            )
+                        )
+                        refreshed_row = (
+                            connection.execute(
+                                select(DOCUMENTS_TABLE)
+                                .where(
+                                    and_(
+                                        DOCUMENTS_TABLE.c.tenant_id == tenant_id,
+                                        DOCUMENTS_TABLE.c.id == repaired_existing.id,
+                                    )
+                                )
+                                .limit(1)
+                            )
+                            .mappings()
+                            .one()
+                        )
+                        repaired_existing = _document_from_mapping(refreshed_row)
                     logger.info(
                         "Duplicate document replay detected for %s",
                         file_name,
@@ -356,8 +445,11 @@ class DocumentPersistenceMixin:
                             "document_sha256": draft_document.sha256,
                             "document_type": draft_document.document_type.value,
                             "document_phase": draft_document.document_phase.value,
+                            "repaired_storage": repaired_storage,
                         },
                     )
+                    if on_persisted_in_connection is not None:
+                        on_persisted_in_connection(connection, repaired_existing, False)
                     return StoreDocumentResult(
                         created=False,
                         document=repaired_existing,
@@ -483,6 +575,9 @@ class DocumentPersistenceMixin:
                     sha256=document_sha256,
                     document_type=document_type,
                     document_phase=document_phase,
+                    artifact_verification_status=ArtifactVerificationStatus.VERIFIED.value,
+                    artifact_verified_format=validated_artifact.format,
+                    artifact_verified_at=verified_at_iso,
                 )
 
                 if current_same_class is not None:
@@ -523,6 +618,17 @@ class DocumentPersistenceMixin:
                             "cleanup_count": cleanup_count,
                         },
                     )
+                    if (
+                        persisted_document.artifact_verification_status
+                        == ArtifactVerificationStatus.QUARANTINED.value
+                    ):
+                        raise DocumentArtifactUnverifiedError(
+                            "document_quarantined", document_id=persisted_document.id
+                        )
+                    if on_persisted_in_connection is not None:
+                        on_persisted_in_connection(
+                            connection, persisted_document, False
+                        )
                     return StoreDocumentResult(
                         created=False,
                         document=persisted_document,
@@ -559,6 +665,9 @@ class DocumentPersistenceMixin:
                             project_id=project_id,
                             diff_record=diff_record,
                         )
+
+                if on_persisted_in_connection is not None:
+                    on_persisted_in_connection(connection, stored_document, True)
 
                 return StoreDocumentResult(
                     created=True,
@@ -634,6 +743,8 @@ class DocumentPersistenceMixin:
                 }
                 for document in documents
                 if document.is_current
+                and document.artifact_verification_status
+                == ArtifactVerificationStatus.VERIFIED.value
             ]
         )
 

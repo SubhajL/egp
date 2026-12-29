@@ -24,6 +24,7 @@ from egp_shared_types.enums import (
     ProjectState,
 )
 from egp_shared_types.exact_canary import ExactIngestionCanaryTarget
+from tests.support.artifact_fixtures import valid_pdf as _valid_pdf_bytes
 from egp_worker.browser_discovery import (
     BrowserDiscoverySettings,
     LiveDiscoveryPartialError,
@@ -566,7 +567,7 @@ def test_run_worker_job_backfill_records_success_doc_count(tmp_path) -> None:
                     "downloaded_documents": [
                         {
                             "file_name": "invite.pdf",
-                            "file_bytes": b"invite",
+                            "file_bytes": _valid_pdf_bytes("invite"),
                             "source_label": "ประกาศเชิญชวน",
                             "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
                             "source_page_text": "",
@@ -642,7 +643,7 @@ def test_exact_canary_records_run_linked_successful_document_capture(tmp_path) -
                 "downloaded_documents": [
                     {
                         "file_name": "invite.pdf",
-                        "file_bytes": b"invite",
+                        "file_bytes": _valid_pdf_bytes("invite"),
                         "source_label": "ประกาศเชิญชวน",
                         "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
                         "source_page_text": "",

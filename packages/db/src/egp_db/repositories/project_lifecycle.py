@@ -34,26 +34,35 @@ class ProjectLifecycleMixin:
         normalized_run_id = _normalize_run_id(run_id)
 
         with self._engine.begin() as connection:
-            row = (
-                connection.execute(
-                    select(PROJECTS_TABLE)
-                    .where(
-                        and_(
-                            PROJECTS_TABLE.c.tenant_id == normalized_tenant_id,
-                            PROJECTS_TABLE.c.id == normalized_project_id,
-                        )
+            select_stmt = (
+                select(PROJECTS_TABLE)
+                .where(
+                    and_(
+                        PROJECTS_TABLE.c.tenant_id == normalized_tenant_id,
+                        PROJECTS_TABLE.c.id == normalized_project_id,
                     )
-                    .limit(1)
                 )
-                .mappings()
-                .first()
+                .limit(1)
             )
+            if connection.dialect.name == "postgresql":
+                select_stmt = select_stmt.with_for_update()
+            row = connection.execute(select_stmt).mappings().first()
             if row is None:
                 raise KeyError(project_id)
             existing = _project_from_mapping(row)
+            resolved_next_state = (
+                next_state
+                if isinstance(next_state, ProjectState)
+                else ProjectState(str(next_state))
+            )
+            if (
+                resolved_next_state is ProjectState.TOR_DOWNLOADED
+                and existing.project_state is not ProjectState.TOR_DOWNLOADED
+            ):
+                raise ValueError("tor_downloaded requires verified capture completion")
             transition = transition_state(
                 current_state=existing.project_state,
-                next_state=next_state,
+                next_state=resolved_next_state,
                 closed_reason=closed_reason,
             )
             connection.execute(

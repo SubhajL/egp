@@ -2343,6 +2343,9 @@ def test_collect_documents_for_payload_does_not_use_signal_timeout_wrapper(
         },
     }
 
+    from tests.support.artifact_fixtures import valid_pdf
+
+    invite_pdf = valid_pdf("invite")
     monkeypatch.setattr(
         "egp_worker.browser_discovery._run_project_extraction_with_timeout",
         lambda *args, **kwargs: (_ for _ in ()).throw(
@@ -2354,7 +2357,7 @@ def test_collect_documents_for_payload_does_not_use_signal_timeout_wrapper(
         lambda page, source_status_text, source_page_text, project_state: [
             {
                 "file_name": "invite.pdf",
-                "file_bytes": b"invite",
+                "file_bytes": invite_pdf,
                 "source_label": "ประกาศเชิญชวน",
             }
         ],
@@ -2371,7 +2374,7 @@ def test_collect_documents_for_payload_does_not_use_signal_timeout_wrapper(
     assert updated["downloaded_documents"] == [
         {
             "file_name": "invite.pdf",
-            "file_bytes": b"invite",
+            "file_bytes": invite_pdf,
             "source_label": "ประกาศเชิญชวน",
         }
     ]
@@ -3118,7 +3121,8 @@ def test_open_and_extract_project_promotes_state_from_downloaded_artifacts(
 
     assert payload is not None
     assert payload["artifact_bucket"] == ArtifactBucket.FINAL_TOR_DOWNLOADED.value
-    assert payload["project_state"] == ProjectState.TOR_DOWNLOADED.value
+    # C1-C: browser discovery never promotes TOR_DOWNLOADED from labels alone.
+    assert payload["project_state"] == ProjectState.OPEN_INVITATION.value
 
 
 def test_open_and_extract_project_preserves_exact_row_status_text(monkeypatch) -> None:

@@ -75,6 +75,30 @@ class DocumentCaptureReason(StrEnum):
     RETRY_EXHAUSTED = "retry_exhausted"
 
 
+class ArtifactVerificationStatus(StrEnum):
+    """Persisted verification status of a stored document artifact."""
+
+    VERIFIED = "verified"
+    QUARANTINED = "quarantined"
+
+
+class CaptureCompletionStatus(StrEnum):
+    """Lifecycle status of a durable capture-completion operation."""
+
+    RESERVED = "reserved"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class CaptureBindingStatus(StrEnum):
+    """Lifecycle status of one required obligation binding inside an operation."""
+
+    PENDING = "pending"
+    STORED = "stored"
+    VERIFIED = "verified"
+    FAILED = "failed"
+
+
 class ArtifactBucket(StrEnum):
     PRICING_ONLY = "pricing_only"
     INVITATION_PLUS_PRICING = "invitation_plus_pricing"

@@ -29,6 +29,9 @@ class DocumentRecord:
     is_current: bool
     supersedes_document_id: str | None
     created_at: str
+    artifact_verification_status: str | None = None
+    artifact_verified_format: str | None = None
+    artifact_verified_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +93,15 @@ class DocumentArtifactReadError(RuntimeError):
         super().__init__(
             f"failed to read document artifact {document_id} from {provider}: {cause}"
         )
+
+
+class DocumentArtifactUnverifiedError(ValueError):
+    """Raised when an artifact is unverified, quarantined, unsupported, or tampered."""
+
+    def __init__(self, reason: str, *, document_id: str | None = None) -> None:
+        self.reason = reason
+        self.document_id = document_id
+        super().__init__(reason)
 
 
 @dataclass(frozen=True, slots=True)
