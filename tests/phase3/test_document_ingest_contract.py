@@ -52,13 +52,20 @@ def _api_ingest(
     file_name: str,
     file_bytes: bytes,
 ) -> dict[str, Any]:
+    from tests.support.artifact_fixtures import valid_pdf
+
+    payload_bytes = (
+        valid_pdf(file_bytes.decode("utf-8", errors="replace"))
+        if file_name.lower().endswith(".pdf") and not file_bytes.startswith(b"%PDF-")
+        else file_bytes
+    )
     response = client.post(
         "/v1/documents/ingest",
         json={
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": file_name,
-            "content_base64": base64.b64encode(file_bytes).decode("ascii"),
+            "content_base64": base64.b64encode(payload_bytes).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "",
         },
@@ -76,13 +83,20 @@ def _worker_ingest(
     file_name: str,
     file_bytes: bytes,
 ):
+    from tests.support.artifact_fixtures import valid_pdf
+
+    payload_bytes = (
+        valid_pdf(file_bytes.decode("utf-8", errors="replace"))
+        if file_name.lower().endswith(".pdf") and not file_bytes.startswith(b"%PDF-")
+        else file_bytes
+    )
     return ingest_document_artifact(
         artifact_root=tmp_path / f"{database_name}-artifacts",
         database_url=f"sqlite+pysqlite:///{tmp_path / f'{database_name}.sqlite3'}",
         tenant_id=TENANT_ID,
         project_id=project_id,
         file_name=file_name,
-        file_bytes=file_bytes,
+        file_bytes=payload_bytes,
         source_label="เอกสารประกวดราคา",
         source_status_text="",
     )
@@ -256,11 +270,14 @@ def test_cross_path_document_retry_is_idempotent(tmp_path, caplog) -> None:
     )
     caplog.set_level(logging.INFO, logger="egp_domain.document_ingest")
     caplog.set_level(logging.INFO, logger="egp_db.repositories.document_repo")
+    from tests.support.artifact_fixtures import valid_pdf
+
+    retried_bytes = valid_pdf("same-retried-artifact")
     api_result = _api_ingest(
         client,
         project_id=project_id,
         file_name="tor.pdf",
-        file_bytes=b"same-retried-artifact",
+        file_bytes=retried_bytes,
     )
     artifact_path = tmp_path / "retry-artifacts" / api_result["document"]["storage_key"]
     artifact_path.unlink()
@@ -271,7 +288,7 @@ def test_cross_path_document_retry_is_idempotent(tmp_path, caplog) -> None:
         database_name="retry",
         project_id=project_id,
         file_name="tor-retry.pdf",
-        file_bytes=b"same-retried-artifact",
+        file_bytes=retried_bytes,
     )
 
     with client.app.state.db_engine.connect() as connection:
@@ -290,7 +307,7 @@ def test_cross_path_document_retry_is_idempotent(tmp_path, caplog) -> None:
     assert retry_result.created is False
     assert retry_result.document.id == api_result["document"]["id"]
     assert retry_result.diff_records == []
-    assert artifact_path.read_bytes() == b"same-retried-artifact"
+    assert artifact_path.read_bytes() == retried_bytes
     assert row == (1, 0, 0)
 
     canonical_success_events = [

@@ -12,6 +12,8 @@ except (
         raise ModuleNotFoundError("playwright is required for live browser close checks")
 
 
+from egp_crawler_core.document_collection import DocumentCollectionResult
+
 from .browser_discovery import (
     MAIN_PAGE_URL,
     NEXT_PAGE_SELECTOR,
@@ -19,7 +21,9 @@ from .browser_discovery import (
     BrowserDiscoverySettings,
     _build_source_page_text,
     _logged_sleep,
+    _mark_document_collection_status,
     _open_project_from_results_cell,
+    _resolve_document_collection_outcome,
     click_search_button,
     clear_search,
     connect_playwright_to_chrome,
@@ -269,7 +273,20 @@ def _collect_documents_for_observation(
                 str(project["project_state"]) if project.get("project_state") is not None else None
             ),
         )
-        return {**observation, "downloaded_documents": downloaded_documents}
+        collection_status, collection_reason = _resolve_document_collection_outcome(
+            downloaded_documents
+        )
+        updated = _mark_document_collection_status(
+            {**observation, "downloaded_documents": downloaded_documents},
+            status=collection_status,
+            reason=collection_reason,
+            target_outcomes=(
+                [outcome.to_summary_dict() for outcome in downloaded_documents.target_outcomes]
+                if isinstance(downloaded_documents, DocumentCollectionResult)
+                else None
+            ),
+        )
+        return updated
     finally:
         page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=settings.nav_timeout_ms)
         _logged_sleep(1)

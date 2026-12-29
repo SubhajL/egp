@@ -23,6 +23,24 @@ from egp_worker.browser_downloads import (
     is_final_tor_doc_label,
     is_tor_file,
 )
+from tests.support.artifact_fixtures import valid_pdf, valid_zip
+
+_INVITE_PDF = valid_pdf("invite")
+_PRICE_PDF = valid_pdf("price")
+_PLAN_PDF = valid_pdf("plan")
+_EXPIRED_ZIP = valid_zip(b"zip-bytes", name="tor.txt")
+
+
+def _strip_validation_fields(documents) -> list[dict[str, object]]:
+    return [
+        {
+            k: v
+            for k, v in doc.items()
+            if k not in {"sha256", "size_bytes", "format"}
+            and not (k == "project_state" and v is None)
+        }
+        for doc in documents
+    ]
 
 
 class FakeTextElement:
@@ -200,7 +218,7 @@ class FakeDownloadWithExpiredPath:
 
     def save_as(self, target_path: str) -> None:
         saved_path = Path(target_path)
-        saved_path.write_bytes(b"zip-bytes")
+        saved_path.write_bytes(_EXPIRED_ZIP)
         self.saved_paths.append(saved_path)
 
 
@@ -962,7 +980,7 @@ def test_collect_downloaded_documents_preserves_provenance_fields(monkeypatch) -
             [
                 {
                     "file_name": f"{target_doc}.pdf",
-                    "file_bytes": target_doc.encode("utf-8"),
+                    "file_bytes": _INVITE_PDF,
                     "source_label": target_doc,
                     "source_status_text": "",
                     "source_page_text": "",
@@ -981,10 +999,10 @@ def test_collect_downloaded_documents_preserves_provenance_fields(monkeypatch) -
         project_state="open_invitation",
     )
 
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "ประกาศเชิญชวน.pdf",
-            "file_bytes": "ประกาศเชิญชวน".encode("utf-8"),
+            "file_bytes": _INVITE_PDF,
             "source_label": "ประกาศเชิญชวน",
             "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
             "source_page_text": "รายละเอียดโครงการ",
@@ -1005,7 +1023,7 @@ def test_collect_downloaded_documents_skips_fallback_after_clean_targeted_succes
             [
                 {
                     "file_name": "invite.pdf",
-                    "file_bytes": b"invite",
+                    "file_bytes": _INVITE_PDF,
                     "source_label": target_doc,
                     "source_status_text": "",
                     "source_page_text": "",
@@ -1022,10 +1040,10 @@ def test_collect_downloaded_documents_skips_fallback_after_clean_targeted_succes
 
     downloaded = collect_downloaded_documents(FakeDetailFlowPage(url="https://detail"))
 
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "invite.pdf",
-            "file_bytes": b"invite",
+            "file_bytes": _INVITE_PDF,
             "source_label": "ประกาศเชิญชวน",
             "source_status_text": "",
             "source_page_text": "",
@@ -1046,7 +1064,7 @@ def test_collect_downloaded_documents_keeps_fallback_when_targeted_collection_fa
             return [
                 {
                     "file_name": "price.pdf",
-                    "file_bytes": b"price",
+                    "file_bytes": _PRICE_PDF,
                     "source_label": target_doc,
                     "source_status_text": "",
                     "source_page_text": "",
@@ -1066,10 +1084,10 @@ def test_collect_downloaded_documents_keeps_fallback_when_targeted_collection_fa
 
     downloaded = collect_downloaded_documents(FakeDetailFlowPage(url="https://detail"))
 
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "price.pdf",
-            "file_bytes": b"price",
+            "file_bytes": _PRICE_PDF,
             "source_label": "ประกาศราคากลาง",
             "source_status_text": "",
             "source_page_text": "",
@@ -1128,7 +1146,7 @@ def test_collect_downloaded_documents_continues_after_single_target_timeout(
             return [
                 {
                     "file_name": "price.pdf",
-                    "file_bytes": b"price",
+                    "file_bytes": _PRICE_PDF,
                     "source_label": target_doc,
                     "source_status_text": "",
                     "source_page_text": "",
@@ -1152,10 +1170,10 @@ def test_collect_downloaded_documents_continues_after_single_target_timeout(
     downloaded = collect_downloaded_documents(FakeDetailFlowPage(url="https://detail"))
 
     assert calls == DOCS_TO_DOWNLOAD
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "price.pdf",
-            "file_bytes": b"price",
+            "file_bytes": _PRICE_PDF,
             "source_label": "ประกาศราคากลาง",
             "source_status_text": "",
             "source_page_text": "",
@@ -1184,7 +1202,7 @@ def test_collect_downloaded_documents_restores_project_detail_after_subpage_flow
             return [
                 {
                     "file_name": "invite.pdf",
-                    "file_bytes": b"invite",
+                    "file_bytes": _INVITE_PDF,
                     "source_label": "ประกาศเชิญชวน",
                     "source_status_text": "",
                     "source_page_text": "",
@@ -1208,10 +1226,10 @@ def test_collect_downloaded_documents_restores_project_detail_after_subpage_flow
 
     downloaded = collect_downloaded_documents(page)
 
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "invite.pdf",
-            "file_bytes": b"invite",
+            "file_bytes": _INVITE_PDF,
             "source_label": "ประกาศเชิญชวน",
             "source_status_text": "",
             "source_page_text": "",
@@ -1317,7 +1335,7 @@ def test_collect_downloaded_documents_falls_back_to_procurement_plan_link_when_k
         return [
             {
                 "file_name": "procurement-plan.pdf",
-                "file_bytes": b"plan",
+                "file_bytes": _PLAN_PDF,
                 "source_label": doc_name,
                 "source_status_text": document_context["source_status_text"],
                 "source_page_text": document_context["source_page_text"],
@@ -1338,10 +1356,10 @@ def test_collect_downloaded_documents_falls_back_to_procurement_plan_link_when_k
     )
 
     assert captured_doc_names == [plan_label]
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "procurement-plan.pdf",
-            "file_bytes": b"plan",
+            "file_bytes": _PLAN_PDF,
             "source_label": plan_label,
             "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
             "source_page_text": "รายละเอียดโครงการ",
@@ -1387,7 +1405,7 @@ def test_collect_downloaded_documents_dedupes_procurement_plan_fallback_results(
             return [
                 {
                     "file_name": "procurement-plan.pdf",
-                    "file_bytes": b"plan",
+                    "file_bytes": _PLAN_PDF,
                     "source_label": plan_label,
                     "source_status_text": document_context["source_status_text"],
                     "source_page_text": document_context["source_page_text"],
@@ -1405,7 +1423,7 @@ def test_collect_downloaded_documents_dedupes_procurement_plan_fallback_results(
         lambda page, btn, doc_name, document_context=None: [
             {
                 "file_name": "procurement-plan.pdf",
-                "file_bytes": b"plan",
+                "file_bytes": _PLAN_PDF,
                 "source_label": doc_name,
                 "source_status_text": document_context["source_status_text"],
                 "source_page_text": document_context["source_page_text"],
@@ -1421,10 +1439,10 @@ def test_collect_downloaded_documents_dedupes_procurement_plan_fallback_results(
         project_state="open_invitation",
     )
 
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "procurement-plan.pdf",
-            "file_bytes": b"plan",
+            "file_bytes": _PLAN_PDF,
             "source_label": plan_label,
             "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
             "source_page_text": "รายละเอียดโครงการ",
@@ -1461,7 +1479,7 @@ def test_collect_downloaded_documents_falls_back_to_safe_standalone_anchor(
         return [
             {
                 "file_name": "procurement-plan.pdf",
-                "file_bytes": b"plan",
+                "file_bytes": _PLAN_PDF,
                 "source_label": doc_name,
                 "source_status_text": document_context["source_status_text"],
                 "source_page_text": document_context["source_page_text"],
@@ -1482,10 +1500,10 @@ def test_collect_downloaded_documents_falls_back_to_safe_standalone_anchor(
     )
 
     assert captured_doc_names == [plan_label]
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "procurement-plan.pdf",
-            "file_bytes": b"plan",
+            "file_bytes": _PLAN_PDF,
             "source_label": plan_label,
             "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
             "source_page_text": "รายละเอียดโครงการ",
@@ -1544,7 +1562,7 @@ def test_collect_downloaded_documents_dedupes_table_and_standalone_anchor_candid
         return [
             {
                 "file_name": "procurement-plan.pdf",
-                "file_bytes": b"plan",
+                "file_bytes": _PLAN_PDF,
                 "source_label": doc_name,
                 "source_status_text": document_context["source_status_text"],
                 "source_page_text": document_context["source_page_text"],
@@ -1565,10 +1583,10 @@ def test_collect_downloaded_documents_dedupes_table_and_standalone_anchor_candid
     )
 
     assert set(captured_doc_names) == {plan_label}
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "procurement-plan.pdf",
-            "file_bytes": b"plan",
+            "file_bytes": _PLAN_PDF,
             "source_label": plan_label,
             "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
             "source_page_text": "รายละเอียดโครงการ",
@@ -1623,7 +1641,7 @@ def test_collect_downloaded_documents_falls_back_to_plain_table_anchor_without_t
         return [
             {
                 "file_name": "procurement-plan.pdf",
-                "file_bytes": b"plan",
+                "file_bytes": _PLAN_PDF,
                 "source_label": doc_name,
                 "source_status_text": document_context["source_status_text"],
                 "source_page_text": document_context["source_page_text"],
@@ -1644,10 +1662,10 @@ def test_collect_downloaded_documents_falls_back_to_plain_table_anchor_without_t
     )
 
     assert captured_doc_names == [plan_label]
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "procurement-plan.pdf",
-            "file_bytes": b"plan",
+            "file_bytes": _PLAN_PDF,
             "source_label": plan_label,
             "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
             "source_page_text": "รายละเอียดโครงการ",
@@ -3329,6 +3347,6 @@ def test_download_to_document_falls_back_to_save_as_when_playwright_path_expired
     document = _download_to_document(download, source_label="ร่างเอกสารประกวดราคา")
 
     assert document["file_name"] == "tor.zip"
-    assert document["file_bytes"] == b"zip-bytes"
+    assert document["file_bytes"] == _EXPIRED_ZIP
     assert document["source_label"] == "ร่างเอกสารประกวดราคา"
     assert len(download.saved_paths) == 1

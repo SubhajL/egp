@@ -25,11 +25,14 @@ class RaceHarnessProjectRepository(SqlProjectRepository):
         super().__init__(database_url=database_url, bootstrap_schema=bootstrap_schema)
         self._race_barrier = threading.Barrier(participant_count)
 
-    def _find_existing_row(self, connection, *, tenant_id: str, record):
+    def _find_existing_row(
+        self, connection, *, tenant_id: str, record, for_update: bool = False
+    ):
         row = super()._find_existing_row(
             connection,
             tenant_id=tenant_id,
             record=record,
+            for_update=for_update,
         )
         if row is None:
             self._race_barrier.wait(timeout=10)

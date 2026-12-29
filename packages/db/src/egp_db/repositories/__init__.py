@@ -8,6 +8,16 @@ from .candidate_attempt_repo import (
     SqlCandidateAttemptRepository,
     create_candidate_attempt_repository,
 )
+from .capture_completion_repo import (
+    CaptureCompletionBindingRecord,
+    CaptureCompletionConflictError,
+    CaptureCompletionFenceError,
+    CaptureCompletionOperationRecord,
+    CaptureObligationInput,
+    SqlCaptureCompletionRepository,
+    VerifiedBindingSnapshot,
+    create_capture_completion_repository,
+)
 from .crawler_agent_repo import (
     SqlCrawlerAgentRepository,
     create_crawler_agent_repository,
@@ -64,6 +74,14 @@ __all__ = [
     "CandidateRunSummary",
     "SqlCandidateAttemptRepository",
     "create_candidate_attempt_repository",
+    "CaptureCompletionBindingRecord",
+    "CaptureCompletionConflictError",
+    "CaptureCompletionFenceError",
+    "CaptureCompletionOperationRecord",
+    "CaptureObligationInput",
+    "SqlCaptureCompletionRepository",
+    "VerifiedBindingSnapshot",
+    "create_capture_completion_repository",
     "SqlCrawlerAgentRepository",
     "create_crawler_agent_repository",
     "AuditLogEventRecord",

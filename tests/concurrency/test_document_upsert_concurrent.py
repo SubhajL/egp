@@ -12,10 +12,12 @@ from egp_db.repositories.document_repo import (
     StoreDocumentResult,
 )
 from egp_shared_types.enums import DocumentPhase, DocumentType
+from tests.support.artifact_fixtures import valid_pdf
 
 
 TENANT_ID = "11111111-1111-1111-1111-111111111111"
 PROJECT_ID = "22222222-2222-2222-2222-222222222222"
+SAME_DOCUMENT_PDF = valid_pdf("same-document-bytes")
 
 
 class RaceHarnessDocumentRepository(SqlDocumentRepository):
@@ -73,7 +75,7 @@ def test_concurrent_document_upsert_is_idempotent(tmp_path) -> None:
             tenant_id=TENANT_ID,
             project_id=PROJECT_ID,
             file_name=f"tor-copy-{index}.pdf",
-            file_bytes=b"same-document-bytes",
+            file_bytes=SAME_DOCUMENT_PDF,
             source_label="ร่างขอบเขตของงาน",
             source_status_text="เปิดรับฟังคำวิจารณ์",
         )
@@ -107,4 +109,4 @@ def test_concurrent_document_upsert_is_idempotent(tmp_path) -> None:
     assert sum(1 for result in results if result.created) == 1
     assert document_count == 1
     assert len(blob_files) == 1
-    assert blob_files[0].read_bytes() == b"same-document-bytes"
+    assert blob_files[0].read_bytes() == SAME_DOCUMENT_PDF

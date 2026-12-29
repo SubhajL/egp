@@ -67,18 +67,21 @@ def test_evaluate_timeout_transition_wires_closure_rules_and_lifecycle() -> None
 
 
 def test_worker_document_ingest_wires_repository_backed_persistence(tmp_path) -> None:
+    from tests.support.artifact_fixtures import valid_pdf
+
     database_url = f"sqlite+pysqlite:///{tmp_path / 'document_metadata.sqlite3'}"
     create_project_repository(
         database_url=database_url,
         bootstrap_schema=True,
     )
+    tor_pdf = valid_pdf("worker-ingested-tor")
     result = ingest_document_artifact(
         artifact_root=tmp_path,
         database_url=database_url,
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"worker-ingested-tor",
+        file_bytes=tor_pdf,
         source_label="เอกสารประกวดราคา",
         source_status_text="",
         source_page_text="เอกสารนี้เปิดรับฟังความคิดเห็นและประชาพิจารณ์",
@@ -87,6 +90,4 @@ def test_worker_document_ingest_wires_repository_backed_persistence(tmp_path) ->
     assert result.created is True
     assert result.document.document_type is DocumentType.TOR
     assert result.document.document_phase is DocumentPhase.PUBLIC_HEARING
-    assert (
-        tmp_path / result.document.storage_key
-    ).read_bytes() == b"worker-ingested-tor"
+    assert (tmp_path / result.document.storage_key).read_bytes() == tor_pdf

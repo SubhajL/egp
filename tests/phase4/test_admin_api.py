@@ -2433,17 +2433,21 @@ def test_admin_support_summary_returns_triage_and_cost_report(tmp_path) -> None:
         notification_id=notification_id,
     )
 
+    from tests.support.artifact_fixtures import valid_pdf
+
+    draft_v1_pdf = valid_pdf("draft-v1")
+    draft_v2_pdf = valid_pdf("draft-v2")
     _ingest_document(
         client,
         project_id=project.id,
         file_name="tor-v1.pdf",
-        content=b"draft-v1",
+        content=draft_v1_pdf,
     )
     _ingest_document(
         client,
         project_id=project.id,
         file_name="tor-v2.pdf",
-        content=b"draft-v2",
+        content=draft_v2_pdf,
     )
 
     summary = client.get(
@@ -2472,7 +2476,7 @@ def test_admin_support_summary_returns_triage_and_cost_report(tmp_path) -> None:
         "storage": {
             "estimated_cost_thb": "0.06",
             "document_count": 2,
-            "total_bytes": 16,
+            "total_bytes": len(draft_v1_pdf) + len(draft_v2_pdf),
         },
         "notifications": {
             "estimated_cost_thb": "0.21",
@@ -2615,17 +2619,19 @@ def test_admin_audit_log_returns_cross_domain_feed_and_filters(tmp_path) -> None
     project = _seed_project(client)
 
     _create_billing_record(client)
+    from tests.support.artifact_fixtures import valid_pdf
+
     _ingest_document(
         client,
         project_id=project.id,
         file_name="tor-v1.pdf",
-        content=b"draft-tor-v1",
+        content=valid_pdf("draft-tor-v1"),
     )
     _ingest_document(
         client,
         project_id=project.id,
         file_name="tor-v2.pdf",
-        content=b"draft-tor-v2",
+        content=valid_pdf("draft-tor-v2"),
     )
 
     reviews = client.get(

@@ -172,11 +172,15 @@ def _seed_base(client: TestClient) -> tuple[str, str]:
 def _ingest_payload(
     project_id: str, *, tenant_id: str | None = None
 ) -> dict[str, object]:
+    from tests.support.artifact_fixtures import valid_pdf
+
     return {
         **({"tenant_id": tenant_id} if tenant_id is not None else {}),
         "project_id": project_id,
         "file_name": "tor.pdf",
-        "content_base64": base64.b64encode(b"rbac-tor-content").decode("ascii"),
+        "content_base64": base64.b64encode(valid_pdf("rbac-tor-content")).decode(
+            "ascii"
+        ),
         "source_label": "เอกสารประกวดราคา",
         "source_status_text": "ประกาศเชิญชวน",
     }
@@ -219,12 +223,14 @@ def _request(
 
 
 def _seed_documents_and_run(client: TestClient, project_id: str) -> dict[str, str]:
+    from tests.support.artifact_fixtures import valid_pdf
+
     service = client.app.state.document_ingest_service
     first = service.ingest_document_bytes(
         tenant_id=TENANT_ID,
         project_id=project_id,
         file_name="tor-draft.pdf",
-        file_bytes=b"draft tor",
+        file_bytes=valid_pdf("draft tor"),
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -232,7 +238,7 @@ def _seed_documents_and_run(client: TestClient, project_id: str) -> dict[str, st
         tenant_id=TENANT_ID,
         project_id=project_id,
         file_name="tor-final.pdf",
-        file_bytes=b"final changed tor",
+        file_bytes=valid_pdf("final changed tor"),
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )

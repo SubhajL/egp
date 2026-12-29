@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -16,6 +17,7 @@ from egp_api.auth import (
     resolve_request_tenant_id,
 )
 from egp_api.services.entitlement_service import EntitlementError
+from egp_db.repositories.document_models import DocumentArtifactUnverifiedError
 from egp_db.repositories.document_repo import (
     DocumentArtifactReadError,
     DocumentDiffRecord,
@@ -25,6 +27,10 @@ from egp_db.repositories.document_repo import (
     DocumentReviewPage,
     StoreDocumentResult,
 )
+from egp_document_classifier.artifact_validation import (
+    ArtifactValidationError,
+    DEFAULT_POLICY,
+)
 from egp_domain.document_ingest import (
     DocumentCaptureStatusSnapshot,
     DocumentDownloadLink,
@@ -32,15 +38,30 @@ from egp_domain.document_ingest import (
 )
 from egp_shared_types.enums import DocumentReviewAction, DocumentReviewStatus
 
+_SAFE_FORWARDED_HOST_RE = re.compile(r"^[A-Za-z0-9._:\-\[\]]+$")
+_DOWNLOAD_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
+
 
 router = APIRouter(prefix="/v1/documents", tags=["documents"])
+
+
+_MAX_BASE64_REQUEST_CHARS = (
+    ((DEFAULT_POLICY.max_input_bytes + 2) // 3) * 4
+    + ((((DEFAULT_POLICY.max_input_bytes + 2) // 3) * 4) // 32)
+    + 64
+)
 
 
 class DocumentIngestRequest(BaseModel):
     tenant_id: str | None = None
     project_id: str = Field(min_length=1)
     file_name: str = Field(min_length=1)
-    content_base64: str = Field(min_length=1)
+    content_base64: str = Field(min_length=1, max_length=_MAX_BASE64_REQUEST_CHARS)
     source_label: str = ""
     source_status_text: str = ""
     source_page_text: str = ""
@@ -247,14 +268,20 @@ def _serialize_review_page(page: DocumentReviewPage) -> ListDocumentReviewsRespo
 
 
 def _build_content_disposition(file_name: str) -> str:
-    normalized_file_name = str(file_name or "").strip() or "document.bin"
+    raw = str(file_name or "")
+    cleaned = "".join(
+        ch for ch in raw if ord(ch) >= 0x20 and ord(ch) != 0x7F and not (0x80 <= ord(ch) <= 0x9F)
+    )
+    normalized_file_name = Path(cleaned.replace("\\", "/")).name.strip() if cleaned.strip() else ""
+    if not normalized_file_name or normalized_file_name in {".", ".."}:
+        normalized_file_name = "document.bin"
     safe_ascii = normalized_file_name.encode("ascii", errors="ignore").decode("ascii").strip()
-    safe_ascii = safe_ascii.replace("\\", "_").replace('"', "_")
+    safe_ascii = safe_ascii.replace("\\", "_").replace('"', "_").replace("/", "_")
     safe_ascii = " ".join(safe_ascii.split()).strip().rstrip(".")
     if not safe_ascii or safe_ascii.startswith("."):
         suffix = "".join(Path(normalized_file_name).suffixes)
         safe_suffix = suffix.encode("ascii", errors="ignore").decode("ascii").strip()
-        safe_suffix = safe_suffix.replace("\\", "_").replace('"', "_")
+        safe_suffix = safe_suffix.replace("\\", "_").replace('"', "_").replace("/", "_")
         if safe_suffix and not safe_suffix.startswith("."):
             safe_suffix = f".{safe_suffix}"
         safe_ascii = f"document{safe_suffix or '.bin'}"
@@ -268,13 +295,22 @@ def _first_forwarded_header_value(value: str | None) -> str | None:
     return first or None
 
 
+def _validated_forwarded_host(value: str | None) -> str | None:
+    candidate = _first_forwarded_header_value(value)
+    if candidate is None or len(candidate) > 255:
+        return None
+    if not _SAFE_FORWARDED_HOST_RE.fullmatch(candidate):
+        return None
+    return candidate
+
+
 def _build_proxy_download_url(request: Request, *, document_id: str) -> str:
     generated = str(request.url_for("download_document", document_id=document_id))
     parsed = urlsplit(generated)
     forwarded_proto = _first_forwarded_header_value(request.headers.get("x-forwarded-proto"))
-    forwarded_host = _first_forwarded_header_value(request.headers.get("x-forwarded-host"))
+    forwarded_host = _validated_forwarded_host(request.headers.get("x-forwarded-host"))
     scheme = forwarded_proto if forwarded_proto in {"http", "https"} else parsed.scheme
-    host = forwarded_host or request.headers.get("host") or parsed.netloc
+    host = forwarded_host or _validated_forwarded_host(request.headers.get("host")) or parsed.netloc
     return urlunsplit((scheme, host, parsed.path, parsed.query, parsed.fragment))
 
 
@@ -305,7 +341,7 @@ def ingest_document(payload: DocumentIngestRequest, request: Request, response: 
             source_page_text=payload.source_page_text,
             actor_subject=_actor_subject_from_request(request),
         )
-    except ValueError as exc:
+    except (ArtifactValidationError, DocumentArtifactUnverifiedError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     response.status_code = status.HTTP_201_CREATED if result.created else status.HTTP_200_OK
     return _serialize_store_result(result)
@@ -465,9 +501,55 @@ async def download_document(
     service = _service_from_request(request)
     resolved_tenant_id = resolve_request_tenant_id(request, tenant_id)
 
-    # Step 1: cheap metadata-only lookup so we can honor ``If-None-Match``
-    # without ever touching the artifact store. Repo + entitlement checks are
-    # synchronous DB calls, so push them off the event loop.
+    cache_control = "private, max-age=0, must-revalidate"
+    if_none_match = request.headers.get("if-none-match")
+
+    if service.verified_artifact_serving_enforced:
+        # C1-E (B22, B24): verify stored artifact status and exact bytes ONCE
+        # before honoring If-None-Match 304 or sending the verified buffer.
+        try:
+            content = await run_in_threadpool(
+                service.download_document,
+                tenant_id=resolved_tenant_id,
+                document_id=document_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="document not found") from exc
+        except EntitlementError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (
+            DocumentArtifactUnverifiedError,
+            DocumentArtifactReadError,
+            ArtifactValidationError,
+            ValueError,
+        ) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        etag_value = f'"{content.document.sha256}"'
+        if _matches_etag(if_none_match, content.document.sha256):
+            return Response(
+                status_code=status.HTTP_304_NOT_MODIFIED,
+                headers={
+                    "ETag": etag_value,
+                    "Cache-Control": cache_control,
+                    **_DOWNLOAD_SECURITY_HEADERS,
+                },
+            )
+        headers = {
+            "Content-Disposition": _build_content_disposition(content.document.file_name),
+            "Content-Length": str(len(content.file_bytes)),
+            "Cache-Control": cache_control,
+            "ETag": etag_value,
+            **_DOWNLOAD_SECURITY_HEADERS,
+        }
+        return Response(
+            content=content.file_bytes,
+            media_type=content.content_type,
+            headers=headers,
+        )
+
+    # Legacy rollback path (EGP_VERIFIED_ARTIFACT_SERVING_ENFORCED=false):
+    # cheap metadata-only lookup so If-None-Match short-circuits before read.
     try:
         document = await run_in_threadpool(
             service.get_document_metadata,
@@ -482,20 +564,16 @@ async def download_document(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     etag_value = f'"{document.sha256}"'
-    cache_control = "private, max-age=0, must-revalidate"
-    if_none_match = request.headers.get("if-none-match")
     if _matches_etag(if_none_match, document.sha256):
-        # 304 must not have a body; include the ETag and Cache-Control so the
-        # browser can keep using its cached copy.
         return Response(
             status_code=status.HTTP_304_NOT_MODIFIED,
-            headers={"ETag": etag_value, "Cache-Control": cache_control},
+            headers={
+                "ETag": etag_value,
+                "Cache-Control": cache_control,
+                **_DOWNLOAD_SECURITY_HEADERS,
+            },
         )
 
-    # Step 2: open a streaming view of the artifact. Resolution + the first
-    # store handshake can do blocking I/O; iteration itself is then fed to
-    # Starlette's StreamingResponse (which iterates sync generators in a
-    # threadpool, so file/HTTP reads don't block the event loop).
     try:
         stream = await run_in_threadpool(
             service.iter_document_bytes,
@@ -506,23 +584,17 @@ async def download_document(
         raise HTTPException(status_code=404, detail="document not found") from exc
     except EntitlementError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except DocumentArtifactReadError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except ValueError as exc:
+    except (DocumentArtifactUnverifiedError, DocumentArtifactReadError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     headers = {
         "Content-Disposition": _build_content_disposition(stream.document.file_name),
-        # Surface the document size so the browser can render an accurate
-        # progress bar instead of an indeterminate spinner.
-        "Content-Length": str(stream.document.size_bytes),
-        # Documents are mutable from the user's perspective (a project can
-        # publish a new revision) but byte-identical re-downloads happen often.
-        # Use a private revalidating cache so the browser may reuse but never
-        # share across users.
         "Cache-Control": cache_control,
         "ETag": etag_value,
+        **_DOWNLOAD_SECURITY_HEADERS,
     }
+    if stream.document.size_bytes and stream.document.size_bytes > 0:
+        headers["Content-Length"] = str(stream.document.size_bytes)
     return StreamingResponse(
         stream.chunks,
         media_type=stream.content_type,
@@ -565,9 +637,12 @@ def get_document_download_link(
         raise HTTPException(status_code=404, detail="document not found") from exc
     except EntitlementError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except DocumentArtifactReadError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except ValueError as exc:
+    except (
+        DocumentArtifactUnverifiedError,
+        DocumentArtifactReadError,
+        ArtifactValidationError,
+        ValueError,
+    ) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if link.url is not None:

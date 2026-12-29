@@ -5,6 +5,7 @@ from __future__ import annotations
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     DateTime,
     Index,
     Integer,
@@ -34,9 +35,12 @@ DOCUMENTS_TABLE = Table(
     Column("document_phase", String, nullable=False),
     Column("source_label", String, nullable=False, default=""),
     Column("source_status_text", String, nullable=False, default=""),
-    Column("size_bytes", Integer, nullable=False),
+    Column("size_bytes", Integer, nullable=True),
     Column("is_current", Boolean, nullable=False, default=True),
     Column("supersedes_document_id", UUID_SQL_TYPE, nullable=True),
+    Column("artifact_verification_status", String, nullable=True),
+    Column("artifact_verified_format", String, nullable=True),
+    Column("artifact_verified_at", DateTime(timezone=True), nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
     UniqueConstraint(
         "tenant_id",
@@ -45,6 +49,27 @@ DOCUMENTS_TABLE = Table(
         "document_type",
         "document_phase",
         name="documents_project_hash_class_phase_uq",
+    ),
+    UniqueConstraint(
+        "tenant_id",
+        "project_id",
+        "id",
+        name="documents_tenant_project_id_uq",
+    ),
+    CheckConstraint(
+        "artifact_verification_status IS NULL OR artifact_verification_status IN ('verified', 'quarantined')",
+        name="documents_verification_status_check",
+    ),
+    CheckConstraint(
+        "artifact_verified_format IS NULL OR artifact_verified_format IN ('pdf', 'zip', 'docx', 'xlsx', 'pptx', 'txt')",
+        name="documents_verified_format_check",
+    ),
+    CheckConstraint(
+        "artifact_verification_status IS NULL "
+        "OR artifact_verification_status <> 'verified' "
+        "OR (artifact_verified_format IS NOT NULL AND artifact_verified_at IS NOT NULL "
+        "AND size_bytes IS NOT NULL AND size_bytes > 0)",
+        name="documents_verified_metadata_check",
     ),
 )
 

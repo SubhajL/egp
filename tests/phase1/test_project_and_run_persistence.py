@@ -181,11 +181,13 @@ def test_list_projects_can_filter_to_invitation_stage_document_evidence(
         source_status_text="สรุปข้อมูลการเสนอราคาเบื้องต้น",
     )
 
+    from tests.support.artifact_fixtures import valid_pdf
+
     document_repository.store_document(
         tenant_id=TENANT_ID,
         project_id=eligible.id,
         file_name="invite.pdf",
-        file_bytes=b"invite",
+        file_bytes=valid_pdf("invite"),
         source_label="ประกาศเชิญชวน",
         source_status_text="หนังสือเชิญชวน/ประกาศเชิญชวน",
     )
@@ -193,7 +195,7 @@ def test_list_projects_can_filter_to_invitation_stage_document_evidence(
         tenant_id=TENANT_ID,
         project_id=late_only.id,
         file_name="mid-price.pdf",
-        file_bytes=b"mid-price",
+        file_bytes=valid_pdf("mid-price"),
         source_label="ประกาศราคากลาง",
         source_status_text="สรุปข้อมูลการเสนอราคาเบื้องต้น",
     )

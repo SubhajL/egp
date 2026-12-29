@@ -8,6 +8,12 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from egp_crawler_core.document_collection import (
+    CapturedArtifact,
+    DocumentCollectionResult,
+    DocumentTargetOutcome,
+)
+
 
 def make_json_safe(value: object) -> Any:
     if value is None or isinstance(value, bool | int | float | str):
@@ -22,6 +28,12 @@ def make_json_safe(value: object) -> Any:
         return value.isoformat()
     if isinstance(value, Path):
         return str(value)
+    if isinstance(value, DocumentCollectionResult):
+        return [make_json_safe(item) for item in value.as_dicts()]
+    if isinstance(value, CapturedArtifact):
+        return make_json_safe(value.to_dict())
+    if isinstance(value, DocumentTargetOutcome):
+        return make_json_safe(value.to_summary_dict())
     if isinstance(value, dict):
         return {str(key): make_json_safe(item) for key, item in value.items()}
     if isinstance(value, list | tuple | set):

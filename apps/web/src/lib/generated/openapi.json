@@ -3731,6 +3731,7 @@
       "DocumentIngestRequest": {
         "properties": {
           "content_base64": {
+            "maxLength": 46137409,
             "minLength": 1,
             "title": "Content Base64",
             "type": "string"

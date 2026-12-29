@@ -232,13 +232,20 @@ def _ingest_document(
     content: bytes,
     file_name: str = "tor.pdf",
 ) -> dict[str, object]:
+    from tests.support.artifact_fixtures import valid_pdf
+
+    payload = (
+        valid_pdf(content.decode("utf-8", errors="replace"))
+        if file_name.lower().endswith(".pdf") and not content.startswith(b"%PDF-")
+        else content
+    )
     response = client.post(
         "/v1/documents/ingest",
         json={
             "tenant_id": TENANT_ID,
             "project_id": project_id,
             "file_name": file_name,
-            "content_base64": base64.b64encode(content).decode("ascii"),
+            "content_base64": base64.b64encode(payload).decode("ascii"),
             "source_label": "เอกสารประกวดราคา",
             "source_status_text": "ประกาศเชิญชวน",
         },

@@ -27,6 +27,24 @@ from egp_shared_types.enums import (
     DocumentReviewStatus,
     DocumentType,
 )
+from tests.support.artifact_fixtures import valid_pdf
+
+DRAFT_TOR_PDF = valid_pdf("draft-tor")
+INVITE_PDF = valid_pdf("invite-pdf")
+EXTERNAL_BACKUP_PDF = valid_pdf("external-primary-with-backup")
+CLEANUP_PDF = valid_pdf("must-clean-up")
+BACKUP_DOWNLOAD_PDF = valid_pdf("backup-download-source")
+VERSION_ONE_PDF = valid_pdf("version-one")
+VERSION_TWO_PDF = valid_pdf("version-two")
+SAME_BYTES_PDF = valid_pdf("same-bytes")
+EXTERNAL_PRIMARY_PDF = valid_pdf("external-primary")
+SAME_TOR_PDF = valid_pdf("same-tor-bytes")
+FIRST_PDF = valid_pdf("first")
+SECOND_PDF = valid_pdf("second")
+PRICE_PDF = valid_pdf("price")
+DRAFT_PDF = valid_pdf("draft")
+FINAL_PDF = valid_pdf("final")
+TOR_BYTES_PDF = valid_pdf("tor-bytes")
 
 TENANT_ID = "11111111-1111-1111-1111-111111111111"
 PROJECT_ID = "22222222-2222-2222-2222-222222222222"
@@ -263,7 +281,7 @@ def test_store_document_persists_artifact_and_sql_metadata(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"draft-tor",
+        file_bytes=DRAFT_TOR_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -274,7 +292,7 @@ def test_store_document_persists_artifact_and_sql_metadata(tmp_path) -> None:
     assert stored.created is True
     assert stored.document.document_type is DocumentType.TOR
     assert stored.document.document_phase is DocumentPhase.PUBLIC_HEARING
-    assert artifact_path.read_bytes() == b"draft-tor"
+    assert artifact_path.read_bytes() == DRAFT_TOR_PDF
     assert database_path.exists()
     with sqlite3.connect(database_path) as connection:
         row = connection.execute(
@@ -302,7 +320,7 @@ def test_store_document_preserves_unicode_file_name_in_storage_key(tmp_path) -> 
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="ประกาศเชิญชวน.pdf",
-        file_bytes=b"invite-pdf",
+        file_bytes=INVITE_PDF,
         source_label="ประกาศเชิญชวน",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -310,7 +328,7 @@ def test_store_document_preserves_unicode_file_name_in_storage_key(tmp_path) -> 
     assert stored.created is True
     assert stored.document.storage_key.endswith("/ประกาศเชิญชวน.pdf")
     assert "/_.pdf" not in stored.document.storage_key
-    assert (tmp_path / stored.document.storage_key).read_bytes() == b"invite-pdf"
+    assert (tmp_path / stored.document.storage_key).read_bytes() == INVITE_PDF
 
 
 def test_store_document_dual_writes_managed_backup_for_external_primary(
@@ -327,7 +345,7 @@ def test_store_document_dual_writes_managed_backup_for_external_primary(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"external-primary-with-backup",
+        file_bytes=EXTERNAL_BACKUP_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -336,7 +354,7 @@ def test_store_document_dual_writes_managed_backup_for_external_primary(
     assert stored.document.storage_key == "google_drive:drive-file-1"
     assert stored.document.managed_backup_storage_key is not None
     backup_path = tmp_path / "managed" / stored.document.managed_backup_storage_key
-    assert backup_path.read_bytes() == b"external-primary-with-backup"
+    assert backup_path.read_bytes() == EXTERNAL_BACKUP_PDF
     assert google_client.upload_calls[0]["folder_id"] == "drive-folder-id"
 
 
@@ -354,7 +372,7 @@ def test_store_document_cleans_up_primary_when_backup_write_fails(tmp_path) -> N
             tenant_id=TENANT_ID,
             project_id=PROJECT_ID,
             file_name="tor.pdf",
-            file_bytes=b"must-clean-up",
+            file_bytes=CLEANUP_PDF,
             source_label="ร่างขอบเขตของงาน",
             source_status_text="เปิดรับฟังคำวิจารณ์",
         )
@@ -376,7 +394,7 @@ def test_store_document_logs_resolved_write_plan_for_managed_storage(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"draft-tor",
+        file_bytes=DRAFT_TOR_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -410,7 +428,7 @@ def test_store_document_logs_cleanup_context_before_reraising_write_failure(
             tenant_id=TENANT_ID,
             project_id=PROJECT_ID,
             file_name="tor.pdf",
-            file_bytes=b"must-clean-up",
+            file_bytes=CLEANUP_PDF,
             source_label="ร่างขอบเขตของงาน",
             source_status_text="เปิดรับฟังคำวิจารณ์",
         )
@@ -439,7 +457,7 @@ def test_get_download_url_falls_back_to_managed_backup_when_primary_download_res
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"backup-download-source",
+        file_bytes=BACKUP_DOWNLOAD_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -469,7 +487,7 @@ def test_store_document_uses_backup_copy_for_diff_reads_with_external_primary(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v1.pdf",
-        file_bytes=b"version-one",
+        file_bytes=VERSION_ONE_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -481,7 +499,7 @@ def test_store_document_uses_backup_copy_for_diff_reads_with_external_primary(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v2.pdf",
-        file_bytes=b"version-two",
+        file_bytes=VERSION_TWO_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -500,7 +518,7 @@ def test_store_document_records_missing_previous_artifact_warning_summary(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v1.pdf",
-        file_bytes=b"version-one",
+        file_bytes=VERSION_ONE_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -510,7 +528,7 @@ def test_store_document_records_missing_previous_artifact_warning_summary(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v2.pdf",
-        file_bytes=b"version-two",
+        file_bytes=VERSION_TWO_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -535,7 +553,7 @@ def test_get_document_content_raises_contextual_error_without_backup(tmp_path) -
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"draft-tor",
+        file_bytes=DRAFT_TOR_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -559,7 +577,7 @@ def test_store_document_dedupes_same_project_and_hash(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"same-bytes",
+        file_bytes=SAME_BYTES_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -567,7 +585,7 @@ def test_store_document_dedupes_same_project_and_hash(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-copy.pdf",
-        file_bytes=b"same-bytes",
+        file_bytes=SAME_BYTES_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -586,7 +604,7 @@ def test_store_document_repairs_missing_managed_artifact_on_duplicate_replay(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"same-bytes",
+        file_bytes=SAME_BYTES_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -597,7 +615,7 @@ def test_store_document_repairs_missing_managed_artifact_on_duplicate_replay(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-copy.pdf",
-        file_bytes=b"same-bytes",
+        file_bytes=SAME_BYTES_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -612,7 +630,7 @@ def test_store_document_repairs_missing_managed_artifact_on_duplicate_replay(
     assert replay.document.id == first.document.id
     assert replay.document.storage_key == first.document.storage_key
     assert replay.document.managed_backup_storage_key is None
-    assert artifact_path.read_bytes() == b"same-bytes"
+    assert artifact_path.read_bytes() == SAME_BYTES_PDF
     assert row_count == 1
     repair_event = next(
         record
@@ -638,7 +656,7 @@ def test_store_document_repairs_missing_external_primary_to_managed_backup(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor.pdf",
-        file_bytes=b"external-primary",
+        file_bytes=EXTERNAL_PRIMARY_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -648,7 +666,7 @@ def test_store_document_repairs_missing_external_primary_to_managed_backup(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-copy.pdf",
-        file_bytes=b"external-primary",
+        file_bytes=EXTERNAL_PRIMARY_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -662,12 +680,12 @@ def test_store_document_repairs_missing_external_primary_to_managed_backup(
             "access_token": "access-for-google-client-id",
             "folder_id": "drive-folder-id",
             "name": "tor.pdf",
-            "data": b"external-primary",
+            "data": EXTERNAL_PRIMARY_PDF,
             "content_type": "application/pdf",
         }
     ]
     backup_path = tmp_path / "managed" / replay.document.managed_backup_storage_key
-    assert backup_path.read_bytes() == b"external-primary"
+    assert backup_path.read_bytes() == EXTERNAL_PRIMARY_PDF
 
 
 def test_store_document_supersedes_previous_version_and_creates_diff(tmp_path) -> None:
@@ -676,7 +694,7 @@ def test_store_document_supersedes_previous_version_and_creates_diff(tmp_path) -
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v1.pdf",
-        file_bytes=b"version-one",
+        file_bytes=VERSION_ONE_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -684,7 +702,7 @@ def test_store_document_supersedes_previous_version_and_creates_diff(tmp_path) -
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v2.pdf",
-        file_bytes=b"version-two",
+        file_bytes=VERSION_TWO_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -706,7 +724,7 @@ def test_store_document_keeps_same_hash_for_different_phase(tmp_path) -> None:
     first = repository.store_document(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
-        file_name="tor-hearing.pdf",
+        file_name="tor-hearing.txt",
         file_bytes=b"same-tor-bytes",
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
@@ -714,7 +732,7 @@ def test_store_document_keeps_same_hash_for_different_phase(tmp_path) -> None:
     second = repository.store_document(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
-        file_name="tor-final.pdf",
+        file_name="tor-final.txt",
         file_bytes=b"same-tor-bytes",
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
@@ -741,8 +759,8 @@ def test_store_document_keeps_same_hash_for_different_phase(tmp_path) -> None:
         "old_size_bytes": len(b"same-tor-bytes"),
         "new_size_bytes": len(b"same-tor-bytes"),
         "size_delta_bytes": 0,
-        "old_file_name": "tor-hearing.pdf",
-        "new_file_name": "tor-final.pdf",
+        "old_file_name": "tor-hearing.txt",
+        "new_file_name": "tor-final.txt",
         "added_line_count": 0,
         "removed_line_count": 0,
         "changed_line_count": 0,
@@ -757,7 +775,7 @@ def test_list_documents_returns_newest_first(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="first.pdf",
-        file_bytes=b"first",
+        file_bytes=FIRST_PDF,
         source_label="ประกาศราคากลาง",
         source_status_text="ประกาศราคากลาง",
     )
@@ -765,7 +783,7 @@ def test_list_documents_returns_newest_first(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="second.pdf",
-        file_bytes=b"second",
+        file_bytes=SECOND_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -781,7 +799,7 @@ def test_get_artifact_bucket_prefers_current_final_tor(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="price.pdf",
-        file_bytes=b"price",
+        file_bytes=PRICE_PDF,
         source_label="ประกาศราคากลาง",
         source_status_text="ประกาศราคากลาง",
     )
@@ -789,7 +807,7 @@ def test_get_artifact_bucket_prefers_current_final_tor(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="draft.pdf",
-        file_bytes=b"draft",
+        file_bytes=DRAFT_PDF,
         source_label="ร่างเอกสารประกวดราคา",
         source_status_text="รับฟังความคิดเห็น",
     )
@@ -797,7 +815,7 @@ def test_get_artifact_bucket_prefers_current_final_tor(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="final.pdf",
-        file_bytes=b"final",
+        file_bytes=FINAL_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -814,7 +832,7 @@ def test_store_document_persists_diff_rows_in_sql_metadata(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v1.pdf",
-        file_bytes=b"version-one",
+        file_bytes=VERSION_ONE_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -822,7 +840,7 @@ def test_store_document_persists_diff_rows_in_sql_metadata(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v2.pdf",
-        file_bytes=b"version-two",
+        file_bytes=VERSION_TWO_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -849,7 +867,7 @@ def test_store_document_persists_structured_diff_summary_for_phase_transition(
     repository.store_document(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
-        file_name="tor-hearing.pdf",
+        file_name="tor-hearing.txt",
         file_bytes=b"draft line\nshared line\n",
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
@@ -857,7 +875,7 @@ def test_store_document_persists_structured_diff_summary_for_phase_transition(
     second = repository.store_document(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
-        file_name="tor-final.pdf",
+        file_name="tor-final.txt",
         file_bytes=b"final line\nshared line\n",
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
@@ -883,20 +901,22 @@ def test_store_document_persists_structured_diff_summary_for_phase_transition(
 def test_store_document_handles_missing_text_extraction_in_diff_summary(
     tmp_path,
 ) -> None:
+    from tests.support.artifact_fixtures import zip_with_entries
+
     repository = FilesystemDocumentRepository(tmp_path)
     repository.store_document(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
-        file_name="tor-v1.pdf",
-        file_bytes=b"\xff\x00\xfe\x01",
+        file_name="tor-v1.zip",
+        file_bytes=zip_with_entries({"blob.bin": b"\xff\x00\xfe\x01"}),
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
     second = repository.store_document(
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
-        file_name="tor-v2.pdf",
-        file_bytes=b"\xff\x00\xfe\x02",
+        file_name="tor-v2.zip",
+        file_bytes=zip_with_entries({"blob.bin": b"\xff\x00\xfe\x02"}),
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -910,12 +930,15 @@ def test_store_document_handles_missing_text_extraction_in_diff_summary(
 
 
 def test_store_document_hashes_and_classifies_once(tmp_path) -> None:
+    from egp_document_classifier.artifact_validation import validate_artifact
+
     repository = FilesystemDocumentRepository(tmp_path)
 
     with (
         patch(
-            "egp_db.repositories.document_repo.hash_file", return_value="hash-once"
-        ) as hash_mock,
+            "egp_db.repositories.document_persistence.validate_artifact",
+            wraps=validate_artifact,
+        ) as validate_mock,
         patch(
             "egp_db.repositories.document_repo.classify_document",
             return_value=(DocumentType.TOR, DocumentPhase.FINAL),
@@ -925,16 +948,19 @@ def test_store_document_hashes_and_classifies_once(tmp_path) -> None:
             tenant_id=TENANT_ID,
             project_id=PROJECT_ID,
             file_name="tor.pdf",
-            file_bytes=b"tor-bytes",
+            file_bytes=TOR_BYTES_PDF,
             source_label="เอกสารประกวดราคา",
             source_status_text="ประกาศเชิญชวน",
         )
 
     assert stored.created is True
-    assert stored.document.sha256 == "hash-once"
+    assert (
+        stored.document.sha256
+        == validate_artifact(TOR_BYTES_PDF, file_name="tor.pdf").sha256
+    )
     assert stored.document.document_type is DocumentType.TOR
     assert stored.document.document_phase is DocumentPhase.FINAL
-    assert hash_mock.call_count == 1
+    assert validate_mock.call_count == 1
     assert classify_mock.call_count == 1
 
 
@@ -944,7 +970,7 @@ def test_store_document_creates_pending_review_for_changed_diff(tmp_path) -> Non
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v1.pdf",
-        file_bytes=b"version-one",
+        file_bytes=VERSION_ONE_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -952,7 +978,7 @@ def test_store_document_creates_pending_review_for_changed_diff(tmp_path) -> Non
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v2.pdf",
-        file_bytes=b"version-two",
+        file_bytes=VERSION_TWO_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -976,7 +1002,7 @@ def test_store_document_skips_review_for_identical_diff(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-hearing.pdf",
-        file_bytes=b"same-tor-bytes",
+        file_bytes=SAME_TOR_PDF,
         source_label="ร่างขอบเขตของงาน",
         source_status_text="เปิดรับฟังคำวิจารณ์",
     )
@@ -984,7 +1010,7 @@ def test_store_document_skips_review_for_identical_diff(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-final.pdf",
-        file_bytes=b"same-tor-bytes",
+        file_bytes=SAME_TOR_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -1003,7 +1029,7 @@ def test_apply_document_review_action_records_history(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v1.pdf",
-        file_bytes=b"version-one",
+        file_bytes=VERSION_ONE_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -1011,7 +1037,7 @@ def test_apply_document_review_action_records_history(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v2.pdf",
-        file_bytes=b"version-two",
+        file_bytes=VERSION_TWO_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -1042,7 +1068,7 @@ def test_document_review_action_is_tenant_scoped(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v1.pdf",
-        file_bytes=b"version-one",
+        file_bytes=VERSION_ONE_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )
@@ -1050,7 +1076,7 @@ def test_document_review_action_is_tenant_scoped(tmp_path) -> None:
         tenant_id=TENANT_ID,
         project_id=PROJECT_ID,
         file_name="tor-v2.pdf",
-        file_bytes=b"version-two",
+        file_bytes=VERSION_TWO_PDF,
         source_label="เอกสารประกวดราคา",
         source_status_text="ประกาศเชิญชวน",
     )

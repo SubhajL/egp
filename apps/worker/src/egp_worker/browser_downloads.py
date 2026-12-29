@@ -7,15 +7,26 @@ import logging
 import re
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
+from egp_crawler_core.document_collection import (
+    CapturedArtifact,
+    DocumentCollectionResult,
+    DocumentTargetOutcome,
+)
 from egp_crawler_core.rate_limiter import (
     CircuitOpenError,
     exponential_backoff_delay,
     get_default_rate_limiter,
 )
 from egp_document_classifier import classify_document
+from egp_document_classifier.artifact_validation import (
+    DEFAULT_POLICY,
+    ArtifactValidationError,
+    validate_artifact,
+)
 from egp_db.google_drive import GoogleDriveOAuthConfig
 from egp_db.onedrive import OneDriveOAuthConfig
 from egp_shared_types.enums import DocumentPhase, DocumentType, ProjectState
@@ -31,7 +42,12 @@ except (
 
 
 from .browser_site_state import clear_site_error_toast
-from .workflows.document_ingest import ingest_document_artifact
+from .workflows.document_ingest import (
+    execute_captured_documents,
+    ingest_document_artifact,
+)
+
+_DEFAULT_INGEST_DOCUMENT_ARTIFACT = ingest_document_artifact
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +83,7 @@ DOWNLOAD_EVENT_TIMEOUT = 15_000
 DOWNLOAD_CLICK_RETRIES = 2
 TOAST_RECOVERY_RETRIES = 2
 IMMEDIATE_MODAL_CHECK_TIMEOUT_S = 1.0
+_MAX_BASE64_INPUT_CHARS = ((DEFAULT_POLICY.max_input_bytes + 2) // 3) * 4
 NEW_PAGE_ACTIONABLE_TIMEOUT_S = 4.0
 NEW_PAGE_ACTIONABLE_POLL_INTERVAL_S = 0.25
 SYSTEM_MODAL_SELECTORS = ".modal.show, .modal.fade.show, .swal2-popup, [role='dialog']"
@@ -79,6 +96,92 @@ MISSING_FILE_MODAL_MARKERS = (
 
 class KnownMissingFileModal(Exception):
     """Raised when e-GP reports a deterministic missing source document."""
+
+
+class _TargetDownloadResult(list[dict[str, object]]):
+    """Internal helper carrying target presence and per-child failures."""
+
+    def __init__(
+        self,
+        documents=(),
+        *,
+        target_present: bool = False,
+        outcome_status: str | None = None,
+        child_failures: list[tuple[str, str]] | None = None,
+    ) -> None:
+        super().__init__(documents)
+        self.target_present = target_present
+        self.outcome_status = outcome_status
+        self.child_failures: list[tuple[str, str]] = list(child_failures or [])
+
+
+def _target_download_result(
+    documents,
+    *,
+    target_present: bool,
+    outcome_status: str | None = None,
+    child_failures: list[tuple[str, str]] | None = None,
+) -> _TargetDownloadResult:
+    if isinstance(documents, _TargetDownloadResult):
+        merged_failures = list(documents.child_failures)
+        if child_failures:
+            merged_failures.extend(child_failures)
+        return _TargetDownloadResult(
+            documents,
+            target_present=target_present or documents.target_present,
+            outcome_status=outcome_status or documents.outcome_status,
+            child_failures=merged_failures,
+        )
+    return _TargetDownloadResult(
+        documents,
+        target_present=target_present,
+        outcome_status=outcome_status,
+        child_failures=child_failures,
+    )
+
+
+def _document_validation_reason(exc: BaseException) -> str:
+    if isinstance(exc, ArtifactValidationError):
+        return exc.reason
+    if isinstance(exc, (TimeoutError, PlaywrightTimeout)):
+        return "timeout"
+    if isinstance(exc, KnownMissingFileModal):
+        return "source_missing"
+    return "document_target_failed"
+
+
+def _validate_downloaded_document(
+    document: object,
+    document_context: dict[str, object],
+) -> tuple[CapturedArtifact | None, str | None]:
+    if not isinstance(document, dict):
+        return None, "invalid_input"
+    resolved_document = _apply_document_context(dict(document), document_context)
+    file_name = resolved_document.get("file_name")
+    file_bytes = resolved_document.get("file_bytes")
+    if not isinstance(file_name, str) or not isinstance(file_bytes, bytes):
+        return None, "invalid_input"
+    try:
+        validated = validate_artifact(file_bytes, file_name=file_name)
+    except ArtifactValidationError as exc:
+        return None, exc.reason
+    except (TypeError, ValueError):
+        return None, "invalid_input"
+    raw_project_state = resolved_document.get("project_state")
+    return (
+        CapturedArtifact(
+            file_name=file_name,
+            file_bytes=file_bytes,
+            source_label=str(resolved_document.get("source_label") or ""),
+            source_status_text=str(resolved_document.get("source_status_text") or ""),
+            source_page_text=str(resolved_document.get("source_page_text") or ""),
+            project_state=(str(raw_project_state) if raw_project_state is not None else None),
+            sha256=validated.sha256,
+            size_bytes=validated.size_bytes,
+            verified_format=validated.format,
+        ),
+        None,
+    )
 
 
 def _trace_document_progress(stage: str, **fields: object) -> None:
@@ -181,9 +284,10 @@ def collect_downloaded_documents(
     source_status_text: str = "",
     source_page_text: str = "",
     project_state: str | None = None,
-) -> list[dict[str, object]]:
-    downloaded_documents: list[dict[str, object]] = []
-    seen_files: set[tuple[str, str]] = set()
+) -> DocumentCollectionResult:
+    downloaded_documents: list[CapturedArtifact] = []
+    seen_files: dict[tuple[str, str], int] = {}
+    target_outcomes: list[DocumentTargetOutcome] = []
     target_collection_failed = False
     detail_url = _get_page_url(page)
     document_context = _build_document_context(
@@ -192,7 +296,7 @@ def collect_downloaded_documents(
         project_state=project_state,
     )
     dismiss_modal(page)
-    for target_doc in DOCS_TO_DOWNLOAD:
+    for target_index, target_doc in enumerate(DOCS_TO_DOWNLOAD):
         started_at = time.monotonic()
         _trace_document_progress(
             "target_start",
@@ -200,12 +304,32 @@ def collect_downloaded_documents(
             project_state=project_state or "",
             source_status_text=source_status_text,
         )
+        child_failures: list[tuple[str, str]] = []
+        target_status: str | None = None
+        target_present = False
         try:
             target_documents = _download_one_document(
                 page, target_doc, document_context=document_context
             )
+            target_present = bool(
+                getattr(target_documents, "target_present", bool(target_documents))
+            )
+            target_status = getattr(target_documents, "outcome_status", None)
+            raw_failures = getattr(target_documents, "child_failures", None)
+            if isinstance(raw_failures, list):
+                child_failures.extend(raw_failures)
         except Exception as exc:
             target_collection_failed = True
+            target_present = True
+            if isinstance(exc, KnownMissingFileModal):
+                target_status = "unavailable"
+            elif isinstance(exc, (TimeoutError, PlaywrightTimeout)):
+                target_status = "timeout"
+            elif isinstance(exc, ArtifactValidationError):
+                target_status = "invalid"
+            else:
+                target_status = "failed"
+            child_failures.append((target_status, _document_validation_reason(exc)))
             logger.warning(
                 "e-GP document target collection failed; continuing",
                 extra={
@@ -222,16 +346,113 @@ def collect_downloaded_documents(
                 error=str(exc),
             )
             target_documents = []
-        for document in target_documents:
-            resolved_document = _apply_document_context(document, document_context)
+
+        try:
+            target_document_items = list(target_documents)
+        except TypeError:
+            target_document_items = []
+            target_present = True
+            child_failures.append(("failed", "document_target_failed"))
+
+        valid_child_count = 0
+        for child_index, document in enumerate(target_document_items):
+            captured, invalid_reason = _validate_downloaded_document(document, document_context)
+            if captured is None:
+                target_collection_failed = True
+                target_outcomes.append(
+                    DocumentTargetOutcome(
+                        obligation_key=f"target:{target_index}:child:{child_index}",
+                        target_key=str(target_doc),
+                        status="invalid",
+                        required=True,
+                        reason=invalid_reason or "invalid_input",
+                    )
+                )
+                continue
+            valid_child_count += 1
             dedupe_key = (
-                str(resolved_document.get("source_label") or ""),
-                str(resolved_document.get("file_name") or "").casefold(),
+                captured.source_label.casefold(),
+                captured.sha256.casefold(),
             )
             if dedupe_key in seen_files:
-                continue
-            seen_files.add(dedupe_key)
-            downloaded_documents.append(resolved_document)
+                artifact_idx = seen_files[dedupe_key]
+            else:
+                artifact_idx = len(downloaded_documents)
+                seen_files[dedupe_key] = artifact_idx
+                downloaded_documents.append(captured)
+            target_outcomes.append(
+                DocumentTargetOutcome(
+                    obligation_key=f"target:{target_index}:child:{child_index}",
+                    target_key=str(target_doc),
+                    status="valid",
+                    required=True,
+                    artifact_index=artifact_idx,
+                )
+            )
+
+        for failure_index, (fail_status, fail_reason) in enumerate(child_failures):
+            target_collection_failed = True
+            target_outcomes.append(
+                DocumentTargetOutcome(
+                    obligation_key=f"target:{target_index}:failure:{failure_index}",
+                    target_key=str(target_doc),
+                    status=fail_status,
+                    required=True,
+                    reason=fail_reason,
+                )
+            )
+
+        if valid_child_count == 0 and not child_failures:
+            if target_status in {"invalid", "unavailable", "timeout", "failed"}:
+                target_collection_failed = True
+                fallback_reason = (
+                    "source_missing"
+                    if target_status == "unavailable"
+                    else ("timeout" if target_status == "timeout" else "document_target_failed")
+                )
+                target_outcomes.append(
+                    DocumentTargetOutcome(
+                        obligation_key=f"target:{target_index}",
+                        target_key=str(target_doc),
+                        status=target_status,
+                        required=True,
+                        reason=fallback_reason,
+                    )
+                )
+            elif target_present:
+                target_collection_failed = True
+                target_outcomes.append(
+                    DocumentTargetOutcome(
+                        obligation_key=f"target:{target_index}",
+                        target_key=str(target_doc),
+                        status="failed",
+                        required=True,
+                        reason="document_target_failed",
+                    )
+                )
+            else:
+                target_outcomes.append(
+                    DocumentTargetOutcome(
+                        obligation_key=f"target:{target_index}",
+                        target_key=str(target_doc),
+                        status="absent",
+                        required=False,
+                    )
+                )
+        elif (
+            target_status in {"invalid", "unavailable", "timeout", "failed"} and not child_failures
+        ):
+            target_collection_failed = True
+            target_outcomes.append(
+                DocumentTargetOutcome(
+                    obligation_key=f"target:{target_index}:status",
+                    target_key=str(target_doc),
+                    status=target_status,
+                    required=True,
+                    reason=("source_missing" if target_status == "unavailable" else target_status),
+                )
+            )
+
         _trace_document_progress(
             "target_finished",
             target_doc=target_doc,
@@ -245,29 +466,85 @@ def collect_downloaded_documents(
             reason="targeted_downloads_succeeded",
             document_count=len(downloaded_documents),
         )
-        return downloaded_documents
+        return DocumentCollectionResult(
+            downloaded_documents,
+            target_outcomes=tuple(target_outcomes),
+        )
     fallback_started_at = time.monotonic()
     _trace_document_progress("fallback_start", detail_url=detail_url)
-    for document in _collect_detail_page_link_documents(
-        page,
-        detail_url=detail_url,
-        document_context=document_context,
-    ):
-        resolved_document = _apply_document_context(document, document_context)
+    try:
+        fallback_documents = _collect_detail_page_link_documents(
+            page,
+            detail_url=detail_url,
+            document_context=document_context,
+        )
+    except Exception as exc:
+        fallback_status = (
+            "timeout" if isinstance(exc, (TimeoutError, PlaywrightTimeout)) else "failed"
+        )
+        target_outcomes.append(
+            DocumentTargetOutcome(
+                obligation_key="fallback:detail_page",
+                target_key="detail_page",
+                status=fallback_status,
+                required=True,
+                reason=_document_validation_reason(exc),
+            )
+        )
+        fallback_documents = []
+    for index, document in enumerate(fallback_documents):
+        captured, invalid_reason = _validate_downloaded_document(document, document_context)
+        if captured is None:
+            target_outcomes.append(
+                DocumentTargetOutcome(
+                    obligation_key=f"fallback:{index}",
+                    target_key="detail_page",
+                    status="invalid",
+                    required=True,
+                    reason=invalid_reason or "invalid_input",
+                )
+            )
+            continue
         dedupe_key = (
-            str(resolved_document.get("source_label") or ""),
-            str(resolved_document.get("file_name") or "").casefold(),
+            captured.source_label.casefold(),
+            captured.sha256.casefold(),
         )
         if dedupe_key in seen_files:
-            continue
-        seen_files.add(dedupe_key)
-        downloaded_documents.append(resolved_document)
+            artifact_idx = seen_files[dedupe_key]
+        else:
+            artifact_idx = len(downloaded_documents)
+            seen_files[dedupe_key] = artifact_idx
+            downloaded_documents.append(captured)
+        target_outcomes.append(
+            DocumentTargetOutcome(
+                obligation_key=f"fallback:{index}",
+                target_key="detail_page",
+                status="valid",
+                required=True,
+                artifact_index=artifact_idx,
+            )
+        )
+    fallback_child_failures = getattr(fallback_documents, "child_failures", None)
+    if isinstance(fallback_child_failures, list):
+        for failure_index, (failure_status, failure_reason) in enumerate(fallback_child_failures):
+            target_outcomes.append(
+                DocumentTargetOutcome(
+                    obligation_key=f"fallback:failure:{failure_index}",
+                    target_key="detail_page",
+                    status=failure_status,
+                    required=True,
+                    reason=failure_reason,
+                )
+            )
     _trace_document_progress(
         "fallback_finished",
         document_count=len(downloaded_documents),
         elapsed_ms=int((time.monotonic() - fallback_started_at) * 1000),
     )
-    return downloaded_documents
+    return DocumentCollectionResult(
+        downloaded_documents,
+        target_outcomes=tuple(target_outcomes),
+    )
 
 
 def ingest_downloaded_documents(
@@ -276,7 +553,7 @@ def ingest_downloaded_documents(
     database_url: str | None,
     tenant_id: str,
     project_id: str,
-    downloaded_documents: list[dict[str, object]],
+    downloaded_documents: DocumentCollectionResult | Sequence[dict[str, object]],
     artifact_storage_backend: str = "local",
     artifact_bucket: str | None = None,
     artifact_prefix: str = "",
@@ -287,7 +564,53 @@ def ingest_downloaded_documents(
     google_drive_client: object | None = None,
     onedrive_oauth_config: OneDriveOAuthConfig | None = None,
     onedrive_client: object | None = None,
+    run_id: str | None = None,
+    task_id: str | None = None,
+    origin: str = "worker",
+    operation_key: str | None = None,
+    source_status_text: str = "",
+    raw_snapshot: dict[str, object] | None = None,
+    allow_promotion: bool = True,
+    execution_result_sink: list[object] | None = None,
 ) -> list:
+    use_coordinator = (
+        database_url is not None
+        and ingest_document_artifact is _DEFAULT_INGEST_DOCUMENT_ARTIFACT
+        and (
+            run_id is not None
+            or operation_key is not None
+            or isinstance(downloaded_documents, DocumentCollectionResult)
+        )
+    )
+    if use_coordinator:
+        execution = execute_captured_documents(
+            artifact_root=artifact_root,
+            database_url=database_url,
+            artifact_storage_backend=artifact_storage_backend,
+            artifact_bucket=artifact_bucket,
+            artifact_prefix=artifact_prefix,
+            supabase_url=supabase_url,
+            supabase_service_role_key=supabase_service_role_key,
+            storage_credentials_secret=storage_credentials_secret,
+            google_drive_oauth_config=google_drive_oauth_config,
+            google_drive_client=google_drive_client,
+            onedrive_oauth_config=onedrive_oauth_config,
+            onedrive_client=onedrive_client,
+            tenant_id=tenant_id,
+            project_id=project_id,
+            downloaded_documents=downloaded_documents,
+            origin=origin,
+            run_id=run_id,
+            task_id=task_id,
+            operation_key=operation_key,
+            source_status_text=source_status_text,
+            raw_snapshot=raw_snapshot,
+            allow_promotion=allow_promotion,
+        )
+        if execution_result_sink is not None:
+            execution_result_sink.append(execution)
+        return list(execution.stored_documents)
+
     results = []
     document_count = len(downloaded_documents)
     for index, document in enumerate(downloaded_documents, start=1):
@@ -382,6 +705,7 @@ def _download_one_document(
     *,
     document_context: dict[str, object] | None = None,
 ) -> list[dict[str, object]]:
+    target_present = False
     _trace_document_progress("target_prepare_start", target_doc=target_doc)
     dismiss_modal(page)
     _trace_document_progress("target_prepare_finished", target_doc=target_doc)
@@ -406,17 +730,21 @@ def _download_one_document(
                 break
         if not doc_name:
             continue
+        target_present = True
         _trace_document_progress("row_matched", target_doc=target_doc, doc_name=doc_name)
         clickable = _row_download_clickable(row, cells) or cells[-1]
         _trace_document_progress("clickable_selected", target_doc=target_doc, doc_name=doc_name)
         if is_draft_tor_doc_label(doc_name):
             dismiss_modal(page)
-            return _handle_subpage_download(
-                page,
-                clickable,
-                include_label=lambda label: is_tor_file(label),
-                source_doc_label=doc_name,
-                document_context=document_context,
+            return _target_download_result(
+                _handle_subpage_download(
+                    page,
+                    clickable,
+                    include_label=lambda label: is_tor_file(label),
+                    source_doc_label=doc_name,
+                    document_context=document_context,
+                ),
+                target_present=True,
             )
         if target_doc == "ประกาศเชิญชวน":
             modal_documents = _handle_invitation_modal_download(
@@ -426,7 +754,7 @@ def _download_one_document(
                 document_context=document_context,
             )
             if modal_documents is not None:
-                return modal_documents
+                return _target_download_result(modal_documents, target_present=True)
         downloaded = _handle_direct_or_page_download(
             page,
             clickable,
@@ -435,7 +763,7 @@ def _download_one_document(
         )
         if downloaded is not None:
             if is_final_tor_target:
-                return [
+                filtered = [
                     document
                     for document in downloaded
                     if _downloaded_document_matches_target(
@@ -444,24 +772,36 @@ def _download_one_document(
                         fallback_label=doc_name,
                     )
                 ]
-            return downloaded
+                return _target_download_result(
+                    filtered,
+                    target_present=True,
+                    outcome_status=getattr(downloaded, "outcome_status", None),
+                    child_failures=getattr(downloaded, "child_failures", None),
+                )
+            return _target_download_result(downloaded, target_present=True)
         if target_doc == "ประกาศเชิญชวน":
-            return _download_documents_from_current_view(
-                page,
-                include_label=lambda label: (
-                    "ประกาศเชิญชวน" in label or is_final_tor_doc_label(label)
+            return _target_download_result(
+                _download_documents_from_current_view(
+                    page,
+                    include_label=lambda label: (
+                        "ประกาศเชิญชวน" in label or is_final_tor_doc_label(label)
+                    ),
+                    source_doc_label=doc_name,
+                    document_context=document_context,
                 ),
-                source_doc_label=doc_name,
-                document_context=document_context,
+                target_present=True,
             )
         if is_final_tor_target:
-            return _download_documents_from_current_view(
-                page,
-                include_label=is_final_tor_doc_label,
-                source_doc_label=doc_name,
-                document_context=document_context,
+            return _target_download_result(
+                _download_documents_from_current_view(
+                    page,
+                    include_label=is_final_tor_doc_label,
+                    source_doc_label=doc_name,
+                    document_context=document_context,
+                ),
+                target_present=True,
             )
-    return []
+    return _target_download_result([], target_present=target_present)
 
 
 def _wait_for_downloadable_detail_rows(page, *, attempts: int = 8) -> list[object]:
@@ -628,17 +968,57 @@ def _collect_detail_page_link_documents(
     document_context: dict[str, object] | None = None,
 ) -> list[dict[str, object]]:
     downloaded_documents: list[dict[str, object]] = []
+    child_failures: list[tuple[str, str]] = []
+    candidate_count = 0
     for label, download_button in _iter_detail_page_fallback_candidates(page):
-        downloaded = _handle_direct_or_page_download(
-            page,
-            download_button,
-            label,
-            document_context=document_context,
-        )
-        if downloaded:
-            downloaded_documents.extend(downloaded)
+        candidate_count += 1
+        try:
+            downloaded = _handle_direct_or_page_download(
+                page,
+                download_button,
+                label,
+                document_context=document_context,
+            )
+        except ArtifactValidationError as exc:
+            child_failures.append(("invalid", exc.reason))
+            downloaded = None
+        except KnownMissingFileModal:
+            child_failures.append(("unavailable", "source_missing"))
+            downloaded = None
+        except (TimeoutError, PlaywrightTimeout):
+            child_failures.append(("timeout", "timeout"))
+            downloaded = None
+        except Exception as exc:
+            child_failures.append(("failed", _document_validation_reason(exc)))
+            downloaded = None
+        else:
+            nested_failures = getattr(downloaded, "child_failures", None)
+            if downloaded:
+                downloaded_documents.extend(downloaded)
+                if isinstance(nested_failures, list) and nested_failures:
+                    child_failures.extend(nested_failures)
+            elif isinstance(nested_failures, list) and nested_failures:
+                child_failures.extend(nested_failures)
+            else:
+                outcome_status = getattr(downloaded, "outcome_status", None)
+                if outcome_status in {"invalid", "unavailable", "timeout", "failed"}:
+                    child_failures.append(
+                        (
+                            outcome_status,
+                            "source_missing" if outcome_status == "unavailable" else outcome_status,
+                        )
+                    )
+                else:
+                    child_failures.append(("failed", "fallback_link_failed"))
         _ensure_project_detail_page(page, detail_url=detail_url)
-    return downloaded_documents
+    return _TargetDownloadResult(
+        downloaded_documents,
+        target_present=bool(candidate_count),
+        outcome_status=(
+            child_failures[0][0] if child_failures and not downloaded_documents else None
+        ),
+        child_failures=child_failures,
+    )
 
 
 def _iter_detail_page_fallback_candidates(page) -> list[tuple[str, object]]:
@@ -839,7 +1219,12 @@ def _handle_direct_or_page_download(
             click_context="top_level_modal_button",
             source_doc_label=doc_name,
         ):
-            return []
+            return _TargetDownloadResult(
+                [],
+                target_present=True,
+                outcome_status="unavailable",
+                child_failures=[("unavailable", "source_missing")],
+            )
         if page.url != url_before:
             _trace_document_progress("content_view_after_modal_click", source_label=doc_name)
             return _save_from_content_page(page, doc_name, document_context=document_context)
@@ -887,7 +1272,14 @@ def _handle_direct_or_page_download(
                     )
                 ]
         except KnownMissingFileModal:
-            return []
+            return _TargetDownloadResult(
+                [],
+                target_present=True,
+                outcome_status="unavailable",
+                child_failures=[("unavailable", "source_missing")],
+            )
+        except ArtifactValidationError:
+            raise
         except Exception:
             pass
 
@@ -970,7 +1362,12 @@ def _handle_direct_or_page_download(
             )
         ]
     except KnownMissingFileModal:
-        return []
+        return _TargetDownloadResult(
+            [],
+            target_present=True,
+            outcome_status="unavailable",
+            child_failures=[("unavailable", "source_missing")],
+        )
     except PlaywrightTimeout:
         _cancel_pending_downloads(page)
         _trace_document_progress(
@@ -985,7 +1382,12 @@ def _handle_direct_or_page_download(
             click_context="top_level_document_row",
             source_doc_label=doc_name,
         ):
-            return []
+            return _TargetDownloadResult(
+                [],
+                target_present=True,
+                outcome_status="unavailable",
+                child_failures=[("unavailable", "source_missing")],
+            )
 
     _sleep(1)
     if page.url != url_before:
@@ -1033,6 +1435,8 @@ def _handle_direct_or_page_download(
                 fallback_url=inferred,
                 document_context=document_context,
             )
+        except ArtifactValidationError:
+            raise
         except Exception:
             return None
         finally:
@@ -1172,6 +1576,8 @@ def _save_from_new_tab(
             )
             if document is not None:
                 return [document]
+        except ArtifactValidationError:
+            raise
         except Exception:
             pass
 
@@ -1184,6 +1590,8 @@ def _save_from_new_tab(
         )
         if document is not None:
             return [document]
+    except ArtifactValidationError:
+        raise
     except Exception:
         pass
 
@@ -1204,6 +1612,8 @@ def _save_from_new_tab(
                 document_context=document_context,
             )
         ]
+    except ArtifactValidationError:
+        raise
     except (PlaywrightTimeout, Exception):
         _cancel_pending_downloads(new_page)
         document = _save_via_request(
@@ -1268,6 +1678,8 @@ def _download_documents_from_current_view(
         else page.query_selector_all("table tbody tr")
     )
     downloaded_documents: list[dict[str, object]] = []
+    child_failures: list[tuple[str, str]] = []
+    matched_rows = 0
     for row in rows:
         cells = row.query_selector_all("td")
         if len(cells) < 2:
@@ -1276,6 +1688,7 @@ def _download_documents_from_current_view(
         file_label = extract_file_label_from_cell_texts(cell_texts) or "TOR"
         if not include_label(file_label):
             continue
+        matched_rows += 1
         last_cell = cells[-1]
         download_button = (
             last_cell.query_selector("a[href], a[onclick], button:not([disabled]), [role='button']")
@@ -1284,6 +1697,7 @@ def _download_documents_from_current_view(
             or row.query_selector("a, button, [role='button']")
         )
         if download_button is None:
+            child_failures.append(("unavailable", "missing_download_control"))
             continue
         url_before_click = page.url
         pages_before_click = len(page.context.pages)
@@ -1300,18 +1714,27 @@ def _download_documents_from_current_view(
                 downloaded_documents.append(response_document)
                 continue
         if _looks_like_modal_open_action(click_meta):
-            follow_up_documents = _handle_modal_download_action(
-                page,
-                download_button,
-                file_label=file_label,
-                url_before_click=url_before_click,
-                pages_before_click=pages_before_click,
-                source_doc_label=source_doc_label,
-                document_context=document_context,
-                current_modal_signature=current_modal_signature,
-            )
+            try:
+                follow_up_documents = _handle_modal_download_action(
+                    page,
+                    download_button,
+                    file_label=file_label,
+                    url_before_click=url_before_click,
+                    pages_before_click=pages_before_click,
+                    source_doc_label=source_doc_label,
+                    document_context=document_context,
+                    current_modal_signature=current_modal_signature,
+                )
+            except ArtifactValidationError as exc:
+                child_failures.append(("invalid", exc.reason))
+                continue
             if follow_up_documents is not None:
                 downloaded_documents.extend(follow_up_documents)
+                nested_failures = getattr(follow_up_documents, "child_failures", None)
+                if isinstance(nested_failures, list) and nested_failures:
+                    child_failures.extend(nested_failures)
+                elif not follow_up_documents:
+                    child_failures.append(("failed", "modal_download_empty"))
                 continue
         try:
             immediate_download = _click_and_capture_immediate_download_or_missing_modal(
@@ -1332,18 +1755,30 @@ def _download_documents_from_current_view(
                 )
                 continue
         except KnownMissingFileModal:
+            child_failures.append(("unavailable", "source_missing"))
+            continue
+        except ArtifactValidationError as exc:
+            child_failures.append(("invalid", exc.reason))
             continue
         except Exception:
             pass
 
         if page.url != url_before_click:
-            downloaded_documents.extend(
-                _save_from_content_page(
+            try:
+                content_docs = _save_from_content_page(
                     page,
                     file_label,
                     document_context=document_context,
                 )
-            )
+            except ArtifactValidationError as exc:
+                child_failures.append(("invalid", exc.reason))
+            else:
+                downloaded_documents.extend(content_docs)
+                nested_failures = getattr(content_docs, "child_failures", None)
+                if isinstance(nested_failures, list) and nested_failures:
+                    child_failures.extend(nested_failures)
+                elif not content_docs:
+                    child_failures.append(("failed", "content_page_empty"))
             continue
         new_page = _wait_for_actionable_new_page(
             page,
@@ -1352,13 +1787,20 @@ def _download_documents_from_current_view(
         )
         if new_page is not None:
             try:
-                downloaded_documents.extend(
-                    _save_from_new_tab(
-                        new_page,
-                        file_label,
-                        document_context=document_context,
-                    )
+                new_tab_docs = _save_from_new_tab(
+                    new_page,
+                    file_label,
+                    document_context=document_context,
                 )
+            except ArtifactValidationError as exc:
+                child_failures.append(("invalid", exc.reason))
+            else:
+                downloaded_documents.extend(new_tab_docs)
+                nested_failures = getattr(new_tab_docs, "child_failures", None)
+                if isinstance(nested_failures, list) and nested_failures:
+                    child_failures.extend(nested_failures)
+                elif not new_tab_docs:
+                    child_failures.append(("failed", "new_tab_empty"))
             finally:
                 try:
                     new_page.close()
@@ -1395,6 +1837,10 @@ def _download_documents_from_current_view(
                 )
             )
         except KnownMissingFileModal:
+            child_failures.append(("unavailable", "source_missing"))
+            continue
+        except ArtifactValidationError as exc:
+            child_failures.append(("invalid", exc.reason))
             continue
         except PlaywrightTimeout:
             _cancel_pending_downloads(page)
@@ -1404,16 +1850,25 @@ def _download_documents_from_current_view(
                 click_context="nested_file_row",
                 source_doc_label=source_doc_label,
             ):
+                child_failures.append(("unavailable", "source_missing"))
                 continue
             _sleep(0.5)
             if page.url != url_before_click:
-                downloaded_documents.extend(
-                    _save_from_content_page(
+                try:
+                    content_docs = _save_from_content_page(
                         page,
                         file_label,
                         document_context=document_context,
                     )
-                )
+                except ArtifactValidationError as exc:
+                    child_failures.append(("invalid", exc.reason))
+                else:
+                    downloaded_documents.extend(content_docs)
+                    nested_failures = getattr(content_docs, "child_failures", None)
+                    if isinstance(nested_failures, list) and nested_failures:
+                        child_failures.extend(nested_failures)
+                    elif not content_docs:
+                        child_failures.append(("failed", "content_page_empty"))
                 continue
             new_page = _wait_for_actionable_new_page(
                 page,
@@ -1422,20 +1877,36 @@ def _download_documents_from_current_view(
             )
             if new_page is not None:
                 try:
-                    downloaded_documents.extend(
-                        _save_from_new_tab(
-                            new_page,
-                            file_label,
-                            document_context=document_context,
-                        )
+                    new_tab_docs = _save_from_new_tab(
+                        new_page,
+                        file_label,
+                        document_context=document_context,
                     )
+                except ArtifactValidationError as exc:
+                    child_failures.append(("invalid", exc.reason))
+                else:
+                    downloaded_documents.extend(new_tab_docs)
+                    nested_failures = getattr(new_tab_docs, "child_failures", None)
+                    if isinstance(nested_failures, list) and nested_failures:
+                        child_failures.extend(nested_failures)
+                    elif not new_tab_docs:
+                        child_failures.append(("failed", "new_tab_empty"))
                 finally:
                     try:
                         new_page.close()
                     except Exception:
                         pass
+            else:
+                child_failures.append(("timeout", "timeout"))
     _click_back_or_exit(page)
-    return downloaded_documents
+    return _TargetDownloadResult(
+        downloaded_documents,
+        target_present=bool(matched_rows or rows),
+        outcome_status=(
+            child_failures[0][0] if child_failures and not downloaded_documents else None
+        ),
+        child_failures=child_failures,
+    )
 
 
 def _label_looks_like_download_file(file_label: str) -> bool:
@@ -1485,7 +1956,7 @@ def _document_from_response(
         data = response.body()
     except Exception:
         return None
-    if not data:
+    if not data or len(data) > DEFAULT_POLICY.max_input_bytes:
         return None
     headers = getattr(response, "headers", {}) or {}
     content_type = headers.get("content-type")
@@ -1499,12 +1970,12 @@ def _document_from_response(
         or (Path(file_label).suffix or None)
         or (Path(urlparse(str(getattr(response, "url", "") or "")).path).suffix or None)
     )
-    if guessed:
-        filename = sanitize_filename_preserve_suffix(guessed, max_len=100)
-        if sniffed_ext and not filename.lower().endswith(sniffed_ext):
-            filename = build_safe_filename(Path(filename).stem, sniffed_ext, max_len=100)
-    else:
-        filename = _filename_from_label_and_ext(file_label, ext)
+    filename = _resolve_downloaded_filename(
+        guessed=guessed,
+        file_label=file_label,
+        sniffed_ext=sniffed_ext,
+        fallback_ext=ext,
+    )
     return _apply_document_context(
         {
             "file_name": filename,
@@ -1550,22 +2021,30 @@ def _document_from_browser_fetch(
         return None
     if not isinstance(payload, dict) or not payload.get("ok"):
         return None
+    raw_base64 = str(payload.get("base64") or "")
+    if not raw_base64 or len(raw_base64) > _MAX_BASE64_INPUT_CHARS:
+        return None
     try:
-        data = base64.b64decode(str(payload.get("base64") or ""), validate=True)
+        data = base64.b64decode(raw_base64, validate=True)
     except Exception:
         return None
-    if not data:
+    if not data or len(data) > DEFAULT_POLICY.max_input_bytes:
         return None
     content_type = str(payload.get("contentType") or "")
     if looks_like_html_bytes(data) or "text/html" in content_type.lower():
         return None
     guessed = filename_from_content_disposition(str(payload.get("contentDisposition") or ""))
     sniffed_ext = sniff_extension_from_bytes(data)
-    ext = sniffed_ext or guess_extension_from_content_type(content_type) or Path(file_label).suffix
-    filename = (
-        sanitize_filename_preserve_suffix(guessed, max_len=100)
-        if guessed
-        else _filename_from_label_and_ext(file_label, ext)
+    ext = (
+        sniffed_ext
+        or guess_extension_from_content_type(content_type)
+        or (Path(file_label).suffix or None)
+    )
+    filename = _resolve_downloaded_filename(
+        guessed=guessed,
+        file_label=file_label,
+        sniffed_ext=sniffed_ext,
+        fallback_ext=ext,
     )
     return _apply_document_context(
         {
@@ -1579,12 +2058,35 @@ def _document_from_browser_fetch(
     )
 
 
+def _has_label_filename_suffix(name: str) -> bool:
+    suffix = Path(str(name or "")).suffix
+    return bool(suffix and re.fullmatch(r"\.(?=.*[A-Za-z])[A-Za-z0-9]{1,10}", suffix))
+
+
 def _filename_from_label_and_ext(file_label: str, ext: str | None) -> str:
-    label_suffix = Path(str(file_label or "")).suffix
-    if label_suffix:
-        if not ext or label_suffix.casefold() == str(ext).casefold():
-            return sanitize_filename_preserve_suffix(file_label, max_len=100)
+    sanitized = sanitize_filename_preserve_suffix(str(file_label or ""), max_len=100)
+    if _has_label_filename_suffix(sanitized):
+        return sanitized
     return build_safe_filename(file_label, ext, max_len=100)
+
+
+def _resolve_downloaded_filename(
+    *,
+    guessed: str | None,
+    file_label: str,
+    sniffed_ext: str | None,
+    fallback_ext: str | None,
+) -> str:
+    if guessed:
+        filename = sanitize_filename_preserve_suffix(guessed, max_len=100)
+        if filename:
+            # Preserve any explicitly declared Content-Disposition suffix (including unsupported
+            # or invisible-character suffixes) so validate_artifact enforces mismatch policy.
+            # Append sniffed_ext ONLY when the explicit header filename is genuinely extensionless.
+            if not Path(filename).suffix and sniffed_ext:
+                filename = build_safe_filename(filename, sniffed_ext, max_len=100)
+            return filename
+    return _filename_from_label_and_ext(file_label, fallback_ext)
 
 
 def _click_and_capture_response_document(
@@ -1670,7 +2172,12 @@ def _capture_followup_after_click(
             click_context="nested_modal_followup",
             source_doc_label=source_doc_label,
         ):
-            return []
+            return _TargetDownloadResult(
+                [],
+                target_present=True,
+                outcome_status="unavailable",
+                child_failures=[("unavailable", "source_missing")],
+            )
         if _page_has_inline_document_view(page, url_before_click=url_before_click):
             return _save_from_content_page(
                 page,
@@ -2405,6 +2912,7 @@ def _download_to_document(
 ) -> dict[str, object]:
     resolved_file_name = str(file_name or download.suggested_filename)
     file_bytes = _read_download_bytes(download, resolved_file_name)
+    validated = validate_artifact(file_bytes, file_name=resolved_file_name)
     return _apply_document_context(
         {
             "file_name": resolved_file_name,
@@ -2412,16 +2920,27 @@ def _download_to_document(
             "source_label": source_label,
             "source_status_text": "",
             "source_page_text": "",
+            "sha256": validated.sha256,
+            "size_bytes": validated.size_bytes,
+            "format": validated.format,
         },
         document_context,
     )
+
+
+def _read_bounded_download_file(path: Path) -> bytes:
+    with path.open("rb") as file_handle:
+        data = file_handle.read(DEFAULT_POLICY.max_input_bytes + 1)
+    if len(data) > DEFAULT_POLICY.max_input_bytes:
+        raise ArtifactValidationError("input_too_large")
+    return data
 
 
 def _read_download_bytes(download, file_name: str) -> bytes:
     path = download.path()
     if path:
         try:
-            return Path(path).read_bytes()
+            return _read_bounded_download_file(Path(path))
         except FileNotFoundError:
             pass
     if not hasattr(download, "save_as"):
@@ -2430,7 +2949,7 @@ def _read_download_bytes(download, file_name: str) -> bytes:
     with tempfile.TemporaryDirectory(prefix="egp-download-") as tmp_dir:
         saved_path = Path(tmp_dir) / f"download{suffix}"
         download.save_as(str(saved_path))
-        return saved_path.read_bytes()
+        return _read_bounded_download_file(saved_path)
 
 
 def _build_document_context(
@@ -2477,12 +2996,22 @@ def _save_via_request(
     response = _rate_limited_request_get(page, url, timeout=SUBPAGE_DOWNLOAD_TIMEOUT)
     if not response.ok:
         return None
+    headers = response.headers if hasattr(response, "headers") else {}
+    content_length_raw = headers.get("content-length") if isinstance(headers, dict) else None
+    if content_length_raw is not None:
+        try:
+            if int(str(content_length_raw).strip()) > DEFAULT_POLICY.max_input_bytes:
+                return None
+        except ValueError:
+            pass
     data = response.body()
-    content_type = response.headers.get("content-type") if hasattr(response, "headers") else None
+    if not data or len(data) > DEFAULT_POLICY.max_input_bytes:
+        return None
+    content_type = headers.get("content-type") if isinstance(headers, dict) else None
     if looks_like_html_bytes(data) or (content_type and "text/html" in content_type.lower()):
         return None
     guessed = filename_from_content_disposition(
-        response.headers.get("content-disposition") if hasattr(response, "headers") else None
+        headers.get("content-disposition") if isinstance(headers, dict) else None
     )
     sniffed_ext = sniff_extension_from_bytes(data)
     ext = (
@@ -2490,12 +3019,12 @@ def _save_via_request(
         or guess_extension_from_content_type(content_type)
         or (Path(urlparse(url).path).suffix or None)
     )
-    if guessed:
-        filename = sanitize_filename_preserve_suffix(guessed, max_len=100)
-        if sniffed_ext and not filename.lower().endswith(sniffed_ext):
-            filename = build_safe_filename(Path(filename).stem, sniffed_ext, max_len=100)
-    else:
-        filename = build_safe_filename(doc_name, ext, max_len=100)
+    filename = _resolve_downloaded_filename(
+        guessed=guessed,
+        file_label=doc_name,
+        sniffed_ext=sniffed_ext,
+        fallback_ext=ext,
+    )
     return _apply_document_context(
         {
             "file_name": filename,
@@ -2540,10 +3069,24 @@ def _save_blob_url_from_page(
     )
     if not payload or not payload.get("base64"):
         return None
-    data = base64.b64decode(str(payload["base64"]))
+    raw_base64 = str(payload["base64"])
+    if len(raw_base64) > _MAX_BASE64_INPUT_CHARS:
+        return None
+    try:
+        data = base64.b64decode(raw_base64, validate=True)
+    except Exception:
+        return None
+    if not data or len(data) > DEFAULT_POLICY.max_input_bytes:
+        return None
     mime_type = str(payload.get("mimeType") or "").strip() or None
-    ext = sniff_extension_from_bytes(data) or guess_extension_from_content_type(mime_type)
-    filename = build_safe_filename(doc_name, ext, max_len=100)
+    sniffed_ext = sniff_extension_from_bytes(data)
+    ext = sniffed_ext or guess_extension_from_content_type(mime_type)
+    filename = _resolve_downloaded_filename(
+        guessed=None,
+        file_label=doc_name,
+        sniffed_ext=sniffed_ext,
+        fallback_ext=ext,
+    )
     return _apply_document_context(
         {
             "file_name": filename,

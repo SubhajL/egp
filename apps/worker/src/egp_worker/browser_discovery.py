@@ -11,12 +11,13 @@ import subprocess
 import threading
 import time
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import date
 from pathlib import Path
 
+from egp_crawler_core.document_collection import DocumentCollectionResult
 from egp_crawler_core.rate_limiter import (
     CircuitOpenError,
     exponential_backoff_delay,
@@ -27,6 +28,10 @@ from egp_crawler_core.invitation_rules import (
     is_preliminary_pricing_status,
 )
 from egp_document_classifier import derive_artifact_bucket
+from egp_document_classifier.artifact_validation import (
+    ArtifactValidationError,
+    validate_artifact,
+)
 
 try:
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
@@ -1596,9 +1601,7 @@ def open_and_extract_project(
     artifact_bucket = derive_artifact_bucket(
         labels=[str(document.get("source_label") or "") for document in downloaded_documents]
     )
-    if artifact_bucket is ArtifactBucket.FINAL_TOR_DOWNLOADED:
-        project_state = ProjectState.TOR_DOWNLOADED.value
-    elif artifact_bucket is ArtifactBucket.DRAFT_PLUS_PRICING:
+    if artifact_bucket is ArtifactBucket.DRAFT_PLUS_PRICING:
         project_state = ProjectState.OPEN_PUBLIC_HEARING.value
     resolved_search_name = str(search_name or "").strip() or project_name
     payload = {
@@ -1636,16 +1639,7 @@ def open_and_extract_project(
             "project_state": project_state,
             "procurement_method": procurement_method_text,
             "artifact_bucket": artifact_bucket.value,
-            "downloaded_documents": [
-                {
-                    "file_name": document.get("file_name"),
-                    "source_label": document.get("source_label"),
-                    "source_status_text": document.get("source_status_text"),
-                    "source_page_text": document.get("source_page_text"),
-                    "project_state": document.get("project_state"),
-                }
-                for document in downloaded_documents
-            ],
+            "downloaded_documents": _document_snapshot_list(downloaded_documents),
             "source_status_text": source_status_text,
         },
     }
@@ -1654,31 +1648,72 @@ def open_and_extract_project(
             payload,
             status=document_collection_status,
             reason=document_collection_reason,
+            target_outcomes=(
+                [outcome.to_summary_dict() for outcome in downloaded_documents.target_outcomes]
+                if isinstance(downloaded_documents, DocumentCollectionResult)
+                else None
+            ),
         )
     return payload
 
 
 def _document_snapshot_list(
-    downloaded_documents: list[dict[str, object]],
+    downloaded_documents: Sequence[dict[str, object]],
 ) -> list[dict[str, object]]:
-    return [
-        {
+    snapshots: list[dict[str, object]] = []
+    for document in downloaded_documents:
+        entry: dict[str, object] = {
             "file_name": document.get("file_name"),
             "source_label": document.get("source_label"),
             "source_status_text": document.get("source_status_text"),
             "source_page_text": document.get("source_page_text"),
             "project_state": document.get("project_state"),
         }
-        for document in downloaded_documents
-    ]
+        for extra_key in ("sha256", "size_bytes", "format"):
+            if document.get(extra_key) is not None:
+                entry[extra_key] = document[extra_key]
+        snapshots.append(entry)
+    return snapshots
 
 
 def _resolve_document_collection_outcome(
-    downloaded_documents: list[dict[str, object]],
+    downloaded_documents: Sequence[dict[str, object]],
 ) -> tuple[str, str | None]:
-    if downloaded_documents:
-        return DOCUMENT_COLLECTION_SUCCEEDED, None
-    return DOCUMENT_COLLECTION_NO_DOCUMENTS, DOCUMENT_COLLECTION_EMPTY_REASON
+    if isinstance(downloaded_documents, DocumentCollectionResult):
+        status = downloaded_documents.status
+        if status == DOCUMENT_COLLECTION_SUCCEEDED:
+            return DOCUMENT_COLLECTION_SUCCEEDED, None
+        if status == DOCUMENT_COLLECTION_TIMEOUT:
+            return (
+                DOCUMENT_COLLECTION_TIMEOUT,
+                downloaded_documents.reason or DOCUMENT_COLLECTION_TIMEOUT_REASON,
+            )
+        if status == DOCUMENT_COLLECTION_FAILED:
+            return (
+                DOCUMENT_COLLECTION_FAILED,
+                downloaded_documents.reason or DOCUMENT_COLLECTION_FAILED_REASON,
+            )
+        return (
+            DOCUMENT_COLLECTION_NO_DOCUMENTS,
+            downloaded_documents.reason or DOCUMENT_COLLECTION_EMPTY_REASON,
+        )
+    if not downloaded_documents:
+        return DOCUMENT_COLLECTION_NO_DOCUMENTS, DOCUMENT_COLLECTION_EMPTY_REASON
+    for document in downloaded_documents:
+        if not isinstance(document, Mapping):
+            return DOCUMENT_COLLECTION_FAILED, "invalid_input"
+        if "file_bytes" in document:
+            file_name = document.get("file_name")
+            file_bytes = document.get("file_bytes")
+            if not isinstance(file_name, str) or not isinstance(file_bytes, bytes):
+                return DOCUMENT_COLLECTION_FAILED, "invalid_input"
+            try:
+                validate_artifact(file_bytes, file_name=file_name)
+            except ArtifactValidationError as exc:
+                return DOCUMENT_COLLECTION_FAILED, exc.reason
+            except (TypeError, ValueError):
+                return DOCUMENT_COLLECTION_FAILED, "invalid_input"
+    return DOCUMENT_COLLECTION_SUCCEEDED, None
 
 
 def _mark_document_collection_status(
@@ -1687,6 +1722,7 @@ def _mark_document_collection_status(
     status: str,
     reason: str | None = None,
     error: str | None = None,
+    target_outcomes: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     updated = dict(payload)
     updated["document_collection_status"] = status
@@ -1698,6 +1734,8 @@ def _mark_document_collection_status(
         updated["document_collection_error"] = error
     elif "document_collection_error" in updated:
         updated.pop("document_collection_error", None)
+    if target_outcomes is not None:
+        updated["document_collection_targets"] = target_outcomes
     raw_snapshot = dict(updated.get("raw_snapshot") or {})
     raw_snapshot["document_collection_status"] = status
     if reason:
@@ -1708,13 +1746,15 @@ def _mark_document_collection_status(
         raw_snapshot["document_collection_error"] = error
     else:
         raw_snapshot.pop("document_collection_error", None)
+    if target_outcomes is not None:
+        raw_snapshot["document_collection_targets"] = target_outcomes
     updated["raw_snapshot"] = raw_snapshot
     return updated
 
 
 def _apply_downloaded_documents_to_payload(
     payload: dict[str, object],
-    downloaded_documents: list[dict[str, object]],
+    downloaded_documents: Sequence[dict[str, object]],
 ) -> dict[str, object]:
     updated = dict(payload)
     updated["downloaded_documents"] = downloaded_documents
@@ -1723,9 +1763,7 @@ def _apply_downloaded_documents_to_payload(
     )
     updated["artifact_bucket"] = artifact_bucket.value
     project_state = str(updated.get("project_state") or "")
-    if artifact_bucket is ArtifactBucket.FINAL_TOR_DOWNLOADED:
-        project_state = ProjectState.TOR_DOWNLOADED.value
-    elif artifact_bucket is ArtifactBucket.DRAFT_PLUS_PRICING:
+    if artifact_bucket is ArtifactBucket.DRAFT_PLUS_PRICING:
         project_state = ProjectState.OPEN_PUBLIC_HEARING.value
     updated["project_state"] = project_state
 
@@ -1806,6 +1844,11 @@ def _collect_documents_for_payload(
         updated_payload,
         status=document_collection_status,
         reason=document_collection_reason,
+        target_outcomes=(
+            [outcome.to_summary_dict() for outcome in downloaded_documents.target_outcomes]
+            if isinstance(downloaded_documents, DocumentCollectionResult)
+            else None
+        ),
     )
     _log_live_progress(
         "project_documents_finished",

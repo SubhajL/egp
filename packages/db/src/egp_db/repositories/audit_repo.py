@@ -210,8 +210,9 @@ class SqlAuditRepository:
     def _ensure_schema(self) -> None:
         METADATA.create_all(self._engine)
 
-    def record_event(
+    def record_event_in_connection(
         self,
+        connection,
         *,
         tenant_id: str,
         source: str,
@@ -235,34 +236,88 @@ class SqlAuditRepository:
         )
         event_time = datetime.fromisoformat(occurred_at) if occurred_at else _now()
         audit_id = str(uuid4())
-        with self._engine.begin() as connection:
+        connection.execute(
+            insert(AUDIT_LOG_EVENTS_TABLE).values(
+                id=audit_id,
+                tenant_id=normalized_tenant_id,
+                source=str(source).strip(),
+                entity_type=str(entity_type).strip(),
+                entity_id=normalized_entity_id,
+                project_id=normalized_project_id,
+                document_id=normalized_document_id,
+                actor_subject=str(actor_subject).strip() if actor_subject else None,
+                event_type=str(event_type).strip(),
+                summary=str(summary).strip(),
+                metadata_json=metadata_json,
+                occurred_at=event_time,
+                created_at=_now(),
+            )
+        )
+        row = (
             connection.execute(
-                insert(AUDIT_LOG_EVENTS_TABLE).values(
-                    id=audit_id,
-                    tenant_id=normalized_tenant_id,
-                    source=str(source).strip(),
-                    entity_type=str(entity_type).strip(),
-                    entity_id=normalized_entity_id,
-                    project_id=normalized_project_id,
-                    document_id=normalized_document_id,
-                    actor_subject=str(actor_subject).strip() if actor_subject else None,
-                    event_type=str(event_type).strip(),
-                    summary=str(summary).strip(),
-                    metadata_json=metadata_json,
-                    occurred_at=event_time,
-                    created_at=_now(),
-                )
+                _direct_audit_select().where(AUDIT_LOG_EVENTS_TABLE.c.id == audit_id)
             )
-            row = (
-                connection.execute(
-                    _direct_audit_select().where(
-                        AUDIT_LOG_EVENTS_TABLE.c.id == audit_id
-                    )
-                )
-                .mappings()
-                .one()
-            )
+            .mappings()
+            .one()
+        )
         return _audit_event_from_mapping(row)
+
+    def has_document_created_audit(
+        self,
+        connection,
+        *,
+        tenant_id: str,
+        project_id: str,
+        document_id: str,
+    ) -> bool:
+        normalized_tenant_id = normalize_uuid_string(tenant_id)
+        normalized_project_id = normalize_uuid_string(project_id)
+        normalized_document_id = normalize_uuid_string(document_id)
+        row = connection.execute(
+            select(AUDIT_LOG_EVENTS_TABLE.c.id)
+            .where(
+                AUDIT_LOG_EVENTS_TABLE.c.tenant_id == normalized_tenant_id,
+                AUDIT_LOG_EVENTS_TABLE.c.project_id == normalized_project_id,
+                AUDIT_LOG_EVENTS_TABLE.c.document_id == normalized_document_id,
+                AUDIT_LOG_EVENTS_TABLE.c.source == "document",
+                AUDIT_LOG_EVENTS_TABLE.c.entity_type == "document",
+                AUDIT_LOG_EVENTS_TABLE.c.entity_id == normalized_document_id,
+                AUDIT_LOG_EVENTS_TABLE.c.event_type == "document.created",
+            )
+            .limit(1)
+        ).first()
+        return row is not None
+
+    def record_event(
+        self,
+        *,
+        tenant_id: str,
+        source: str,
+        entity_type: str,
+        entity_id: str,
+        event_type: str,
+        summary: str,
+        actor_subject: str | None = None,
+        project_id: str | None = None,
+        document_id: str | None = None,
+        metadata_json: dict[str, object] | None = None,
+        occurred_at: str | None = None,
+    ) -> AuditLogEventRecord:
+        with self._engine.begin() as connection:
+            return self.record_event_in_connection(
+                connection,
+                tenant_id=tenant_id,
+                source=source,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                event_type=event_type,
+                summary=summary,
+                actor_subject=actor_subject,
+                project_id=project_id,
+                document_id=document_id,
+                metadata_json=metadata_json,
+                occurred_at=occurred_at,
+            )
 
     def list_events(
         self,

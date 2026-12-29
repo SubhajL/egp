@@ -50,6 +50,9 @@ from egp_db.repositories.audit_repo import create_audit_repository
 from egp_db.repositories.admin_repo import create_admin_repository
 from egp_db.repositories.auth_repo import create_auth_repository
 from egp_db.repositories.billing_repo import create_billing_repository
+from egp_db.repositories.capture_completion_repo import (
+    create_capture_completion_repository,
+)
 from egp_db.repositories.crawler_agent_repo import create_crawler_agent_repository
 from egp_db.repositories.crawler_runtime_repo import create_crawler_runtime_repository
 from egp_db.repositories.discovery_job_repo import create_discovery_job_repository
@@ -93,6 +96,7 @@ class RepositoryBundle:
     storage_credential_cipher: StorageCredentialCipher | None
     shared_engine: object
     admin_repository: object
+    capture_completion_repository: object
     document_capture_attempt_repository: object
     document_repository: object
     project_repository: object
@@ -267,6 +271,11 @@ def build_repository_bundle(
             bootstrap_schema=bootstrap_schema,
         ),
         admin_repository=admin_repository,
+        capture_completion_repository=create_capture_completion_repository(
+            database_url=resolved_database_url,
+            engine=shared_engine,
+            bootstrap_schema=bootstrap_schema,
+        ),
         document_capture_attempt_repository=create_document_capture_attempt_repository(
             database_url=resolved_database_url,
             engine=shared_engine,

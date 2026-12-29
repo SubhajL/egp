@@ -33,6 +33,7 @@ from egp_api.config import (
     get_stripe_publishable_key,
     get_stripe_secret_key,
     get_stripe_webhook_secret,
+    get_verified_artifact_serving_enforced,
     get_web_base_url,
 )
 from egp_api.services.admin_service import AdminService
@@ -48,6 +49,7 @@ from egp_api.services.line_integration import HttpLineMessagingClient
 from egp_api.services.line_slip_service import LineSlipService
 from egp_api.services.payment_provider import PaymentProvider, build_payment_provider
 from egp_shared_types.billing_plans import get_billing_plan_definition
+from egp_domain.capture_completion import CaptureCompletionCoordinator
 from egp_domain.document_ingest import DocumentIngestService
 from egp_domain.project_ingest import ProjectIngestService
 from egp_api.services.project_service import ProjectService
@@ -216,6 +218,7 @@ def configure_services(
 
     app.state.billing_service.set_subscription_activated_notifier(_notify_subscription_activated)
     app.state.entitlement_service = entitlement_service
+    app.state.capture_completion_repository = bundle.capture_completion_repository
     app.state.document_capture_attempt_repository = bundle.document_capture_attempt_repository
     app.state.document_repository = bundle.document_repository
     app.state.notification_repository = bundle.notification_repository
@@ -254,7 +257,15 @@ def configure_services(
         entitlement_service=entitlement_service,
         project_repository=bundle.project_repository,
         capture_attempt_repository=bundle.document_capture_attempt_repository,
+        capture_completion_repository=bundle.capture_completion_repository,
         notification_dispatcher=gated_notification_dispatcher,
+        audit_repository=bundle.audit_repository,
+        verified_artifact_serving_enforced=get_verified_artifact_serving_enforced(),
+    )
+    app.state.capture_completion_coordinator = CaptureCompletionCoordinator(
+        document_repository=bundle.document_repository,
+        capture_completion_repository=bundle.capture_completion_repository,
+        project_repository=bundle.project_repository,
         audit_repository=bundle.audit_repository,
     )
     app.state.project_ingest_service = ProjectIngestService(
@@ -293,6 +304,7 @@ def configure_services(
     app.state.export_service = ExportService(
         bundle.project_repository,
         document_repository=bundle.document_repository,
+        capture_completion_repository=bundle.capture_completion_repository,
         entitlement_service=entitlement_service,
         notification_dispatcher=gated_notification_dispatcher,
     )

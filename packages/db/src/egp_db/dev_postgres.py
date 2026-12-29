@@ -572,13 +572,14 @@ def run_phase1_postgres_smoke(
                 database_url=database_url,
             )
         )
+        smoke_pdf_bytes = _build_smoke_pdf_bytes()
         ingest_response = client.post(
             "/v1/documents/ingest",
             json={
                 "tenant_id": tenant_id,
                 "project_id": project_id,
                 "file_name": "tor.pdf",
-                "content_base64": base64.b64encode(b"smoke-tor").decode("ascii"),
+                "content_base64": base64.b64encode(smoke_pdf_bytes).decode("ascii"),
                 "source_label": "เอกสารประกวดราคา",
                 "source_status_text": "ประกาศเชิญชวน",
             },
@@ -601,6 +602,38 @@ def run_phase1_postgres_smoke(
             "project_id": project_id,
             "database_url": database_url,
         }
+
+
+def _build_smoke_pdf_bytes(text: str = "egp phase1 postgres smoke") -> bytes:
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    content = f"BT /F1 12 Tf 20 100 Td ({escaped}) Tj ET\n".encode("ascii")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+        b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        b"<< /Length "
+        + str(len(content)).encode("ascii")
+        + b" >>\nstream\n"
+        + content
+        + b"endstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    result = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(result))
+        result.extend(f"{index} 0 obj\n".encode("ascii") + obj + b"\nendobj\n")
+    xref = len(result)
+    result.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+    for offset in offsets[1:]:
+        result.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    result.extend(
+        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    return bytes(result)
 
 
 def run_phase1_postgres_project_run_smoke(

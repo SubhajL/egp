@@ -37,6 +37,8 @@ def _sanitize_file_name(file_name: str) -> str:
 
 def _document_from_mapping(row: RowMapping) -> DocumentRecord:
     created_at = row["created_at"]
+    raw_size = row["size_bytes"]
+    verified_at = row["artifact_verified_at"] if "artifact_verified_at" in row else None
     return DocumentRecord(
         id=str(row["id"]),
         project_id=str(row["project_id"]),
@@ -53,7 +55,7 @@ def _document_from_mapping(row: RowMapping) -> DocumentRecord:
         document_phase=DocumentPhase(str(row["document_phase"])),
         source_label=str(row["source_label"] or ""),
         source_status_text=str(row["source_status_text"] or ""),
-        size_bytes=int(row["size_bytes"]),
+        size_bytes=int(raw_size) if raw_size is not None else 0,
         is_current=bool(row["is_current"]),
         supersedes_document_id=(
             str(row["supersedes_document_id"])
@@ -63,6 +65,23 @@ def _document_from_mapping(row: RowMapping) -> DocumentRecord:
         created_at=created_at.isoformat()
         if isinstance(created_at, datetime)
         else str(created_at),
+        artifact_verification_status=(
+            str(row["artifact_verification_status"])
+            if "artifact_verification_status" in row
+            and row["artifact_verification_status"] is not None
+            else None
+        ),
+        artifact_verified_format=(
+            str(row["artifact_verified_format"])
+            if "artifact_verified_format" in row
+            and row["artifact_verified_format"] is not None
+            else None
+        ),
+        artifact_verified_at=(
+            verified_at.isoformat()
+            if isinstance(verified_at, datetime)
+            else (str(verified_at) if verified_at is not None else None)
+        ),
     )
 
 
@@ -169,6 +188,9 @@ def build_document_record(
     sha256: str | None = None,
     document_type: DocumentType | None = None,
     document_phase: DocumentPhase | None = None,
+    artifact_verification_status: str | None = None,
+    artifact_verified_format: str | None = None,
+    artifact_verified_at: str | None = None,
 ) -> DocumentRecord:
     resolved_document_type, resolved_document_phase = (
         (document_type, document_phase)
@@ -196,4 +218,7 @@ def build_document_record(
         is_current=is_current,
         supersedes_document_id=supersedes_document_id,
         created_at=created_at or _now_iso(),
+        artifact_verification_status=artifact_verification_status,
+        artifact_verified_format=artifact_verified_format,
+        artifact_verified_at=artifact_verified_at,
     )

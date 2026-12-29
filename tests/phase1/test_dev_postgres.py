@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 from egp_db.dev_postgres import (
+    _build_smoke_pdf_bytes,
     _create_phase1_smoke_app,
     build_local_dev_postgres_config,
     get_local_dev_postgres_status,
@@ -30,7 +31,7 @@ def test_run_phase1_postgres_smoke_round_trips_document_metadata_and_blob(
     assert result["listed_documents"] == 1
     assert result["download_status_code"] == 200
     assert result["download_content_type"] == "application/pdf"
-    assert result["download_size"] == len(b"smoke-tor")
+    assert result["download_size"] == len(_build_smoke_pdf_bytes())
 
 
 def test_run_phase1_postgres_project_and_run_smoke_round_trips_repositories() -> None:
