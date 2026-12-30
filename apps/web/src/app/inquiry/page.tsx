@@ -34,6 +34,17 @@ const INITIAL: FormState = {
   notes: "",
 };
 
+const MAX_INQUIRY_FILES = 10;
+
+const FIELD_MAX_LENGTH = {
+  projectRef: 500,
+  companyName: 200,
+  contactName: 200,
+  phone: 40,
+  email: 254,
+  notes: 4000,
+} as const;
+
 /* ─────────────────────────────────────────────
    Small UI helpers
 ───────────────────────────────────────────── */
@@ -52,12 +63,14 @@ function Input({
   onChange,
   placeholder,
   required,
+  maxLength,
 }: {
   type?: string;
   value: string;
   onChange: (v: string) => void;
   placeholder?: string;
   required?: boolean;
+  maxLength?: number;
 }) {
   return (
     <input
@@ -66,6 +79,7 @@ function Input({
       onChange={(e) => onChange(e.target.value)}
       placeholder={placeholder}
       required={required}
+      maxLength={maxLength}
       className="w-full rounded-xl border border-[#e2e8f0] bg-white px-4 py-2.5 text-sm text-[#0f172a] placeholder-[#94a3b8] outline-none transition focus:border-[oklch(.55_.18_275)] focus:ring-2 focus:ring-[oklch(.55_.18_275)]/20"
     />
   );
@@ -76,11 +90,13 @@ function Textarea({
   onChange,
   placeholder,
   rows = 3,
+  maxLength,
 }: {
   value: string;
   onChange: (v: string) => void;
   placeholder?: string;
   rows?: number;
+  maxLength?: number;
 }) {
   return (
     <textarea
@@ -88,6 +104,7 @@ function Textarea({
       onChange={(e) => onChange(e.target.value)}
       placeholder={placeholder}
       rows={rows}
+      maxLength={maxLength}
       className="w-full resize-none rounded-xl border border-[#e2e8f0] bg-white px-4 py-2.5 text-sm text-[#0f172a] placeholder-[#94a3b8] outline-none transition focus:border-[oklch(.55_.18_275)] focus:ring-2 focus:ring-[oklch(.55_.18_275)]/20"
     />
   );
@@ -163,7 +180,8 @@ function SuccessScreen() {
 ───────────────────────────────────────────── */
 export default function InquiryPage() {
   const [form, setForm] = useState<FormState>(INITIAL);
-  const [files, setFiles] = useState<File[]>([]);
+  const [selectedFileCount, setSelectedFileCount] = useState(0);
+  const [fileLimitNotice, setFileLimitNotice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
@@ -172,8 +190,26 @@ export default function InquiryPage() {
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) =>
     setForm((f) => ({ ...f, [key]: value }));
 
+  const handleRefTypeChange = (nextRefType: RefType) => {
+    set("refType", nextRefType);
+    if (nextRefType === "number") {
+      setSelectedFileCount(0);
+      setFileLimitNotice(null);
+      if (fileRef.current) {
+        fileRef.current.value = "";
+      }
+    }
+  };
+
   const handleFiles = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files) setFiles(Array.from(e.target.files));
+    const pickedCount = e.target.files ? e.target.files.length : 0;
+    if (pickedCount > MAX_INQUIRY_FILES) {
+      setSelectedFileCount(MAX_INQUIRY_FILES);
+      setFileLimitNotice(`ระบุจำนวนได้สูงสุด ${MAX_INQUIRY_FILES} ไฟล์ (บันทึกเป็น ${MAX_INQUIRY_FILES} ไฟล์)`);
+    } else {
+      setSelectedFileCount(pickedCount);
+      setFileLimitNotice(null);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -183,9 +219,16 @@ export default function InquiryPage() {
     try {
       const fd = new FormData();
       (Object.entries(form) as [string, string][]).forEach(([k, v]) => fd.append(k, v));
-      files.forEach((f) => fd.append("files", f));
+      fd.append("fileCount", String(form.refType === "files" ? selectedFileCount : 0));
       const res = await fetch("/api/inquiry", { method: "POST", body: fd });
-      if (!res.ok) throw new Error("server error");
+      if (!res.ok) {
+        if (res.status === 400 || res.status === 413) {
+          setError("ข้อมูลที่กรอกไม่ถูกต้องหรือมีความยาวเกินกำหนด กรุณาตรวจสอบและลองใหม่อีกครั้ง");
+        } else {
+          setError("เกิดข้อผิดพลาดในการส่งคำขอ กรุณาลองใหม่อีกครั้ง หรือติดต่อทีมงานโดยตรง");
+        }
+        return;
+      }
       setSubmitted(true);
     } catch {
       setError("เกิดข้อผิดพลาด กรุณาลองใหม่อีกครั้ง หรือติดต่อทีมงานโดยตรง");
@@ -272,12 +315,12 @@ export default function InquiryPage() {
             <div className="mb-4 flex gap-3">
               {([
                 { value: "number", label: "หมายเลขอ้างอิง e-GP" },
-                { value: "files", label: "แนบไฟล์เอกสาร" },
+                { value: "files", label: "แจ้งจำนวนเอกสารที่มี" },
               ] as const).map((opt) => (
                 <button
                   key={opt.value}
                   type="button"
-                  onClick={() => set("refType", opt.value)}
+                  onClick={() => handleRefTypeChange(opt.value)}
                   className={`rounded-full px-4 py-1.5 text-xs font-semibold transition ${
                     form.refType === opt.value
                       ? "bg-[oklch(.55_.18_275)] text-white"
@@ -296,6 +339,7 @@ export default function InquiryPage() {
                   value={form.projectRef}
                   onChange={(v) => set("projectRef", v)}
                   placeholder="เช่น 66047000000"
+                  maxLength={FIELD_MAX_LENGTH.projectRef}
                 />
                 <p className="mt-1.5 text-xs text-[#94a3b8]">
                   พบได้ใน URL ของโครงการที่ gprocurement.go.th
@@ -303,14 +347,17 @@ export default function InquiryPage() {
               </div>
             ) : (
               <div>
-                <FieldLabel>อัปโหลด TOR, ประกาศจัดซื้อจัดจ้าง หรือเอกสารที่เกี่ยวข้อง</FieldLabel>
+                <FieldLabel>ระบุจำนวนเอกสาร TOR หรือไฟล์ที่เกี่ยวข้อง (นับจำนวนเท่านั้น)</FieldLabel>
                 <div
                   onClick={() => fileRef.current?.click()}
                   className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-[#c7d2fe] bg-[rgba(79,70,229,0.03)] px-6 py-8 text-center transition hover:border-[oklch(.55_.18_275)] hover:bg-[rgba(79,70,229,0.06)]"
                 >
                   <span className="text-2xl">📎</span>
-                  <p className="text-sm font-semibold text-[#4338CA]">คลิกเพื่อเลือกไฟล์</p>
-                  <p className="text-xs text-[#94a3b8]">PDF, Word, Excel ขนาดไม่เกิน 20 MB ต่อไฟล์</p>
+                  <p className="text-sm font-semibold text-[#4338CA]">คลิกเพื่อเลือกไฟล์เพื่อนับจำนวน</p>
+                  <p className="text-xs text-[#64748b]">
+                    ระบบบันทึกเฉพาะจำนวนไฟล์ที่แจ้ง (สูงสุด {MAX_INQUIRY_FILES} ไฟล์) และยังไม่เก็บหรือส่งตัวไฟล์เอกสาร
+                    ทีมงานจะขอรับไฟล์ทางอีเมลหลังติดต่อกลับ
+                  </p>
                   <input
                     ref={fileRef}
                     type="file"
@@ -320,18 +367,13 @@ export default function InquiryPage() {
                     className="hidden"
                   />
                 </div>
-                {files.length > 0 && (
-                  <ul className="mt-3 space-y-1">
-                    {files.map((f) => (
-                      <li key={f.name} className="flex items-center gap-2 text-xs text-[#475569]">
-                        <span className="text-green-500">✓</span>
-                        {f.name}
-                        <span className="text-[#94a3b8]">
-                          ({(f.size / 1024 / 1024).toFixed(1)} MB)
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
+                {selectedFileCount > 0 && (
+                  <p className="mt-3 text-xs font-medium text-[#475569]">
+                    บันทึกจำนวนเอกสารที่จะแจ้งทีมงาน: {selectedFileCount} ไฟล์ (ยังไม่ได้อัปโหลดตัวไฟล์)
+                  </p>
+                )}
+                {fileLimitNotice && (
+                  <p className="mt-1 text-xs text-amber-700">{fileLimitNotice}</p>
                 )}
                 <div className="mt-4">
                   <FieldLabel>ชื่อโครงการ / รายละเอียดเพิ่มเติม</FieldLabel>
@@ -339,6 +381,7 @@ export default function InquiryPage() {
                     value={form.projectRef}
                     onChange={(v) => set("projectRef", v)}
                     placeholder="ชื่อโครงการ วงเงินโดยประมาณ และข้อมูลอื่นที่เป็นประโยชน์"
+                    maxLength={FIELD_MAX_LENGTH.projectRef}
                   />
                 </div>
               </div>
@@ -390,6 +433,7 @@ export default function InquiryPage() {
                   onChange={(v) => set("companyName", v)}
                   placeholder="บริษัท ตัวอย่าง จำกัด"
                   required
+                  maxLength={FIELD_MAX_LENGTH.companyName}
                 />
               </div>
               <div>
@@ -399,6 +443,7 @@ export default function InquiryPage() {
                   onChange={(v) => set("contactName", v)}
                   placeholder="ชื่อ นามสกุล"
                   required
+                  maxLength={FIELD_MAX_LENGTH.contactName}
                 />
               </div>
               <div>
@@ -408,6 +453,7 @@ export default function InquiryPage() {
                   value={form.phone}
                   onChange={(v) => set("phone", v)}
                   placeholder="0812345678"
+                  maxLength={FIELD_MAX_LENGTH.phone}
                 />
               </div>
               <div className="sm:col-span-2">
@@ -418,6 +464,7 @@ export default function InquiryPage() {
                   onChange={(v) => set("email", v)}
                   placeholder="you@company.com"
                   required
+                  maxLength={FIELD_MAX_LENGTH.email}
                 />
               </div>
             </div>
@@ -431,6 +478,7 @@ export default function InquiryPage() {
               onChange={(v) => set("notes", v)}
               placeholder="กำหนดส่งข้อเสนอ, ข้อกำหนดพิเศษ, หรือข้อมูลอื่น ๆ ที่เป็นประโยชน์"
               rows={4}
+              maxLength={FIELD_MAX_LENGTH.notes}
             />
           </div>
 
