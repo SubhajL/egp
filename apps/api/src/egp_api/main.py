@@ -164,7 +164,10 @@ def create_app(
     bootstrap_schema: bool = False,
 ) -> FastAPI:
     resolved_web_allowed_origins = get_web_allowed_origins(web_allowed_origins)
-    resolved_web_allow_origin_regex = get_web_allow_origin_regex(None)
+    resolved_web_allow_origin_regex = get_web_allow_origin_regex(
+        None,
+        allowed_origins=web_allowed_origins,
+    )
     repository_bundle = build_repository_bundle(
         artifact_root=artifact_root,
         database_url=database_url,

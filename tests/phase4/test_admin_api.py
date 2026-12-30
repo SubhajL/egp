@@ -2182,6 +2182,7 @@ def test_create_user_with_password_can_subsequently_login(tmp_path) -> None:
 
     login = client.post(
         "/v1/auth/login",
+        headers={"Origin": "http://localhost:3000"},
         json={
             "tenant_slug": "acme-intelligence",
             "email": "loginable@example.com",
@@ -2222,6 +2223,7 @@ def test_update_user_password_rotates_credentials(tmp_path) -> None:
 
     old_login = client.post(
         "/v1/auth/login",
+        headers={"Origin": "http://localhost:3000"},
         json={
             "tenant_slug": "acme-intelligence",
             "email": "rotate@example.com",
@@ -2230,6 +2232,7 @@ def test_update_user_password_rotates_credentials(tmp_path) -> None:
     )
     new_login = client.post(
         "/v1/auth/login",
+        headers={"Origin": "http://localhost:3000"},
         json={
             "tenant_slug": "acme-intelligence",
             "email": "rotate@example.com",

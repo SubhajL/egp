@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from egp_api.config import validate_session_cookie_policy
 from egp_api.services.auth_service import (
     AuthService,
     CurrentSessionView,
@@ -143,8 +144,40 @@ def _require_auth_context(request: Request):
     return auth_context
 
 
+def _ensure_valid_cookie_policy(request: Request) -> None:
+    validate_session_cookie_policy(
+        secure=request.app.state.session_cookie_secure,
+        samesite=request.app.state.session_cookie_samesite,
+    )
+
+
+def _set_session_cookie(request: Request, response: Response, session_token: str) -> None:
+    _ensure_valid_cookie_policy(request)
+    response.set_cookie(
+        key=request.app.state.session_cookie_name,
+        value=session_token,
+        max_age=request.app.state.session_cookie_max_age_seconds,
+        httponly=True,
+        secure=request.app.state.session_cookie_secure,
+        samesite=request.app.state.session_cookie_samesite,
+        path="/",
+    )
+
+
+def _clear_session_cookie(request: Request, response: Response) -> None:
+    _ensure_valid_cookie_policy(request)
+    response.delete_cookie(
+        key=request.app.state.session_cookie_name,
+        path="/",
+        httponly=True,
+        secure=request.app.state.session_cookie_secure,
+        samesite=request.app.state.session_cookie_samesite,
+    )
+
+
 @router.post("/v1/auth/login", response_model=CurrentSessionResponse)
 def login(payload: LoginRequest, request: Request, response: Response) -> CurrentSessionResponse:
+    _ensure_valid_cookie_policy(request)
     service = _service_from_request(request)
     try:
         result = service.login(
@@ -168,15 +201,7 @@ def login(payload: LoginRequest, request: Request, response: Response) -> Curren
             code=AUTH_ERROR_CODES.get(detail),
         )
 
-    response.set_cookie(
-        key=request.app.state.session_cookie_name,
-        value=result.session_token,
-        max_age=request.app.state.session_cookie_max_age_seconds,
-        httponly=True,
-        secure=request.app.state.session_cookie_secure,
-        samesite=request.app.state.session_cookie_samesite,
-        path="/",
-    )
+    _set_session_cookie(request, response, result.session_token)
     return _serialize_current(result.current)
 
 
@@ -186,6 +211,7 @@ def register(
     request: Request,
     response: Response,
 ) -> CurrentSessionResponse:
+    _ensure_valid_cookie_policy(request)
     service = _service_from_request(request)
     try:
         result = service.register(
@@ -202,15 +228,7 @@ def register(
                 code="account_already_exists",
             )
         return _json_error(status_code=400, detail=detail, code="registration_failed")
-    response.set_cookie(
-        key=request.app.state.session_cookie_name,
-        value=result.session_token,
-        max_age=request.app.state.session_cookie_max_age_seconds,
-        httponly=True,
-        secure=request.app.state.session_cookie_secure,
-        samesite=request.app.state.session_cookie_samesite,
-        path="/",
-    )
+    _set_session_cookie(request, response, result.session_token)
     return _serialize_current(result.current)
 
 
@@ -245,6 +263,7 @@ def accept_invite(
     request: Request,
     response: Response,
 ) -> CurrentSessionResponse:
+    _ensure_valid_cookie_policy(request)
     service = _service_from_request(request)
     try:
         result = service.accept_invite(token=payload.token, password=payload.password)
@@ -254,15 +273,7 @@ def accept_invite(
     except ValueError as exc:
         detail = str(exc) or "invalid password"
         return _json_error(status_code=400, detail=detail, code=AUTH_ERROR_CODES.get(detail))
-    response.set_cookie(
-        key=request.app.state.session_cookie_name,
-        value=result.session_token,
-        max_age=request.app.state.session_cookie_max_age_seconds,
-        httponly=True,
-        secure=request.app.state.session_cookie_secure,
-        samesite=request.app.state.session_cookie_samesite,
-        path="/",
-    )
+    _set_session_cookie(request, response, result.session_token)
     return _serialize_current(result.current)
 
 
@@ -323,16 +334,11 @@ def disable_mfa(payload: MfaCodeRequest, request: Request) -> MfaStatusResponse:
 
 @router.post("/v1/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
 def logout(request: Request, response: Response) -> None:
+    _ensure_valid_cookie_policy(request)
     service = _service_from_request(request)
     session_token = request.cookies.get(request.app.state.session_cookie_name)
     service.revoke_session(session_token=session_token)
-    response.delete_cookie(
-        key=request.app.state.session_cookie_name,
-        path="/",
-        httponly=True,
-        secure=request.app.state.session_cookie_secure,
-        samesite=request.app.state.session_cookie_samesite,
-    )
+    _clear_session_cookie(request, response)
 
 
 @router.get("/v1/me", response_model=CurrentSessionResponse)

@@ -1345,7 +1345,9 @@ def test_document_download_link_falls_back_to_proxy_url_for_local_store(
 
 def test_document_download_link_uses_forwarded_https_proxy_url(
     tmp_path,
+    monkeypatch,
 ) -> None:
+    monkeypatch.setenv("EGP_TRUSTED_FORWARDED_HOSTS", "api.egptracker.com")
     client = create_test_client(tmp_path)
     project_id = seed_project(client)
     ingest_response = client.post(

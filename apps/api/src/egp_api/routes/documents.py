@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import re
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -15,6 +14,11 @@ from egp_api.auth import (
     require_authenticated_role,
     require_run_operator_role,
     resolve_request_tenant_id,
+)
+from egp_api.config import (
+    canonicalize_forwarded_host,
+    get_canonical_api_base_url,
+    get_trusted_forwarded_hosts,
 )
 from egp_api.services.entitlement_service import EntitlementError
 from egp_db.repositories.document_models import DocumentArtifactUnverifiedError
@@ -38,7 +42,6 @@ from egp_domain.document_ingest import (
 )
 from egp_shared_types.enums import DocumentReviewAction, DocumentReviewStatus
 
-_SAFE_FORWARDED_HOST_RE = re.compile(r"^[A-Za-z0-9._:\-\[\]]+$")
 _DOWNLOAD_SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'; sandbox",
@@ -288,30 +291,128 @@ def _build_content_disposition(file_name: str) -> str:
     return f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{quote(normalized_file_name)}"
 
 
-def _first_forwarded_header_value(value: str | None) -> str | None:
-    if not value:
-        return None
-    first = value.split(",", maxsplit=1)[0].strip()
-    return first or None
+def _single_unambiguous_header_value(values: list[str]) -> tuple[bool, str | None]:
+    """Return ``(ok, value)`` for a header that must be absent or a single unambiguous value."""
+
+    if not values:
+        return True, None
+    if len(values) > 1:
+        return False, None
+    raw = values[0].strip()
+    if not raw or "," in raw:
+        return False, None
+    return True, raw
 
 
-def _validated_forwarded_host(value: str | None) -> str | None:
-    candidate = _first_forwarded_header_value(value)
-    if candidate is None or len(candidate) > 255:
+def _host_matches_trusted_allowlist(
+    canonical_host: str,
+    *,
+    scheme: str,
+    trusted_hosts: frozenset[str],
+) -> bool:
+    for allowed_entry in trusted_hosts:
+        normalized_entry = canonicalize_forwarded_host(allowed_entry, scheme=scheme)
+        if normalized_entry == canonical_host:
+            return True
+    return False
+
+
+def _resolve_trusted_forwarded_authority(
+    request: Request,
+    *,
+    trusted_hosts: frozenset[str],
+    canonical_scheme: str | None,
+) -> tuple[str, str] | None:
+    """Resolve an indivisible ``(scheme, host)`` override from forwarded headers.
+
+    Returns ``None`` whenever the allowlist is empty, forwarding metadata is
+    absent or partial (missing either ``X-Forwarded-Host`` or
+    ``X-Forwarded-Proto``), any header is malformed/duplicate/comma-chained,
+    the forwarded scheme downgrades a configured HTTPS canonical base URL, or
+    the forwarded host is not explicitly allowlisted for that scheme.
+    """
+
+    fwd_host_values = request.headers.getlist("x-forwarded-host")
+    fwd_proto_values = request.headers.getlist("x-forwarded-proto")
+    if not fwd_host_values and not fwd_proto_values:
         return None
-    if not _SAFE_FORWARDED_HOST_RE.fullmatch(candidate):
+    if not trusted_hosts:
         return None
-    return candidate
+    if not fwd_host_values or not fwd_proto_values:
+        return None
+
+    host_ok, raw_fwd_host = _single_unambiguous_header_value(fwd_host_values)
+    proto_ok, raw_fwd_proto = _single_unambiguous_header_value(fwd_proto_values)
+    if not host_ok or not proto_ok or raw_fwd_host is None or raw_fwd_proto is None:
+        return None
+
+    normalized_proto = raw_fwd_proto.lower()
+    if normalized_proto not in {"http", "https"}:
+        return None
+    if canonical_scheme == "https" and normalized_proto != "https":
+        return None
+
+    canonical_host = canonicalize_forwarded_host(raw_fwd_host, scheme=normalized_proto)
+    if canonical_host is None or not _host_matches_trusted_allowlist(
+        canonical_host,
+        scheme=normalized_proto,
+        trusted_hosts=trusted_hosts,
+    ):
+        return None
+    return normalized_proto, canonical_host
 
 
 def _build_proxy_download_url(request: Request, *, document_id: str) -> str:
     generated = str(request.url_for("download_document", document_id=document_id))
     parsed = urlsplit(generated)
-    forwarded_proto = _first_forwarded_header_value(request.headers.get("x-forwarded-proto"))
-    forwarded_host = _validated_forwarded_host(request.headers.get("x-forwarded-host"))
-    scheme = forwarded_proto if forwarded_proto in {"http", "https"} else parsed.scheme
-    host = forwarded_host or _validated_forwarded_host(request.headers.get("host")) or parsed.netloc
-    return urlunsplit((scheme, host, parsed.path, parsed.query, parsed.fragment))
+
+    raw_trusted = getattr(request.app.state, "trusted_forwarded_hosts", None)
+    trusted_hosts = frozenset(get_trusted_forwarded_hosts() if raw_trusted is None else raw_trusted)
+    canonical_api_base = getattr(request.app.state, "canonical_api_base_url", None)
+    if canonical_api_base is None:
+        canonical_api_base = get_canonical_api_base_url()
+
+    canonical_parsed = urlsplit(canonical_api_base) if canonical_api_base else None
+    has_forwarding_headers = bool(
+        request.headers.getlist("x-forwarded-host") or request.headers.getlist("x-forwarded-proto")
+    )
+    forwarded = _resolve_trusted_forwarded_authority(
+        request,
+        trusted_hosts=trusted_hosts,
+        canonical_scheme=canonical_parsed.scheme if canonical_parsed is not None else None,
+    )
+    if forwarded is not None:
+        scheme, host = forwarded
+        return urlunsplit((scheme, host, parsed.path, parsed.query, parsed.fragment))
+
+    if canonical_parsed is not None:
+        return urlunsplit(
+            (
+                canonical_parsed.scheme,
+                canonical_parsed.netloc,
+                parsed.path,
+                parsed.query,
+                parsed.fragment,
+            )
+        )
+
+    if has_forwarding_headers:
+        return urlunsplit(("", "", parsed.path, parsed.query, parsed.fragment))
+
+    validated_request_host = canonicalize_forwarded_host(parsed.netloc, scheme=parsed.scheme)
+    if (
+        trusted_hosts
+        and validated_request_host is not None
+        and _host_matches_trusted_allowlist(
+            validated_request_host,
+            scheme=parsed.scheme,
+            trusted_hosts=trusted_hosts,
+        )
+    ):
+        return urlunsplit(
+            (parsed.scheme, validated_request_host, parsed.path, parsed.query, parsed.fragment)
+        )
+    return urlunsplit(("", "", parsed.path, parsed.query, parsed.fragment))
 
 
 @router.post(

@@ -77,13 +77,14 @@ the Lightsail static IP, NOT to Vercel.
 
 ---
 
-## 3. CORS and cookie configuration
+## 3. CORS, CSRF origin enforcement, cookies, and proxy trust
 
 The frontend at `app.example.com` calls the API at `api.example.com`
 directly (verified by `apps/web/src/lib/api.ts:155-167`). This is a
-**cross-origin** request, so the API must allow it.
+**cross-origin** request, so the API must allow it for CORS AND verify
+request origin for CSRF defense.
 
-### 3.1 Production CORS
+### 3.1 Production origins (CORS + CSRF enforcement)
 
 In your production env file (`/etc/egp/egp.env`), set:
 
@@ -91,13 +92,33 @@ In your production env file (`/etc/egp/egp.env`), set:
 EGP_WEB_ALLOWED_ORIGINS=https://app.example.com
 ```
 
-### 3.2 Preview-deploy CORS (optional)
+**CORS is not CSRF enforcement.** The API uses the same validated origin
+allowlist (`EGP_WEB_ALLOWED_ORIGINS` plus optional `EGP_WEB_ALLOW_ORIGIN_REGEX`)
+to enforce fail-closed request-origin validation on every cookie-authenticated
+unsafe mutation (`POST`, `PUT`, `PATCH`, `DELETE`) and every session-establishing
+or session-revoking auth route (`/v1/auth/login`, `/v1/auth/logout`,
+`/v1/auth/register`, `/v1/auth/invite/accept`, `/v1/auth/password/reset`):
+
+- Requests must send a matching canonical `Origin` header (or, only when
+  `Origin` is absent, a matching canonical `Referer` header).
+- Missing headers, `Origin: null`, duplicate headers, malformed origins, and
+  prefix/suffix-spoofed origins fail closed with HTTP `403`
+  (`untrusted_request_origin`) before domain execution.
+- Adding an invalid `Authorization` header never exempts a cookie-authenticated
+  request. Valid machine bearer JWTs, `/internal/worker/*` tokens, and
+  provider-signature webhooks keep their own contracts.
+- **Non-browser cookie clients** (such as operational `curl` scripts issuing
+  `POST`/`PATCH`/`DELETE` with `-H "Cookie: egp_session=..."`) must send an
+  explicit trusted `Origin` header (for example `-H "Origin: https://app.example.com"`)
+  or authenticate with a valid bearer JWT; there is no silent bypass.
+
+### 3.2 Preview-deploy origins (optional)
 
 To let Vercel preview URLs (`https://<branch>-<project>-<scope>.vercel.app`)
 hit the API, set the regex override. **Scope the regex tightly to your
 project's Vercel preview pattern** — a broad regex would let any other
 vercel.app subdomain (including unrelated/malicious sites) receive
-credentialed CORS responses.
+credentialed CORS responses and pass CSRF origin checks.
 
 Find your scope by opening any preview deployment URL — it will look
 like `https://<branch>-egp-<your-scope>.vercel.app`. Use that scope in
@@ -109,42 +130,71 @@ EGP_WEB_ALLOW_ORIGIN_REGEX=^https://[a-z0-9-]+-egp-<your-scope>\.vercel\.app$
 ```
 
 **DO NOT use** the loose form `^https://[a-z0-9-]+\.vercel\.app$` — the
-API reflects the origin with `Access-Control-Allow-Credentials: true`
-(see `apps/api/src/egp_api/bootstrap/middleware.py:64`), so a broad
-regex paired with `SameSite=None` cookies would let any
-`anything.vercel.app` page issue authenticated requests against your
-API. Always scope by project name AND team/scope slug.
+API reflects matching origins with `Access-Control-Allow-Credentials: true`
+(see `apps/api/src/egp_api/bootstrap/middleware.py`), so a broad regex
+paired with `SameSite=None` cookies would let any `anything.vercel.app`
+page issue authenticated requests against your API. Always scope by project
+name AND team/scope slug.
 
-The API treats the regex as an additive allow-list — any origin
-matching either the literal list (`EGP_WEB_ALLOWED_ORIGINS`) or the
-regex (`EGP_WEB_ALLOW_ORIGIN_REGEX`) passes CORS.
+The API treats the regex as an additive allowlist — any strictly canonical
+origin matching either `EGP_WEB_ALLOWED_ORIGINS` or `EGP_WEB_ALLOW_ORIGIN_REGEX`
+passes CORS and CSRF checks.
 
-### 3.3 Cookies
+### 3.3 Cookies (`SameSite=Lax` vs `SameSite=None; Secure`)
 
-The API's session cookies are scoped to `api.example.com` (host-only,
-not `Domain=.example.com`). The frontend at `app.example.com` calls
-the API with `credentials: "include"` (cross-origin).
+The API's session cookies are **host-only** (scoped to `api.example.com`,
+not `Domain=.example.com`), `HttpOnly`, and `Path=/`.
 
-For cross-origin cookie flow to work, you MUST set BOTH:
+- **Production sibling domains (`https://app.example.com` → `https://api.example.com`):**
+  Although cross-origin, both hosts share the same registrable site
+  (`example.com`) and scheme (`https`), so browsers treat them as **same-site**.
+  Keep the secure default:
+
+  ```bash
+  EGP_SESSION_COOKIE_SECURE=true
+  EGP_SESSION_COOKIE_SAMESITE=lax
+  ```
+
+- **Approved genuinely cross-site deployments (for example, Vercel preview URLs
+  `https://<branch>-egp-<scope>.vercel.app` calling `https://api.example.com`):**
+  Different registrable domains are cross-site, so browsers will not attach
+  `SameSite=Lax` cookies to `fetch(..., { credentials: "include" })`. Only for
+  explicitly approved cross-site deployments (paired with a tightly scoped
+  `EGP_WEB_ALLOW_ORIGIN_REGEX`), set BOTH:
+
+  ```bash
+  EGP_SESSION_COOKIE_SECURE=true       # required for SameSite=None; API fails fast if false
+  EGP_SESSION_COOKIE_SAMESITE=none     # only for approved genuinely cross-site deployments
+  ```
+
+  Note that modern browsers restrict or phase out third-party cookies in some
+  contexts; prefer sibling custom domains with `SameSite=Lax` in production.
+
+Verify your settings actually wire through to the cookie by inspecting the
+`Set-Cookie` header on the API's login response (`HttpOnly; Path=/; Secure;
+SameSite=Lax` for sibling domains, or `SameSite=None; Secure` for approved
+cross-site previews). Never broaden `Domain=.example.com` unnecessarily — the
+session cookie is `HttpOnly` so frontend JavaScript never reads it directly.
+
+### 3.4 Reverse-proxy forwarded-host trust
+
+When generating managed document download URLs (`/v1/documents/{id}/download-link`),
+the API ignores `X-Forwarded-Host` and `X-Forwarded-Proto` by default. In
+production behind Caddy (`deploy/caddy/Caddyfile`, where the API container is
+exposed only on the internal Docker network via `expose: "8000"` and never
+reachable directly from the public internet), configure both:
 
 ```bash
-EGP_SESSION_COOKIE_SECURE=true       # required for SameSite=None per browser rules
-EGP_SESSION_COOKIE_SAMESITE=none     # required for cross-origin cookie flow
+EGP_API_BASE_URL=https://api.example.com
+EGP_TRUSTED_FORWARDED_HOSTS=api.example.com
 ```
 
-The production env template defaults `EGP_SESSION_COOKIE_SAMESITE=lax`
-(which is correct for single-host deploys but **blocks cross-origin
-cookies** in Vercel mode). Override it to `none` in
-`/etc/egp/egp.env` for Vercel-mode launches.
-
-Verify your settings actually wire through to the cookie by inspecting
-the `Set-Cookie` header on the API's login response — it should
-include `SameSite=None; Secure`.
-
-**You only need a `Domain=.example.com` cookie configuration if** the
-app host (`app.example.com`) itself needs to read the session cookie
-from JavaScript — which the current flow does not. Defer this change
-unless adding cross-host SSO.
+Only a complete, single, unambiguous pair of `X-Forwarded-Host` and
+`X-Forwarded-Proto` matching `EGP_TRUSTED_FORWARDED_HOSTS` (and never
+downgrading an `https://` `EGP_API_BASE_URL` to `http`) is honored; partial,
+untrusted, spoofed, malformed, or conflicting headers are discarded as a unit
+and fail closed to `EGP_API_BASE_URL` (or an origin-relative path when
+`EGP_API_BASE_URL` is unset).
 
 ---
 
