@@ -1,32 +1,30 @@
-"""Crawler-agent V1 service: the protocol gate and tenant-assertion boundary.
+"""Crawler-agent V1 service: containment gate and tenant-assertion boundary.
 
 Two responsibilities that must not live in the repository or the route:
 
-1. **The dark gate.** While ``EGP_CRAWLER_AGENT_PROTOCOL`` is ``off`` the contract
-   accepts no work at all. The gate is exposed as a predicate so the router can
-   enforce it as a dependency *before* request-body validation runs — otherwise
-   FastAPI would answer a malformed body with 422 even though the feature is
-   disabled, contradicting "disabled endpoints mutate nothing and reveal nothing
-   about their payload shape".
+1. **The containment gate.** While ``EGP_CRAWLER_AGENT_PROTOCOL`` is ``off`` the
+   contract accepts no work at all. In ``shadow`` mode, V1 ``/claim`` and
+   ``/renew`` remain unconditionally disabled while legacy-owned shadow
+   observations on ``/result`` remain available. ``primary`` is refused at
+   construction time while V1 primary execution is contained until V2.
 
 2. **Tenant assertion.** ``/internal/worker/*`` authenticates with a single global
    token that carries no tenant identity, so a caller-supplied ``tenant_id`` is an
    *assertion*, never an authorisation. Every repository predicate includes it,
-   so a mismatch simply fails to match a row and surfaces as a stale claim. The
-   authoritative tenant for a piece of work is the one returned by ``claim``.
+   so a mismatch simply fails to match a row and surfaces as a stale claim.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from egp_api.config import CrawlerAgentProtocol
+from egp_api.config import CrawlerAgentProtocol, get_crawler_agent_protocol
 from egp_shared_types.crawler_agent import AgentClaim, InboxSubmission
 from egp_shared_types.enums import AgentDeliveryMode
 
 
 class ProtocolDisabledError(RuntimeError):
-    """The crawler-agent protocol is off; the endpoint must not accept work."""
+    """The requested crawler-agent capability is disabled."""
 
 
 class CrawlerAgentService:
@@ -37,31 +35,41 @@ class CrawlerAgentService:
         protocol: CrawlerAgentProtocol = "off",
     ) -> None:
         self._repository = repository
-        self._protocol = protocol
+        self._protocol: CrawlerAgentProtocol = get_crawler_agent_protocol(protocol)
 
     @property
     def protocol(self) -> CrawlerAgentProtocol:
         return self._protocol
 
     @property
+    def claim_enabled(self) -> bool:
+        """V1 agent job claiming is contained in all protocol modes until V2."""
+
+        return False
+
+    @property
+    def renew_enabled(self) -> bool:
+        """V1 agent lease renewal is contained in all protocol modes until V2."""
+
+        return False
+
+    @property
+    def result_enabled(self) -> bool:
+        """Only legacy-owned shadow observation submission is permitted in V1."""
+
+        return self._protocol == "shadow"
+
+    @property
     def enabled(self) -> bool:
-        """Whether the contract currently accepts work.
+        """Whether any V1 agent ingress endpoint currently accepts work."""
 
-        ``shadow`` and ``primary`` both accept work; they differ in how a future
-        agent client is expected to *use* the results (U8 defines the comparison
-        and cutover semantics). Deliberately not collapsed to a boolean flag so
-        that distinction has somewhere to live.
-        """
-
-        return self._protocol != "off"
-
-    def _require_enabled(self) -> None:
-        if not self.enabled:
-            raise ProtocolDisabledError("crawler agent protocol is disabled")
+        return self.result_enabled
 
     def claim(self, *, agent_id: str, lease_seconds: float = 300.0) -> AgentClaim | None:
-        self._require_enabled()
-        return self._repository.claim_agent_job(agent_id=agent_id, lease_seconds=lease_seconds)
+        del agent_id, lease_seconds
+        raise ProtocolDisabledError(
+            "crawler agent claim endpoint is disabled while V1 primary execution is contained"
+        )
 
     def renew(
         self,
@@ -71,29 +79,22 @@ class CrawlerAgentService:
         claim_token: str,
         lease_seconds: float = 300.0,
     ) -> AgentClaim:
-        self._require_enabled()
-        return self._repository.renew_agent_claim(
-            tenant_id=tenant_id,
-            job_id=job_id,
-            claim_token=claim_token,
-            lease_seconds=lease_seconds,
+        del tenant_id, job_id, claim_token, lease_seconds
+        raise ProtocolDisabledError(
+            "crawler agent renew endpoint is disabled while V1 primary execution is contained"
         )
 
     @property
     def delivery_mode(self) -> str:
         """The delivery mode this deployment accepts, derived from the protocol.
 
-        SERVER-side on purpose. `/internal/worker/*` authenticates with a single
-        global token that carries no identity, so accepting a caller-supplied mode
-        would let any token holder submit `primary` while the operator believed the
-        system was in shadow — the exact failure a shadow rollout exists to prevent.
+        SERVER-side on purpose: V1 only ever permits ``shadow`` observations,
+        and only when ``protocol == 'shadow'``.
         """
 
-        return (
-            AgentDeliveryMode.SHADOW.value
-            if self._protocol == "shadow"
-            else AgentDeliveryMode.PRIMARY.value
-        )
+        if not self.result_enabled:
+            raise ProtocolDisabledError("crawler agent protocol is disabled")
+        return AgentDeliveryMode.SHADOW.value
 
     def submit_result(
         self,
@@ -105,7 +106,8 @@ class CrawlerAgentService:
         contract_version: str,
         envelope: dict[str, Any],
     ) -> InboxSubmission:
-        self._require_enabled()
+        if not self.result_enabled:
+            raise ProtocolDisabledError("crawler agent protocol is disabled")
         return self._repository.record_result_envelope(
             tenant_id=tenant_id,
             job_id=job_id,

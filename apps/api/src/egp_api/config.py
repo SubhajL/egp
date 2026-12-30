@@ -29,7 +29,7 @@ def get_background_runtime_mode(
     raise RuntimeError("EGP_BACKGROUND_RUNTIME_MODE must be one of: embedded, external")
 
 
-CrawlerAgentProtocol = Literal["off", "shadow", "primary"]
+CrawlerAgentProtocol = Literal["off", "shadow"]
 
 
 def get_crawler_agent_protocol(
@@ -38,7 +38,8 @@ def get_crawler_agent_protocol(
     """Resolve the crawler-agent contract mode.
 
     Defaults to ``off`` so the V1 agent endpoints ship dark: they authenticate
-    but refuse work until an operator explicitly opts in.
+    but refuse work until an operator explicitly opts in. ``primary`` is
+    explicitly rejected while V1 crawler-agent primary execution is contained.
     """
 
     if override is not None:
@@ -47,9 +48,14 @@ def get_crawler_agent_protocol(
         raw = os.getenv("EGP_CRAWLER_AGENT_PROTOCOL", "off").strip().lower()
     if not raw:
         return "off"
-    if raw in {"off", "shadow", "primary"}:
+    if raw == "primary":
+        raise RuntimeError(
+            "EGP_CRAWLER_AGENT_PROTOCOL=primary is disabled: "
+            "V1 crawler-agent primary execution is contained until V2"
+        )
+    if raw in {"off", "shadow"}:
         return raw
-    raise RuntimeError("EGP_CRAWLER_AGENT_PROTOCOL must be one of: off, shadow, primary")
+    raise RuntimeError("EGP_CRAWLER_AGENT_PROTOCOL must be one of: off, shadow")
 
 
 def get_verified_artifact_serving_enforced(

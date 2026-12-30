@@ -89,8 +89,9 @@ def _agent_client(transport, *, token: str = WORKER_TOKEN):
     )
 
 
-def _seed_agent_job(database_url: str) -> str:
+def _seed_claimed_job(database_url: str, *, backend: str) -> tuple[str, str, str, str]:
     tenant_id, profile_id, job_id = str(uuid4()), str(uuid4()), str(uuid4())
+    claim_token = str(uuid4())
     with connect(database_url) as connection:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -99,21 +100,48 @@ def _seed_agent_job(database_url: str) -> str:
             )
             cursor.execute(
                 "INSERT INTO crawl_profiles (id, tenant_id, name, execution_backend) "
-                "VALUES (%s, %s, 'p', 'agent')",
-                (profile_id, tenant_id),
+                "VALUES (%s, %s, 'p', %s)",
+                (profile_id, tenant_id, backend),
             )
             cursor.execute(
                 """
                 INSERT INTO discovery_jobs
                     (id, tenant_id, profile_id, profile_type, keyword,
-                     next_attempt_at, execution_backend)
+                     next_attempt_at, execution_backend, job_status,
+                     claim_token, lease_expires_at, processing_started_at)
                 VALUES (%s, %s, %s, 'custom', 'ครุภัณฑ์',
-                        NOW() - INTERVAL '1 minute', 'agent')
+                        NOW() - INTERVAL '1 minute', %s, 'pending',
+                        %s, NOW() + INTERVAL '10 minutes', NOW())
                 """,
-                (job_id, tenant_id, profile_id),
+                (job_id, tenant_id, profile_id, backend, claim_token),
             )
         connection.commit()
-    return tenant_id
+    return tenant_id, profile_id, job_id, claim_token
+
+
+def _make_claim(
+    *,
+    tenant_id: str,
+    profile_id: str,
+    job_id: str,
+    claim_token: str,
+):
+    from egp_shared_types.crawler_agent import AgentClaim
+
+    return AgentClaim(
+        contract_version="v1",
+        job_id=job_id,
+        tenant_id=tenant_id,
+        profile_id=profile_id,
+        profile_type="custom",
+        keyword="ครุภัณฑ์",
+        trigger_type="manual",
+        live=True,
+        recrawl_request_id=None,
+        claim_token=claim_token,
+        lease_expires_at="2099-01-01T00:00:00+00:00",
+        attempt_count=0,
+    )
 
 
 # ----------------------------------------------------------------------
@@ -166,17 +194,49 @@ def test_a_disabled_protocol_is_distinguished_from_an_auth_failure(
     migrated_database_url: str, tmp_path: Path
 ) -> None:
     """An agent that cannot tell these apart will either hammer a switched-off
-    endpoint forever or abandon work over a fixable credential problem."""
+    endpoint forever or abandon work over a fixable credential problem. Under
+    PR-1F, primary is refused at startup, off disables all three routes, and
+    shadow disables claim and renew while preserving auth precedence."""
 
     from egp_worker.agent_client import AgentAuthError, AgentProtocolDisabledError
+
+    with pytest.raises(RuntimeError):
+        _app_client(migrated_database_url, tmp_path, protocol="primary")
+
+    tenant_id, profile_id, job_id, claim_token = _seed_claimed_job(
+        migrated_database_url, backend="legacy"
+    )
+    claim = _make_claim(
+        tenant_id=tenant_id,
+        profile_id=profile_id,
+        job_id=job_id,
+        claim_token=claim_token,
+    )
+    envelope = {"kind": "discovery", "payload": {"projects": []}}
 
     with _app_client(migrated_database_url, tmp_path, protocol="off") as transport:
         with pytest.raises(AgentProtocolDisabledError):
             _agent_client(transport).claim(agent_id="canary")
-
-    with _app_client(migrated_database_url, tmp_path, protocol="primary") as transport:
+        with pytest.raises(AgentProtocolDisabledError):
+            _agent_client(transport).renew(claim=claim)
+        with pytest.raises(AgentProtocolDisabledError):
+            _agent_client(transport).submit_result(
+                claim=claim, idempotency_key="off-submit", envelope=envelope
+            )
         with pytest.raises(AgentAuthError):
             _agent_client(transport, token="wrong-token").claim(agent_id="canary")
+
+    with _app_client(migrated_database_url, tmp_path, protocol="shadow") as transport:
+        with pytest.raises(AgentProtocolDisabledError):
+            _agent_client(transport).claim(agent_id="canary")
+        with pytest.raises(AgentProtocolDisabledError):
+            _agent_client(transport).renew(claim=claim)
+        with pytest.raises(AgentAuthError):
+            _agent_client(transport, token="wrong-token").claim(agent_id="canary")
+        with pytest.raises(AgentAuthError):
+            _agent_client(transport, token="wrong-token").submit_result(
+                claim=claim, idempotency_key="bad-auth", envelope=envelope
+            )
 
 
 def test_a_transport_failure_is_retryable_and_typed(
@@ -196,76 +256,98 @@ def test_a_transport_failure_is_retryable_and_typed(
 
 
 # ----------------------------------------------------------------------
-# the round trip
+# the retained shadow round trip & transport unit check
 # ----------------------------------------------------------------------
 
 
-def test_claim_renew_and_submit_round_trip_over_http(
+def test_shadow_submit_result_round_trip_over_http(
     migrated_database_url: str, tmp_path: Path
 ) -> None:
-    tenant_id = _seed_agent_job(migrated_database_url)
+    from egp_worker.agent_client import AgentClaimRejectedError
 
-    with _app_client(migrated_database_url, tmp_path, protocol="primary") as transport:
+    tenant_id, profile_id, job_id, claim_token = _seed_claimed_job(
+        migrated_database_url, backend="legacy"
+    )
+    claim = _make_claim(
+        tenant_id=tenant_id,
+        profile_id=profile_id,
+        job_id=job_id,
+        claim_token=claim_token,
+    )
+
+    with _app_client(migrated_database_url, tmp_path, protocol="shadow") as transport:
         client = _agent_client(transport)
-
-        claim = client.claim(agent_id="canary", lease_seconds=120)
-        assert claim is not None
-        # The tenant is DERIVED by the API from the claimed row; the client never
-        # supplies one, because the worker token carries no tenant identity.
-        assert claim.tenant_id == tenant_id
-        assert claim.keyword == "ครุภัณฑ์"
-
-        renewed = client.renew(claim=claim, lease_seconds=300)
-        assert renewed.job_id == claim.job_id
-        assert renewed.lease_expires_at >= claim.lease_expires_at
 
         envelope = {"kind": "discovery", "payload": {"projects": []}}
         accepted = client.submit_result(
-            claim=claim, idempotency_key="round-trip", envelope=envelope
+            claim=claim, idempotency_key="shadow-round-trip", envelope=envelope
         )
         assert not accepted.replayed
 
         replay = client.submit_result(
-            claim=claim, idempotency_key="round-trip", envelope=envelope
+            claim=claim, idempotency_key="shadow-round-trip", envelope=envelope
         )
         assert replay.replayed
         assert replay.result_id == accepted.result_id
 
+        with pytest.raises(AgentClaimRejectedError):
+            client.submit_result(
+                claim=claim,
+                idempotency_key="shadow-round-trip",
+                envelope={
+                    "kind": "discovery",
+                    "payload": {"projects": [{"project_name": "conflict"}]},
+                },
+            )
 
-def test_claim_returns_none_when_no_agent_work_is_due(
+
+def test_claim_returns_none_on_204_response() -> None:
+    """Transport unit control: a 204 response decodes to None rather than raising."""
+
+    class _Empty204:
+        status_code = 204
+
+    class _EmptyTransport:
+        def post(self, *args, **kwargs):
+            return _Empty204()
+
+    assert _agent_client(_EmptyTransport()).claim(agent_id="canary") is None
+
+
+def test_a_stale_or_agent_backed_claim_is_reported_as_rejected_not_transport_fault(
     migrated_database_url: str, tmp_path: Path
 ) -> None:
-    """Control for the round trip: a client that returned a claim unconditionally,
-    or raised on 204, would pass the test above and fail here."""
+    """Stale or wrong-backend shadow submission returns 409 -> AgentClaimRejectedError,
+    never a retryable transport fault."""
 
-    with _app_client(migrated_database_url, tmp_path, protocol="primary") as transport:
-        assert _agent_client(transport).claim(agent_id="canary") is None
-
-
-def test_a_stale_claim_is_reported_as_rejected_not_as_a_transport_fault(
-    migrated_database_url: str, tmp_path: Path
-) -> None:
-    """Stale means "drop this work and re-claim". Misreporting it as a transport
-    fault would make the agent retry a claim it can never satisfy."""
-
-    from egp_shared_types.crawler_agent import AgentClaim
     from egp_worker.agent_client import AgentClaimRejectedError
 
-    tenant_id = _seed_agent_job(migrated_database_url)
-    bogus = AgentClaim(
-        contract_version="v1",
-        job_id=str(uuid4()),
-        tenant_id=tenant_id,
-        profile_id=str(uuid4()),
-        profile_type="custom",
-        keyword="ครุภัณฑ์",
-        trigger_type="manual",
-        live=True,
-        recrawl_request_id=None,
-        claim_token=str(uuid4()),
-        lease_expires_at="2026-01-01T00:00:00+00:00",
-        attempt_count=0,
+    agent_tenant, agent_profile, agent_job, agent_token = _seed_claimed_job(
+        migrated_database_url, backend="agent"
     )
-    with _app_client(migrated_database_url, tmp_path, protocol="primary") as transport:
+    bogus = _make_claim(
+        tenant_id=agent_tenant,
+        profile_id=agent_profile,
+        job_id=str(uuid4()),
+        claim_token=str(uuid4()),
+    )
+    agent_claim = _make_claim(
+        tenant_id=agent_tenant,
+        profile_id=agent_profile,
+        job_id=agent_job,
+        claim_token=agent_token,
+    )
+    envelope = {"kind": "discovery", "payload": {"projects": []}}
+
+    with _app_client(migrated_database_url, tmp_path, protocol="shadow") as transport:
+        client = _agent_client(transport)
         with pytest.raises(AgentClaimRejectedError):
-            _agent_client(transport).renew(claim=bogus)
+            client.submit_result(
+                claim=bogus, idempotency_key="bogus-shadow", envelope=envelope
+            )
+        with pytest.raises(AgentClaimRejectedError):
+            client.submit_result(
+                claim=agent_claim,
+                idempotency_key="agent-backend-shadow",
+                envelope=envelope,
+            )
