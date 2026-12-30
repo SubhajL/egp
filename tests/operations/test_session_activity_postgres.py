@@ -5,14 +5,17 @@ from __future__ import annotations
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-import os
 import threading
 from uuid import uuid4
 
 import pytest
 from psycopg import connect
 
-from egp_db.dev_postgres import TempPostgresCluster, postgres_binaries_available
+from egp_db.dev_postgres import (
+    TempPostgresCluster,
+    postgres_binaries_available,
+    resolve_ci_postgres_contract_url,
+)
 from egp_db.migration_runner import apply_migrations
 from egp_db.repositories.auth_repo import SqlAuthRepository, hash_password
 
@@ -45,8 +48,8 @@ def database_url(postgres_cluster: TempPostgresCluster) -> Iterator[str]:
 
 @pytest.fixture
 def ci_database_url() -> str:
-    url = os.environ.get("DATABASE_URL")
-    if os.environ.get("EGP_CI_POSTGRES_CONTRACT") != "1" or not url:
+    url = resolve_ci_postgres_contract_url()
+    if url is None:
         pytest.skip("required CI PostgreSQL contract not enabled")
     return url
 

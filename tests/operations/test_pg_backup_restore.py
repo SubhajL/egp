@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import os
 import subprocess
 from pathlib import Path
 
@@ -9,8 +10,10 @@ import pytest
 from egp_db.backup_files import write_sha256_sidecar
 from egp_db.dev_postgres import (
     TempPostgresCluster,
+    is_postgres_tests_required,
     postgres_backup_binaries_available,
     postgres_binaries_available,
+    resolve_postgres_binaries,
     run_pg_backup_restore_smoke,
 )
 from egp_db.migration_runner import apply_migrations
@@ -21,6 +24,16 @@ def _pg_binaries_or_skip() -> None:
         pytest.skip("PostgreSQL server binaries not available")
     if not postgres_backup_binaries_available():
         pytest.skip("pg_dump / pg_restore not available")
+
+
+def _pg_subprocess_env() -> dict[str, str]:
+    pg_bin_dir = str(
+        resolve_postgres_binaries(include_backup=True)["pg_restore"].parent
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+    existing_path = env.get("PATH", "")
+    env["PATH"] = f"{pg_bin_dir}:{existing_path}" if existing_path else pg_bin_dir
+    return env
 
 
 def test_postgres_backup_binaries_available_returns_bool() -> None:
@@ -76,10 +89,12 @@ def test_pg_restore_rejects_bad_sha256_sidecar(
         apply_migrations(database_url=database_url, migrations_dir=migrations_dir)
 
         dump_path = tmp_backup_root / "egp-pg-2026-05-26T143045Z-abc1234.dump.gz"
+        pg_dump_bin = resolve_postgres_binaries(include_backup=True)["pg_dump"]
         raw = subprocess.run(
-            ["pg_dump", "-Fc", "-Z0", database_url],
+            [str(pg_dump_bin), "-Fc", "-Z0", database_url],
             check=True,
             capture_output=True,
+            env=_pg_subprocess_env(),
         )
         with gzip.open(dump_path, "wb") as gz:
             gz.write(raw.stdout)
@@ -89,6 +104,10 @@ def test_pg_restore_rejects_bad_sha256_sidecar(
         # restore script should refuse — invoke via subprocess
         scripts_dir = repo_root / "scripts"
         if not (scripts_dir / "pg_restore.sh").exists():
+            if is_postgres_tests_required():
+                pytest.fail(
+                    "scripts/pg_restore.sh is missing in mandatory qualification"
+                )
             pytest.skip("pg_restore.sh not implemented yet")
         target_db = "egp_restore_target"
         cluster.create_database(target_db)
@@ -107,6 +126,7 @@ def test_pg_restore_rejects_bad_sha256_sidecar(
             ],
             capture_output=True,
             text=True,
+            env=_pg_subprocess_env(),
         )
         assert completed.returncode != 0
         assert (
@@ -135,6 +155,7 @@ def test_pg_restore_refuses_system_database_targets(
             ],
             capture_output=True,
             text=True,
+            env=_pg_subprocess_env(),
         )
         assert completed.returncode != 0
         combined = (completed.stdout + completed.stderr).lower()
@@ -170,6 +191,7 @@ def test_pg_restore_refuses_system_database_via_percent_encoded_name(
             ],
             capture_output=True,
             text=True,
+            env=_pg_subprocess_env(),
         )
         assert completed.returncode != 0
         combined = (completed.stdout + completed.stderr).lower()
@@ -210,6 +232,7 @@ def test_pg_restore_non_empty_guard_catches_non_public_schema(
             ],
             capture_output=True,
             text=True,
+            env=_pg_subprocess_env(),
         )
         assert completed.returncode != 0
         combined = (completed.stdout + completed.stderr).lower()

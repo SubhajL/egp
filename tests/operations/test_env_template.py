@@ -136,6 +136,12 @@ SOURCE_ONLY_VARS: frozenset[str] = frozenset(
         "EGP_REMOTECRAWL_SSH_HOST",
         "EGP_REMOTECRAWL_TUNNEL_LOCAL_PORT",
         "EGP_REMOTECRAWL_TUNNEL_REMOTE_PORT",
+        # PR-0B disposable PostgreSQL 15 test-harness controls; test/CI-only,
+        # intentionally excluded from the production runtime env template.
+        "EGP_REQUIRE_POSTGRES_TESTS",
+        "EGP_POSTGRES_BIN_DIR",
+        "EGP_POSTGRES_TEST_TRANSPORT",
+        "EGP_CI_POSTGRES_CONTRACT",
     }
 )
 

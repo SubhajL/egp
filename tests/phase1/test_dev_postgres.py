@@ -5,22 +5,29 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 from egp_db.dev_postgres import (
+    PostgresBinaryUnavailableError,
     _build_smoke_pdf_bytes,
     _create_phase1_smoke_app,
     build_local_dev_postgres_config,
     get_local_dev_postgres_status,
-    postgres_binaries_available,
+    require_postgres_target,
     run_phase1_postgres_project_run_smoke,
     run_phase1_postgres_smoke,
 )
 
 
+def _require_pg15_or_skip() -> None:
+    if require_postgres_target() is None:
+        pytest.skip("PostgreSQL 15 binaries not available for optional local run")
+
+
 def test_run_phase1_postgres_smoke_round_trips_document_metadata_and_blob(
     tmp_path,
 ) -> None:
-    if not postgres_binaries_available():
-        return
+    _require_pg15_or_skip()
 
     result = run_phase1_postgres_smoke(
         repo_root=Path(__file__).resolve().parents[2],
@@ -35,8 +42,7 @@ def test_run_phase1_postgres_smoke_round_trips_document_metadata_and_blob(
 
 
 def test_run_phase1_postgres_project_and_run_smoke_round_trips_repositories() -> None:
-    if not postgres_binaries_available():
-        return
+    _require_pg15_or_skip()
 
     result = run_phase1_postgres_project_run_smoke(
         repo_root=Path(__file__).resolve().parents[2],
@@ -47,6 +53,23 @@ def test_run_phase1_postgres_project_and_run_smoke_round_trips_repositories() ->
     assert result["status_event_count"] == 1
     assert result["run_status"] == "succeeded"
     assert result["task_count"] == 1
+
+
+def test_phase1_postgres_guard_honestly_skips_when_optional_and_fails_when_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_dir = tmp_path / "no-pg-bins"
+    empty_dir.mkdir()
+    monkeypatch.setenv("PATH", str(empty_dir))
+    monkeypatch.delenv("EGP_POSTGRES_BIN_DIR", raising=False)
+
+    monkeypatch.delenv("EGP_REQUIRE_POSTGRES_TESTS", raising=False)
+    with pytest.raises(pytest.skip.Exception):
+        _require_pg15_or_skip()
+
+    monkeypatch.setenv("EGP_REQUIRE_POSTGRES_TESTS", "1")
+    with pytest.raises(PostgresBinaryUnavailableError):
+        _require_pg15_or_skip()
 
 
 def test_create_phase1_smoke_app_uses_local_callback_secret(

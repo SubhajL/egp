@@ -233,9 +233,10 @@ def test_exact_canary_postgres_claim_rechecks_live_after_concurrent_mutation() -
 
         def claim_exact_target():
             claim_started.set()
+            separator = "&" if "?" in database_url else "?"
             worker_repository = SqlDiscoveryJobRepository(
                 database_url=(
-                    f"{database_url}?application_name={worker_application_name}"
+                    f"{database_url}{separator}application_name={worker_application_name}"
                 ),
                 bootstrap_schema=False,
             )
