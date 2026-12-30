@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from pathlib import Path
+import re
 from typing import Literal
+from urllib.parse import urlsplit
 
 from egp_db.db_utils import is_sqlite_url
 from egp_notifications.service import SmtpConfig
@@ -756,11 +759,174 @@ def get_session_cookie_max_age_seconds(override: int | None = None) -> int:
     return max(60, int(raw or "604800"))
 
 
+DEFAULT_LOCAL_WEB_ALLOW_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_MALFORMED_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_TRUE_BOOL_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_BOOL_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _strip_single_trailing_slash(value: str) -> str:
+    if value.endswith("/") and not value.endswith("//"):
+        return value[:-1]
+    return value
+
+
+def _contains_control_or_whitespace(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value)
+
+
+def _is_valid_ascii_hostname(hostname: str) -> bool:
+    if not hostname or len(hostname) > 253 or not hostname.isascii():
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+    if hostname.startswith(".") or hostname.endswith("."):
+        return False
+    labels = hostname.split(".")
+    return all(bool(_DNS_LABEL_RE.fullmatch(label)) for label in labels)
+
+
+def _format_canonical_host_port(
+    *,
+    hostname: str,
+    port: int | None,
+    scheme: str | None = None,
+) -> str:
+    formatted_host = f"[{hostname}]" if ":" in hostname else hostname
+    if port is None:
+        return formatted_host
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return formatted_host
+    return f"{formatted_host}:{port}"
+
+
+def canonicalize_web_origin(raw: str | None, *, allow_path: bool = False) -> str | None:
+    """Strictly parse and canonicalize an HTTP(S) Origin or Referer origin.
+
+    Returns ``scheme://host[:port]`` (lowercase, default port stripped) or
+    ``None`` for ``null``, wildcards, userinfo, backslashes, control chars,
+    malformed ports/hosts, or (when ``allow_path=False``) any path/query/fragment.
+    """
+
+    if not isinstance(raw, str) or not raw:
+        return None
+    if _contains_control_or_whitespace(raw):
+        return None
+    if raw.lower() == "null" or raw == "*":
+        return None
+    if "://" not in raw:
+        return None
+    if "\\" in raw or "#" in raw:
+        return None
+    if _MALFORMED_PERCENT_RE.search(raw):
+        return None
+    if not allow_path and ("?" in raw or "@" in raw):
+        return None
+
+    _, after_scheme = raw.split("://", maxsplit=1)
+    authority_end = len(after_scheme)
+    for sep in ("/", "?", "#"):
+        idx = after_scheme.find(sep)
+        if idx != -1 and idx < authority_end:
+            authority_end = idx
+    authority = after_scheme[:authority_end]
+    if not authority or "\\" in authority or "@" in authority:
+        return None
+
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.fragment:
+        return None
+    if not allow_path and (parsed.path or parsed.query):
+        return None
+    if parsed.netloc.endswith(":"):
+        return None
+
+    hostname = (parsed.hostname or "").lower()
+    if not _is_valid_ascii_hostname(hostname):
+        return None
+    if ":" in hostname and not parsed.netloc.startswith("["):
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+
+    host_port = _format_canonical_host_port(hostname=hostname, port=port, scheme=scheme)
+    return f"{scheme}://{host_port}"
+
+
+def canonicalize_forwarded_host(
+    raw: str | None,
+    *,
+    scheme: str | None = None,
+) -> str | None:
+    """Strictly validate and canonicalize a single ``host[:port]`` value."""
+
+    if not isinstance(raw, str) or not raw or len(raw) > 255:
+        return None
+    if _contains_control_or_whitespace(raw):
+        return None
+    if any(token in raw for token in (",", "/", "?", "#", "@", "\\", "*", "://")):
+        return None
+
+    try:
+        parsed = urlsplit(f"http://{raw}")
+        port = parsed.port
+    except ValueError:
+        return None
+
+    if parsed.path or parsed.query or parsed.fragment:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.netloc.endswith(":"):
+        return None
+
+    hostname = (parsed.hostname or "").lower()
+    if not _is_valid_ascii_hostname(hostname):
+        return None
+    if ":" in hostname and not parsed.netloc.startswith("["):
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+
+    return _format_canonical_host_port(hostname=hostname, port=port, scheme=scheme)
+
+
+def validate_session_cookie_policy(
+    *,
+    secure: bool,
+    samesite: Literal["lax", "strict", "none"],
+) -> None:
+    """Ensure session cookie attributes satisfy browser and security invariants."""
+
+    if samesite == "none" and not secure:
+        raise ValueError("EGP_SESSION_COOKIE_SAMESITE=none requires EGP_SESSION_COOKIE_SECURE=true")
+
+
 def get_session_cookie_secure(override: bool | None = None) -> bool:
     if override is not None:
         return bool(override)
     raw = os.getenv("EGP_SESSION_COOKIE_SECURE", "false").strip().lower()
-    return raw not in {"0", "false", "no", "off"}
+    if raw in _TRUE_BOOL_VALUES:
+        return True
+    if raw in _FALSE_BOOL_VALUES:
+        return False
+    raise ValueError(
+        "EGP_SESSION_COOKIE_SECURE must be a boolean value (true/false/1/0/yes/no/on/off)"
+    )
 
 
 def get_session_cookie_samesite(
@@ -772,29 +938,76 @@ def get_session_cookie_samesite(
         .lower()
     )
     if raw not in {"lax", "strict", "none"}:
-        return "lax"
+        raise ValueError("EGP_SESSION_COOKIE_SAMESITE must be one of: lax, strict, none")
     return raw
 
 
 def get_web_allowed_origins(override: list[str] | None = None) -> list[str]:
     if override is not None:
-        return [origin.strip().rstrip("/") for origin in override if origin.strip()]
-    raw = os.getenv("EGP_WEB_ALLOWED_ORIGINS", "").strip()
-    if not raw:
-        return []
-    return [part.strip().rstrip("/") for part in raw.split(",") if part.strip()]
+        raw_items = [origin.strip() for origin in override if origin.strip()]
+    else:
+        raw = os.getenv("EGP_WEB_ALLOWED_ORIGINS", "").strip()
+        raw_items = [part.strip() for part in raw.split(",") if part.strip()] if raw else []
+
+    canonical_origins: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        candidate = _strip_single_trailing_slash(item)
+        canonical = canonicalize_web_origin(candidate, allow_path=False)
+        if canonical is None:
+            raise ValueError(f"invalid web allowed origin: {item!r}")
+        if canonical not in seen:
+            seen.add(canonical)
+            canonical_origins.append(canonical)
+    return canonical_origins
 
 
-def get_web_allow_origin_regex(override: str | None = None) -> str | None:
+def get_web_allow_origin_regex(
+    override: str | None = None,
+    *,
+    allowed_origins: list[str] | None = None,
+) -> str | None:
     if override is not None:
         value = override.strip()
         return value or None
     raw = os.getenv("EGP_WEB_ALLOW_ORIGIN_REGEX", "").strip()
     if raw:
         return raw
-    if os.getenv("EGP_WEB_ALLOWED_ORIGINS", "").strip():
+    if allowed_origins is not None or os.getenv("EGP_WEB_ALLOWED_ORIGINS", "").strip():
         return None
-    return r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+    return DEFAULT_LOCAL_WEB_ALLOW_ORIGIN_REGEX
+
+
+def get_trusted_forwarded_hosts(
+    override: list[str] | tuple[str, ...] | None = None,
+) -> tuple[str, ...]:
+    if override is not None:
+        raw_items = [str(item).strip() for item in override if str(item).strip()]
+    else:
+        raw = os.getenv("EGP_TRUSTED_FORWARDED_HOSTS", "").strip()
+        raw_items = [part.strip() for part in raw.split(",") if part.strip()] if raw else []
+
+    canonical_hosts: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        canonical = canonicalize_forwarded_host(item)
+        if canonical is None:
+            raise ValueError(f"invalid EGP_TRUSTED_FORWARDED_HOSTS entry: {item!r}")
+        if canonical not in seen:
+            seen.add(canonical)
+            canonical_hosts.append(canonical)
+    return tuple(canonical_hosts)
+
+
+def get_canonical_api_base_url(override: str | None = None) -> str | None:
+    raw = (override if override is not None else os.getenv("EGP_API_BASE_URL", "")).strip()
+    if not raw:
+        return None
+    candidate = _strip_single_trailing_slash(raw)
+    canonical = canonicalize_web_origin(candidate, allow_path=False)
+    if canonical is None:
+        raise ValueError(f"invalid EGP_API_BASE_URL: {raw!r}")
+    return canonical
 
 
 def get_web_base_url(

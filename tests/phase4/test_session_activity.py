@@ -23,6 +23,7 @@ from tests.phase4.test_auth_api import (
 def _login(client: TestClient) -> str:
     response = client.post(
         "/v1/auth/login",
+        headers={"Origin": "http://localhost:3000"},
         json={
             "tenant_slug": "acme-intelligence",
             "email": "owner@acme.example",

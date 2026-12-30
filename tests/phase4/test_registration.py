@@ -16,6 +16,7 @@ def _create_client(tmp_path) -> TestClient:
             auth_required=True,
             jwt_secret="phase4-reg-secret",
         ),
+        headers={"Origin": "http://localhost:3000"},
         raise_server_exceptions=True,
     )
 

@@ -37,7 +37,9 @@ def _create_client(
         jwt_secret=JWT_SECRET if auth_required else None,
         notification_email_sender=email_sender,
     )
-    return enter_test_client(TestClient(app))
+    return enter_test_client(
+        TestClient(app, headers={"Origin": "http://localhost:3000"})
+    )
 
 
 def _seed_tenant(
