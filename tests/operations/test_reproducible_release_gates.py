@@ -246,9 +246,41 @@ def test_frontend_uses_patched_vercel_compatible_next_release() -> None:
     next_config = (REPO_ROOT / "apps/web/next.config.mjs").read_text(encoding="utf-8")
     release_build = "rm -rf .next && next build"
 
-    assert package_config["dependencies"]["next"] == "^15.5.18"
-    assert package_config["devDependencies"]["eslint-config-next"] == "^15.5.18"
+    assert package_config["dependencies"]["next"] == "^15.5.29"
+    assert package_config["devDependencies"]["eslint-config-next"] == "^15.5.29"
     assert package_config["scripts"]["build"] == release_build
     assert "build:vercel" not in package_config["scripts"]
     assert vercel_config["buildCommand"] == "npm run build"
     assert 'output: "standalone"' in next_config
+
+
+def test_frontend_dependency_lock_has_patched_runtime_and_native_images() -> None:
+    config = json.loads(
+        (REPO_ROOT / "apps/web/package.json").read_text(encoding="utf-8")
+    )
+    packages = json.loads(
+        (REPO_ROOT / "apps/web/package-lock.json").read_text(encoding="utf-8")
+    )["packages"]
+    assert config["dependencies"]["nodemailer"] == "^10.1.4"
+    assert config["overrides"]["next"]["sharp"] == "0.35.5"
+    for name, floor in {
+        "next": (15, 5, 29),
+        "eslint-config-next": (15, 5, 29),
+        "nodemailer": (10, 1, 4),
+        "sharp": (0, 35, 5),
+        "source-map-js": (1, 2, 2),
+        "es-toolkit": (1, 53, 1),
+        "semver": (7, 8, 6),
+        "vite": (8, 1, 7),
+        "cross-spawn": (7, 1, 1),
+    }.items():
+        version = packages[f"node_modules/{name}"]["version"]
+        assert tuple(map(int, version.split(".")[:3])) >= floor
+    native_sharp = {
+        name: package["version"]
+        for name, package in packages.items()
+        if re.fullmatch(r"node_modules/@img/sharp-(?!libvips-)[^/]+", name)
+    }
+    assert "node_modules/@img/sharp-linux-x64" in native_sharp
+    assert "node_modules/@img/sharp-linux-arm64" in native_sharp
+    assert set(native_sharp.values()) == {packages["node_modules/sharp"]["version"]}

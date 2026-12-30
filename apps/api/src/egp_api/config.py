@@ -618,19 +618,46 @@ def get_smtp_config(override: SmtpConfig | None = None) -> SmtpConfig | None:
     if override is not None:
         return override
 
-    host = os.getenv("EGP_SMTP_HOST", "").strip()
-    if not host:
+    def _has_control_chars(value: str) -> bool:
+        return any(
+            ord(ch) < 32 or 127 <= ord(ch) <= 159 or ch in ("\u2028", "\u2029") for ch in value
+        )
+
+    raw_host = os.getenv("EGP_SMTP_HOST", "")
+    if _has_control_chars(raw_host):
+        raise ValueError("EGP_SMTP_HOST contains forbidden control characters")
+    if not raw_host.strip():
         return None
 
-    raw_port = os.getenv("EGP_SMTP_PORT", "").strip() or "587"
+    raw_port = os.getenv("EGP_SMTP_PORT", "")
+    if _has_control_chars(raw_port):
+        raise ValueError("EGP_SMTP_PORT contains forbidden control characters")
+    port_text = raw_port.strip() or "587"
+    if not port_text.isdigit():
+        raise ValueError("EGP_SMTP_PORT must be an integer between 1 and 65535")
+
+    raw_use_tls = os.getenv("EGP_SMTP_USE_TLS", "true")
+    if _has_control_chars(raw_use_tls):
+        raise ValueError("EGP_SMTP_USE_TLS contains forbidden control characters")
+    tls_text = raw_use_tls.strip().lower()
+    if tls_text in {"", "1", "true", "yes", "on"}:
+        use_tls = True
+    elif tls_text in {"0", "false", "no", "off"}:
+        use_tls = False
+    else:
+        raise ValueError("EGP_SMTP_USE_TLS must be a valid boolean value")
+
+    raw_from = os.getenv("EGP_SMTP_FROM", "")
+    if _has_control_chars(raw_from):
+        raise ValueError("EGP_SMTP_FROM contains forbidden control characters")
+    from_address = raw_from if raw_from.strip() else "noreply@egp-intelligence.th"
     return SmtpConfig(
-        host=host,
-        port=int(raw_port),
-        username=os.getenv("EGP_SMTP_USERNAME", "").strip(),
-        password=os.getenv("EGP_SMTP_PASSWORD", "").strip(),
-        from_address=os.getenv("EGP_SMTP_FROM", "").strip() or "noreply@egp-intelligence.th",
-        use_tls=os.getenv("EGP_SMTP_USE_TLS", "true").strip().lower()
-        not in {"0", "false", "no", "off"},
+        host=raw_host,
+        port=int(port_text),
+        username=os.getenv("EGP_SMTP_USERNAME", ""),
+        password=os.getenv("EGP_SMTP_PASSWORD", ""),
+        from_address=from_address,
+        use_tls=use_tls,
     )
 
 
