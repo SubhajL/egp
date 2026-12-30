@@ -920,3 +920,234 @@ def test_discovery_job_lease_migration_guards_inflight_and_preserves_unstarted_j
                         WHERE id = '44444444-4444-4444-4444-444444444444'
                         """
                     )
+
+
+def test_load_verified_migration_digests_returns_exact_sha256_map(
+    repo_root: Path,
+) -> None:
+    from egp_db.migration_runner import load_verified_migration_digests
+
+    migrations_dir = repo_root / "packages/db/src/migrations"
+    expected = {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(migrations_dir.glob("*.sql"))
+    }
+
+    actual = load_verified_migration_digests(migrations_dir, require_manifest=True)
+
+    assert actual == expected
+    assert len(actual) > 0
+
+
+def test_load_verified_migration_digests_adversarial_manifest_matrix(
+    tmp_path: Path,
+) -> None:
+    from egp_db.migration_runner import (
+        MigrationManifestError,
+        MigrationManifestUnavailableError,
+        load_verified_migration_digests,
+    )
+
+    missing_dir = tmp_path / "does-not-exist"
+    with pytest.raises(MigrationManifestUnavailableError) as missing_exc:
+        load_verified_migration_digests(missing_dir, require_manifest=True)
+    assert str(tmp_path) not in str(missing_exc.value)
+
+    empty_dir = tmp_path / "empty-dir"
+    empty_dir.mkdir()
+    with pytest.raises(MigrationManifestUnavailableError) as empty_exc:
+        load_verified_migration_digests(empty_dir, require_manifest=True)
+    assert str(tmp_path) not in str(empty_exc.value)
+
+    def _make_dir(name: str) -> Path:
+        target = tmp_path / name
+        target.mkdir()
+        (target / "001_first.sql").write_text("SELECT 1;\n", encoding="utf-8")
+        (target / "002_second.sql").write_text("SELECT 2;\n", encoding="utf-8")
+        return target
+
+    def _assert_invalid_manifest(target: Path, **kwargs: object) -> None:
+        with pytest.raises(MigrationManifestError) as exc_info:
+            load_verified_migration_digests(target, require_manifest=True, **kwargs)  # type: ignore[arg-type]
+        assert not isinstance(exc_info.value, MigrationManifestUnavailableError)
+        assert str(tmp_path) not in str(exc_info.value)
+
+    # Missing manifest when .sql files exist -> invalid (not unavailable)
+    no_manifest = _make_dir("no-manifest")
+    _assert_invalid_manifest(no_manifest)
+
+    # 0-byte manifest
+    zero_byte = _make_dir("zero-byte")
+    (zero_byte / "manifest.sha256").write_bytes(b"")
+    _assert_invalid_manifest(zero_byte)
+
+    # Blank-only manifest
+    blank_manifest = _make_dir("blank-manifest")
+    (blank_manifest / "manifest.sha256").write_text("   \n\n", encoding="utf-8")
+    _assert_invalid_manifest(blank_manifest)
+
+    # Invalid UTF-8 manifest
+    bad_utf8 = _make_dir("bad-utf8")
+    (bad_utf8 / "manifest.sha256").write_bytes(b"\xff\xfe\xfd")
+    _assert_invalid_manifest(bad_utf8)
+
+    # Malformed line
+    malformed = _make_dir("malformed")
+    (malformed / "manifest.sha256").write_text(
+        "not-a-digest  001_first.sql\n", encoding="utf-8"
+    )
+    _assert_invalid_manifest(malformed)
+
+    # Embedded blank line
+    d1 = hashlib.sha256(b"SELECT 1;\n").hexdigest()
+    d2 = hashlib.sha256(b"SELECT 2;\n").hexdigest()
+    embedded_blank = _make_dir("embedded-blank")
+    (embedded_blank / "manifest.sha256").write_text(
+        f"{d1}  001_first.sql\n\n{d2}  002_second.sql\n", encoding="utf-8"
+    )
+    _assert_invalid_manifest(embedded_blank)
+
+    # Missing trailing newline (canonical parity with check_migration_manifest.py)
+    no_trailing_nl = _make_dir("no-trailing-nl")
+    (no_trailing_nl / "manifest.sha256").write_text(
+        f"{d1}  001_first.sql\n{d2}  002_second.sql", encoding="utf-8"
+    )
+    _assert_invalid_manifest(no_trailing_nl)
+
+    # CRLF line endings
+    crlf_dir = _make_dir("crlf")
+    (crlf_dir / "manifest.sha256").write_bytes(
+        f"{d1}  001_first.sql\r\n{d2}  002_second.sql\r\n".encode("utf-8")
+    )
+    _assert_invalid_manifest(crlf_dir)
+
+    # Reordered entries (non-canonical order)
+    reordered = _make_dir("reordered")
+    (reordered / "manifest.sha256").write_text(
+        f"{d2}  002_second.sql\n{d1}  001_first.sql\n", encoding="utf-8"
+    )
+    _assert_invalid_manifest(reordered)
+
+    # Duplicate name
+    duplicate = _make_dir("duplicate")
+    (duplicate / "manifest.sha256").write_text(
+        f"{d1}  001_first.sql\n{d1}  001_first.sql\n{d2}  002_second.sql\n",
+        encoding="utf-8",
+    )
+    _assert_invalid_manifest(duplicate)
+
+    # Unsafe name
+    unsafe = _make_dir("unsafe")
+    (unsafe / "manifest.sha256").write_text(
+        f"{d1}  ../001_first.sql\n{d2}  002_second.sql\n", encoding="utf-8"
+    )
+    _assert_invalid_manifest(unsafe)
+
+    # Uppercase hex digest
+    uppercase = _make_dir("uppercase")
+    (uppercase / "manifest.sha256").write_text(
+        f"{d1.upper()}  001_first.sql\n{d2}  002_second.sql\n", encoding="utf-8"
+    )
+    _assert_invalid_manifest(uppercase)
+
+    # Extra entry
+    extra = _make_dir("extra")
+    (extra / "manifest.sha256").write_text(
+        f"{d1}  001_first.sql\n{d2}  002_second.sql\n{'a' * 64}  003_extra.sql\n",
+        encoding="utf-8",
+    )
+    _assert_invalid_manifest(extra)
+
+    # Missing entry
+    missing_entry = _make_dir("missing-entry")
+    (missing_entry / "manifest.sha256").write_text(
+        f"{d1}  001_first.sql\n", encoding="utf-8"
+    )
+    _assert_invalid_manifest(missing_entry)
+
+    # Changed .sql bytes
+    drifted = _make_dir("drifted")
+    _write_manifest(drifted)
+    (drifted / "002_second.sql").write_text("SELECT 999;\n", encoding="utf-8")
+    _assert_invalid_manifest(drifted)
+
+    # Symlinked .sql file
+    external_sql = tmp_path / "outside.sql"
+    external_sql.write_text("SELECT 1;\n", encoding="utf-8")
+    symlink_sql_dir = tmp_path / "symlink-sql"
+    symlink_sql_dir.mkdir()
+    (symlink_sql_dir / "001_link.sql").symlink_to(external_sql)
+    (symlink_sql_dir / "manifest.sha256").write_text(
+        f"{d1}  001_link.sql\n", encoding="utf-8"
+    )
+    _assert_invalid_manifest(symlink_sql_dir)
+
+    # Symlinked manifest.sha256
+    external_manifest = tmp_path / "outside.sha256"
+    external_manifest.write_text(
+        f"{d1}  001_first.sql\n{d2}  002_second.sql\n", encoding="utf-8"
+    )
+    symlink_manifest_dir = _make_dir("symlink-manifest")
+    (symlink_manifest_dir / "manifest.sha256").symlink_to(external_manifest)
+    _assert_invalid_manifest(symlink_manifest_dir)
+
+    # Named pipe (FIFO) at manifest.sha256 and at .sql entry must fail immediately
+    if hasattr(os, "mkfifo"):
+        fifo_manifest_dir = _make_dir("fifo-manifest")
+        os.mkfifo(fifo_manifest_dir / "manifest.sha256")
+        _assert_invalid_manifest(fifo_manifest_dir)
+
+        fifo_sql_dir = tmp_path / "fifo-sql"
+        fifo_sql_dir.mkdir()
+        os.mkfifo(fifo_sql_dir / "001_pipe.sql")
+        (fifo_sql_dir / "manifest.sha256").write_text(
+            f"{d1}  001_pipe.sql\n", encoding="utf-8"
+        )
+        _assert_invalid_manifest(fifo_sql_dir)
+
+    # Resource bounds: file count, total bytes, and non-int rejection
+    bounded_dir = _make_dir("bounded")
+    _write_manifest(bounded_dir)
+    _assert_invalid_manifest(bounded_dir, max_files=1)
+    _assert_invalid_manifest(bounded_dir, max_total_bytes=5)
+    with pytest.raises(ValueError):
+        load_verified_migration_digests(
+            bounded_dir,
+            require_manifest=True,
+            max_files=1.5,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError):
+        load_verified_migration_digests(
+            bounded_dir,
+            require_manifest=True,
+            max_total_bytes=float("inf"),  # type: ignore[arg-type]
+        )
+
+
+def test_load_verified_migration_digests_handles_lstat_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from egp_db.migration_runner import (
+        MigrationManifestError,
+        MigrationManifestUnavailableError,
+        load_verified_migration_digests,
+    )
+
+    target = tmp_path / "perm-dir"
+    target.mkdir()
+    (target / "001_init.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    _write_manifest(target)
+
+    original_lstat = Path.lstat
+
+    def _deny_manifest(self: Path) -> os.stat_result:
+        if self.name == "manifest.sha256":
+            raise PermissionError(13, "Permission denied", str(self))
+        return original_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", _deny_manifest)
+    with pytest.raises(MigrationManifestError) as exc_info:
+        load_verified_migration_digests(target, require_manifest=True)
+    assert not isinstance(exc_info.value, MigrationManifestUnavailableError)
+    assert str(tmp_path) not in str(exc_info.value)
