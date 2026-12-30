@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+import re
 from typing import overload
 
 from egp_document_classifier.artifact_validation import (
@@ -17,6 +18,65 @@ _TARGET_STATUSES = frozenset(
 _FAILURE_STATUSES = frozenset({"invalid", "unavailable", "timeout", "failed"})
 _MAX_KEY_LENGTH = 128
 _MAX_REASON_LENGTH = 256
+_ALLOWED_ACQUISITION_EVIDENCE_KEYS = frozenset(
+    {
+        "obligation_key",
+        "attempt_id",
+        "attempt_number",
+        "target_key",
+        "channel",
+        "attribution",
+        "status",
+        "failure_reason",
+        "size_bytes",
+        "sha256",
+        "file_name",
+        "child_obligation_key",
+        "valid",
+        "channels",
+        "unbound_channels",
+        "quarantined_digests",
+    }
+)
+
+
+_UNSAFE_EVIDENCE_VALUE_RE = re.compile(
+    r"(?:https?|blob|data)://|[?]|;[A-Za-z0-9_-]+=",
+    flags=re.IGNORECASE,
+)
+
+
+def _freeze_evidence_value(value: object) -> object:
+    if value is None or isinstance(value, bool | int):
+        return value
+    if isinstance(value, str):
+        _bounded_text(value, maximum=_MAX_REASON_LENGTH, required=False)
+        if _UNSAFE_EVIDENCE_VALUE_RE.search(value):
+            raise ValueError("disallowed_acquisition_evidence_value")
+        return value
+    if isinstance(value, Mapping):
+        items: list[tuple[str, object]] = []
+        for raw_key in sorted(value.keys(), key=str):
+            key = str(raw_key)
+            if key not in _ALLOWED_ACQUISITION_EVIDENCE_KEYS:
+                raise ValueError("disallowed_acquisition_evidence_field")
+            items.append((key, _freeze_evidence_value(value[raw_key])))
+        return ("__map__", tuple(items))
+    if isinstance(value, list | tuple):
+        return ("__seq__", tuple(_freeze_evidence_value(item) for item in value))
+    raise ValueError("invalid_acquisition_evidence_value")
+
+
+def _thaw_evidence_value(value: object) -> object:
+    if value is None or isinstance(value, bool | int | str):
+        return value
+    if isinstance(value, tuple) and len(value) == 2:
+        tag, payload = value
+        if tag == "__map__":
+            return {k: _thaw_evidence_value(v) for k, v in payload}
+        if tag == "__seq__":
+            return [_thaw_evidence_value(item) for item in payload]
+    return value
 
 
 def _bounded_text(value: object, *, maximum: int, required: bool) -> str | None:
@@ -168,13 +228,19 @@ class DocumentCollectionResult(Sequence[dict[str, object]]):
     cannot alter internal frozen ``CapturedArtifact`` records.
     """
 
-    __slots__ = ("_artifacts", "_invalid_reasons", "_target_outcomes")
+    __slots__ = (
+        "_acquisition_evidence",
+        "_artifacts",
+        "_invalid_reasons",
+        "_target_outcomes",
+    )
 
     def __init__(
         self,
         artifacts: Iterable[CapturedArtifact | Mapping[str, object] | object] = (),
         *,
         target_outcomes: Iterable[DocumentTargetOutcome] = (),
+        acquisition_evidence: Iterable[Mapping[str, object]] = (),
     ) -> None:
         validated_artifacts: list[CapturedArtifact] = []
         invalid_reasons: list[str] = []
@@ -197,9 +263,16 @@ class DocumentCollectionResult(Sequence[dict[str, object]]):
             ):
                 raise ValueError("invalid_document_collection_outcome")
 
+        frozen_evidence: list[object] = []
+        for record in acquisition_evidence:
+            if not isinstance(record, Mapping):
+                raise ValueError("invalid_acquisition_evidence_record")
+            frozen_evidence.append(_freeze_evidence_value(record))
+
         object.__setattr__(self, "_artifacts", tuple(validated_artifacts))
         object.__setattr__(self, "_target_outcomes", outcomes)
         object.__setattr__(self, "_invalid_reasons", tuple(invalid_reasons))
+        object.__setattr__(self, "_acquisition_evidence", tuple(frozen_evidence))
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError("DocumentCollectionResult is immutable")
@@ -241,6 +314,12 @@ class DocumentCollectionResult(Sequence[dict[str, object]]):
     @property
     def invalid_reasons(self) -> tuple[str, ...]:
         return self._invalid_reasons
+
+    @property
+    def acquisition_evidence(self) -> tuple[dict[str, object], ...]:
+        return tuple(
+            _thaw_evidence_value(record) for record in self._acquisition_evidence
+        )  # type: ignore[misc]
 
     def as_dicts(self) -> list[dict[str, object]]:
         return [item.to_dict() for item in self._artifacts]

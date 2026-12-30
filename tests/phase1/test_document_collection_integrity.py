@@ -608,41 +608,62 @@ def test_non_native_download_paths_preserve_validation_errors_child_failures_and
     )
     assert downloads._save_via_request(_FakePage(), "เอกสารประกวดราคา") is None
 
-    # 2. _handle_direct_or_page_download must re-raise ArtifactValidationError
+    # 2. _handle_direct_or_page_download rejects empty native downloads as invalid (never silent success)
     class _FakeImmediateDownload:
         suggested_filename = "bad.pdf"
+        url = "https://process3.gprocurement.go.th/download/bad.pdf"
 
     class _FakeContext:
-        pages = []
+        def __init__(self) -> None:
+            self.pages: list[object] = []
+
+        def on(self, _event: str, _handler) -> None:
+            return None
+
+        def remove_listener(self, _event: str, _handler) -> None:
+            return None
 
     class _DirectPage:
-        url = "https://process3.gprocurement.go.th/detail"
-        context = _FakeContext()
+        def __init__(self) -> None:
+            self.url = "https://process3.gprocurement.go.th/detail"
+            self.context = _FakeContext()
+            self._listeners: dict[str, list[object]] = {}
 
-        def evaluate(self, *_a, **_kw):
+        def on(self, event: str, handler) -> None:
+            self._listeners.setdefault(event, []).append(handler)
+
+        def remove_listener(self, event: str, handler) -> None:
+            handlers = self._listeners.get(event) or []
+            if handler in handlers:
+                handlers.remove(handler)
+
+        def emit(self, event: str, payload: object) -> None:
+            for handler in list(self._listeners.get(event) or []):
+                handler(payload)
+
+        def query_selector_all(self, _selector: str):
+            return []
+
+        def evaluate(self, _script: str, *_args):
+            self.emit("download", _FakeImmediateDownload())
             return None
 
     monkeypatch.setattr(downloads, "dismiss_modal", lambda _p: None)
     monkeypatch.setattr(downloads, "clear_site_error_toast", lambda _p: None)
+    monkeypatch.setattr(downloads, "_sleep", lambda _s: None)
     monkeypatch.setattr(downloads, "_extract_click_metadata", lambda _b: {})
-    monkeypatch.setattr(
-        downloads, "_should_probe_before_expect_download", lambda *_a, **_kw: True
-    )
-    monkeypatch.setattr(
-        downloads,
-        "_click_and_capture_immediate_download_or_missing_modal",
-        lambda *_a, **_kw: _FakeImmediateDownload(),
-    )
     monkeypatch.setattr(
         downloads,
         "_download_to_document",
         lambda *_a, **_kw: (_ for _ in ()).throw(ArtifactValidationError("empty")),
     )
-    with pytest.raises(ArtifactValidationError) as exc_info:
-        downloads._handle_direct_or_page_download(
-            _DirectPage(), object(), "เอกสารประกวดราคา"
-        )
-    assert exc_info.value.reason == "empty"
+    direct_page = _DirectPage()
+    direct_result = downloads._handle_direct_or_page_download(
+        direct_page, object(), "เอกสารประกวดราคา"
+    )
+    assert direct_result == []
+    assert getattr(direct_result, "outcome_status", None) == "invalid"
+    assert getattr(direct_result, "outcome_reason", None) == "attempts_exhausted"
 
     # 3. Mixed 2-link detail-page fallback (1 valid, 1 failed) produces incomplete DocumentCollectionResult
     monkeypatch.setattr(
@@ -702,10 +723,23 @@ def test_non_native_download_paths_preserve_validation_errors_child_failures_and
         def __init__(self) -> None:
             self.url = "https://process3.gprocurement.go.th/subpage"
             self.context = _FakeContext()
+            self._listeners: dict[str, list[object]] = {}
             self._rows = [
                 _FakeRow("เอกสารประกวดราคา 1", "btn-row-1"),
                 _FakeRow("เอกสารประกวดราคา 2", "btn-row-2"),
             ]
+
+        def on(self, event: str, handler) -> None:
+            self._listeners.setdefault(event, []).append(handler)
+
+        def remove_listener(self, event: str, handler) -> None:
+            handlers = self._listeners.get(event) or []
+            if handler in handlers:
+                handlers.remove(handler)
+
+        def emit(self, event: str, payload: object) -> None:
+            for handler in list(self._listeners.get(event) or []):
+                handler(payload)
 
         def wait_for_selector(self, *_a, **_kw):
             return None
@@ -713,8 +747,10 @@ def test_non_native_download_paths_preserve_validation_errors_child_failures_and
         def query_selector_all(self, selector: str):
             return self._rows if "tr" in selector else []
 
-        def evaluate(self, _script: str, btn: object):
-            if btn == "btn-row-2":
+        def evaluate(self, _script: str, btn: object = None):
+            if btn == "btn-row-1":
+                self.emit("download", _FakeImmediateDownload())
+            elif btn == "btn-row-2":
                 self.url = "https://process3.gprocurement.go.th/error-content-page"
             return None
 
@@ -722,22 +758,10 @@ def test_non_native_download_paths_preserve_validation_errors_child_failures_and
     monkeypatch.setattr(downloads, "_find_modal_with_downloads", lambda _p: None)
     monkeypatch.setattr(downloads, "_click_back_or_exit", lambda _p: None)
     monkeypatch.setattr(downloads, "_looks_like_modal_open_action", lambda _m: False)
-
-    def _fake_nested_click(page, click_fn, *, file_label, **_kw):
-        click_fn()
-        if file_label.endswith("1"):
-            return _FakeImmediateDownload()
-        return None
-
-    monkeypatch.setattr(
-        downloads,
-        "_click_and_capture_immediate_download_or_missing_modal",
-        _fake_nested_click,
-    )
     monkeypatch.setattr(
         downloads,
         "_download_to_document",
-        lambda _dl, source_label="", file_name="doc.pdf", document_context=None: {
+        lambda _dl, source_label="", file_name="doc.pdf", document_context=None, **_kw: {
             "file_name": file_name,
             "file_bytes": pdf_bytes,
             "source_label": source_label,
@@ -748,9 +772,10 @@ def test_non_native_download_paths_preserve_validation_errors_child_failures_and
         subpage, include_label=lambda _label: True, source_doc_label="เอกสารประกวดราคา"
     )
     assert len(subpage_result) == 1
-    assert getattr(subpage_result, "child_failures", None) == [
-        ("failed", "content_page_empty")
-    ]
+    child_failures = getattr(subpage_result, "child_failures", None)
+    assert child_failures is not None and len(child_failures) == 1
+    assert child_failures[0][0] == "failed"
+    assert child_failures[0][1] == "attempts_exhausted"
 
 
 def test_backfill_candidates_include_projects_with_only_quarantined_or_unverified_tor(
@@ -1039,15 +1064,43 @@ def test_r3_modal_validation_isolation_and_headerless_filename_suffix_preservati
         def query_selector(self, _selector: str):
             return None
 
+    class _ModalDownload:
+        def __init__(self, filename: str, payload: bytes) -> None:
+            self.suggested_filename = filename
+            self.url = f"https://process3.gprocurement.go.th/download/{filename}"
+            self._payload = payload
+
+        def failure(self) -> None:
+            return None
+
+        def path(self) -> None:
+            return None
+
+        def save_as(self, dest: str) -> None:
+            Path(dest).write_bytes(self._payload)
+
     class _ModalViewPage:
         url = "https://process3.gprocurement.go.th/subpage"
-        context = _FakeContext()
 
         def __init__(self) -> None:
+            self.context = _FakeContext()
+            self._listeners: dict[str, list[object]] = {}
             self._rows = [
                 _FakeRow("ชุดเอกสาร 1", "modal-btn-1"),
                 _FakeRow("ชุดเอกสาร 2", "modal-btn-2"),
             ]
+
+        def on(self, event: str, handler) -> None:
+            self._listeners.setdefault(event, []).append(handler)
+
+        def remove_listener(self, event: str, handler) -> None:
+            handlers = self._listeners.get(event) or []
+            if handler in handlers:
+                handlers.remove(handler)
+
+        def emit(self, event: str, payload: object) -> None:
+            for handler in list(self._listeners.get(event) or []):
+                handler(payload)
 
         def wait_for_selector(self, *_a, **_kw):
             return None
@@ -1055,26 +1108,20 @@ def test_r3_modal_validation_isolation_and_headerless_filename_suffix_preservati
         def query_selector_all(self, selector: str):
             return self._rows if "tr" in selector else []
 
+        def evaluate(self, _script: str, button: object = None):
+            if button == "modal-btn-1":
+                self.emit("download", _ModalDownload("valid-modal.pdf", pdf_bytes))
+            elif button == "modal-btn-2":
+                self.emit("download", _ModalDownload("broken-modal.pdf", b"not-a-pdf"))
+            return None
+
     pdf_bytes = valid_pdf("modal-sibling-ok")
     monkeypatch.setattr(downloads, "_find_modal_with_downloads", lambda _p: None)
     monkeypatch.setattr(downloads, "_click_back_or_exit", lambda _p: None)
+    monkeypatch.setattr(downloads, "_sleep", lambda _s: None)
     monkeypatch.setattr(
-        downloads, "_extract_click_metadata", lambda _b: {"modal": True}
+        downloads, "_extract_click_metadata", lambda _b: {"dataToggle": "modal"}
     )
-    monkeypatch.setattr(downloads, "_looks_like_modal_open_action", lambda _m: True)
-
-    def _fake_modal_action(_page, button, *, file_label, **_kw):
-        if button == "modal-btn-1":
-            return [
-                {
-                    "file_name": "valid-modal.pdf",
-                    "file_bytes": pdf_bytes,
-                    "source_label": file_label,
-                }
-            ]
-        raise ArtifactValidationError("malformed_pdf")
-
-    monkeypatch.setattr(downloads, "_handle_modal_download_action", _fake_modal_action)
     modal_result = downloads._download_documents_from_current_view(
         _ModalViewPage(),
         include_label=lambda _label: True,
@@ -1082,9 +1129,10 @@ def test_r3_modal_validation_isolation_and_headerless_filename_suffix_preservati
     )
     assert len(modal_result) == 1
     assert modal_result[0]["file_name"] == "valid-modal.pdf"
-    assert getattr(modal_result, "child_failures", None) == [
-        ("invalid", "malformed_pdf")
-    ]
+    modal_failures = getattr(modal_result, "child_failures", None)
+    assert modal_failures is not None and len(modal_failures) == 1
+    assert modal_failures[0][0] == "invalid"
+    assert modal_failures[0][1] == "attempts_exhausted"
 
     # 2. R2-H3 + Tier 1 R2-L2: Preserve declared suffixes on headerless responses across
     #    _save_via_request, _document_from_browser_fetch, and _save_blob_url_from_page,
