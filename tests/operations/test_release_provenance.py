@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -26,10 +27,115 @@ def _compose(path: Path) -> dict[str, object]:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
+def _workflow_triggers(workflow: dict[object, object]) -> dict[str, object]:
+    """Return workflow triggers safely even when PyYAML parses `on:` as True."""
+
+    raw = workflow.get("on") if "on" in workflow else workflow.get(True)
+    if isinstance(raw, dict):
+        return {str(key): value for key, value in raw.items()}
+    if isinstance(raw, str):
+        return {raw: None}
+    if isinstance(raw, list):
+        return {str(item): None for item in raw}
+    return {}
+
+
+def assert_publish_workflow_quarantined(workflow: dict[object, object]) -> None:
+    """Assert publish-images.yml is strictly quarantined pending PR-4C-2."""
+
+    triggers = _workflow_triggers(workflow)
+    assert set(triggers.keys()) == {"workflow_dispatch"}, (
+        f"publish-images.yml must only allow workflow_dispatch, got {sorted(triggers)}"
+    )
+    assert workflow.get("permissions") == {"contents": "read"}, (
+        f"publish-images.yml permissions must be read-only, got {workflow.get('permissions')!r}"
+    )
+
+    jobs = workflow.get("jobs")
+    assert isinstance(jobs, dict) and jobs, (
+        "publish-images.yml must define a quarantine job"
+    )
+    serialized = yaml.safe_dump(workflow, sort_keys=True)
+    forbidden_tokens = (
+        "actions/checkout",
+        "docker/login-action",
+        "docker/build-push-action",
+        "docker build",
+        "docker push",
+        ":latest",
+        "packages: write",
+    )
+    for token in forbidden_tokens:
+        assert token not in serialized, (
+            f"quarantined publish-images.yml must not contain {token!r}"
+        )
+
+    for job_name, job in jobs.items():
+        assert isinstance(job, dict)
+        assert "uses" not in job, (
+            f"quarantined job {job_name!r} must not call reusable workflows: {job.get('uses')!r}"
+        )
+        assert not job.get("continue-on-error", False), (
+            f"quarantined job {job_name!r} must not set continue-on-error"
+        )
+        assert "if" not in job, (
+            f"quarantined job {job_name!r} must not be conditional: {job.get('if')!r}"
+        )
+        job_perms = job.get("permissions")
+        assert job_perms is None or job_perms == {"contents": "read"}, (
+            f"quarantined job {job_name!r} must not elevate permissions: {job_perms!r}"
+        )
+        steps = job.get("steps")
+        assert isinstance(steps, list) and steps, (
+            f"quarantined job {job_name!r} must define fail-closed steps"
+        )
+        has_unconditional_exit = False
+        for step in steps:
+            assert isinstance(step, dict)
+            assert "uses" not in step, (
+                f"quarantined job {job_name!r} must not execute external actions: {step.get('uses')!r}"
+            )
+            assert not step.get("continue-on-error", False), (
+                f"quarantined job {job_name!r} step must not set continue-on-error"
+            )
+            assert "if" not in step, (
+                f"quarantined job {job_name!r} step must not be conditional: {step.get('if')!r}"
+            )
+            run_script = step.get("run")
+            if isinstance(run_script, str):
+                executable_lines = [
+                    line.strip()
+                    for line in run_script.splitlines()
+                    if line.strip() and not line.strip().startswith("#")
+                ]
+
+                def _is_safe_diagnostic_echo(line: str) -> bool:
+                    return (
+                        re.fullmatch(
+                            r'echo\s+"[^"\\`$]*"(?:\s+>&2)?',
+                            line,
+                        )
+                        is not None
+                    )
+
+                if (
+                    executable_lines
+                    and executable_lines[-1] == "exit 1"
+                    and all(
+                        _is_safe_diagnostic_echo(line) for line in executable_lines[:-1]
+                    )
+                ):
+                    has_unconditional_exit = True
+        assert has_unconditional_exit, (
+            f"quarantined job {job_name!r} must fail closed with an unconditional standalone exit 1 step"
+        )
+
+
 @pytest.mark.parametrize(
-    "dockerfile_name", ["apps/api/Dockerfile", "apps/worker/Dockerfile"]
+    "dockerfile_name",
+    ["apps/api/Dockerfile", "apps/worker/Dockerfile", "apps/web/Dockerfile"],
 )
-def test_python_runtime_images_embed_release_revision(dockerfile_name: str) -> None:
+def test_runtime_images_embed_release_revision(dockerfile_name: str) -> None:
     dockerfile = (REPO_ROOT / dockerfile_name).read_text(encoding="utf-8")
 
     runtime = dockerfile.split(" AS runtime", maxsplit=1)[1]
@@ -67,6 +173,8 @@ def test_compose_builds_every_python_image_with_release_sha() -> None:
         assert "EGP_RELEASE_SHA" not in production[service_name].get("environment", {})
         assert "EGP_RELEASE_SHA" not in localdev[service_name].get("environment", {})
 
+    assert localdev["web"]["build"]["args"]["EGP_RELEASE_SHA"] == "localdev"
+
 
 def test_pg_tunnel_overlay_header_uses_governed_release_wrapper() -> None:
     header = (
@@ -81,26 +189,64 @@ def test_pg_tunnel_overlay_header_uses_governed_release_wrapper() -> None:
     assert "-f docker-compose" not in header
 
 
-def test_ci_and_publish_workflows_stamp_exact_commit_sha() -> None:
+def test_ci_builds_once_stamps_exact_commit_sha_and_quarantines_direct_publish() -> (
+    None
+):
     ci = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
-    steps = {step.get("name"): step for step in ci["jobs"]["build"]["steps"]}
-    for step_name in ("Validate API Docker image", "Validate Worker Docker image"):
-        assert "--build-arg EGP_RELEASE_SHA=${GITHUB_SHA}" in steps[step_name]["run"]
+    build_job = ci["jobs"]["build"]
+    steps = {step.get("name"): step for step in build_job["steps"]}
+
+    for step_name, archive_name, tag in (
+        ("Validate API Docker image", "egp-api.oci.tar", "egp-api:ci"),
+        ("Validate Worker Docker image", "egp-worker.oci.tar", "egp-worker:ci"),
+        ("Validate Frontend Docker image", "egp-web.oci.tar", "egp-web:ci"),
+    ):
+        run_text = steps[step_name]["run"]
+        assert "--build-arg EGP_RELEASE_SHA=${GITHUB_SHA}" in run_text
+        assert "docker buildx build" in run_text
+        assert "--platform linux/amd64" in run_text
+        assert "--provenance=false" in run_text
+        assert "--sbom=false" in run_text
+        assert f"type=oci,dest=dist/release-candidates/{archive_name}" in run_text
+        assert (
+            f"skopeo copy oci-archive:dist/release-candidates/{archive_name} "
+            f"docker-daemon:{tag}"
+        ) in run_text
+
     assert steps["Smoke runtime images"]["env"]["EGP_EXPECTED_RELEASE_SHA"] == (
         "${{ github.sha }}"
     )
+    assert (
+        "capture_completion_reconcile --help"
+        in (steps["Probe capture-completion reconciler CLI"]["run"])
+    )
+    smoke_web = steps["Smoke Frontend Docker image"]
+    assert smoke_web["env"]["EGP_EXPECTED_RELEASE_SHA"] == "${{ github.sha }}"
+    assert smoke_web["run"] == "./scripts/smoke_web_image.sh egp-web:ci"
+
+    web_build_run = steps["Validate Frontend Docker image"]["run"]
+    assert '"NEXT_PUBLIC_EGP_API_BASE_URL=${WEB_API_BASE_URL}"' in web_build_run
+    assert '"NEXT_PUBLIC_SITE_URL=${WEB_SITE_URL}"' in web_build_run
+
+    manifest_step = steps["Generate release manifest"]["run"]
+    assert "skopeo inspect --raw docker-daemon:egp-api:ci" in manifest_step
+    assert "skopeo inspect --raw docker-daemon:egp-worker:ci" in manifest_step
+    assert "skopeo inspect --raw docker-daemon:egp-web:ci" in manifest_step
+    assert "python3 -m scripts.release_manifest generate" in manifest_step
+    assert "--expected-api-image-id" in manifest_step
+    assert "--expected-worker-image-id" in manifest_step
+    assert "--expected-web-image-id" in manifest_step
+
+    upload_step = steps["Upload release candidate bundle"]
+    assert upload_step["uses"] == "actions/upload-artifact@v4"
+    assert upload_step["with"]["name"] == "release-candidates-${{ github.sha }}"
+    assert upload_step["with"]["if-no-files-found"] == "error"
+    assert upload_step["with"]["overwrite"] is False
 
     publish = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/publish-images.yml").read_text()
     )
-    publish_steps = {
-        step.get("name"): step for step in publish["jobs"]["publish"]["steps"]
-    }
-    for step_name in ("Build and push API image", "Build and push Worker image"):
-        assert (
-            "EGP_RELEASE_SHA=${{ github.sha }}"
-            in publish_steps[step_name]["with"]["build-args"]
-        )
+    assert_publish_workflow_quarantined(publish)
 
 
 def test_runtime_image_smoke_rejects_release_mismatch() -> None:
