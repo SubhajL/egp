@@ -454,6 +454,7 @@ def test_auth_forgot_password_remains_generic_202_when_smtp_tls_fails(
             jwt_secret="test-jwt-secret-minimum-32-bytes-ok",
             jwt_issuer="https://issuer.test",
             jwt_audience="egp-api-test",
+            web_allowed_origins=["http://localhost:3000"],
             smtp_config=SmtpConfig(
                 host="localhost",
                 port=server.port,
@@ -463,7 +464,6 @@ def test_auth_forgot_password_remains_generic_202_when_smtp_tls_fails(
                 use_tls=True,
             ),
         )
-        client = TestClient(app)
         tenant_id = "11111111-1111-1111-1111-111111111111"
         now = datetime.now(UTC).isoformat()
         from egp_db.repositories.auth_repo import hash_password
@@ -525,33 +525,57 @@ def test_auth_forgot_password_remains_generic_202_when_smtp_tls_fails(
                 },
             )
 
-        resp = client.post(
-            "/v1/auth/password/forgot",
-            json={"tenant_slug": "acme-tls", "email": "existing@example.com"},
-        )
-        assert resp.status_code == 202
-        assert resp.json() == {"status": "accepted"}
+        with TestClient(app, headers={"Origin": "http://localhost:3000"}) as client:
+            resp = client.post(
+                "/v1/auth/password/forgot",
+                json={"tenant_slug": "acme-tls", "email": "existing@example.com"},
+            )
+            assert resp.status_code == 202
+            assert resp.json() == {"status": "accepted"}
+            assert server.connection_count == 1
+            assert server.events.count("STARTTLS_CMD") == 1
 
-        login = client.post(
-            "/v1/auth/login",
-            json={
-                "tenant_slug": "acme-tls",
-                "email": "existing@example.com",
-                "password": "StrongPassword123!",
-            },
-        )
-        assert login.status_code == 200
-        verify_resp = client.post("/v1/auth/email/verification/send")
-        assert verify_resp.status_code == 503
-        for forbidden in ("existing@example.com", "localhost", "SSL", "CERTIFICATE"):
-            assert forbidden not in verify_resp.text
+            login = client.post(
+                "/v1/auth/login",
+                json={
+                    "tenant_slug": "acme-tls",
+                    "email": "existing@example.com",
+                    "password": "StrongPassword123!",
+                },
+            )
+            assert login.status_code == 200
+            assert server.connection_count == 1
+            assert server.events.count("STARTTLS_CMD") == 1
 
-        invite_resp = client.post(
-            "/v1/admin/users/33333333-3333-3333-3333-333333333333/invite"
-        )
-        assert invite_resp.status_code == 503
-        for forbidden in ("invitee@example.com", "localhost", "SSL", "CERTIFICATE"):
-            assert forbidden not in invite_resp.text
+            verify_resp = client.post("/v1/auth/email/verification/send")
+            assert verify_resp.status_code == 503
+            assert verify_resp.json() == {
+                "detail": "email delivery is not configured",
+                "code": "email_delivery_not_configured",
+            }
+            assert server.connection_count == 2
+            assert server.events.count("STARTTLS_CMD") == 2
+            for forbidden in (
+                "existing@example.com",
+                "localhost",
+                "SSL",
+                "CERTIFICATE",
+            ):
+                assert forbidden not in verify_resp.text
+
+            invite_resp = client.post(
+                "/v1/admin/users/33333333-3333-3333-3333-333333333333/invite"
+            )
+            assert invite_resp.status_code == 503
+            assert invite_resp.json() == {"detail": "email delivery is not configured"}
+            assert server.connection_count == 3
+            assert server.events.count("STARTTLS_CMD") == 3
+            for forbidden in ("invitee@example.com", "localhost", "SSL", "CERTIFICATE"):
+                assert forbidden not in invite_resp.text
+
+        assert server.plaintext_auth_seen is False
+        assert server.plaintext_mail_seen is False
+        assert server.received_messages == []
 
 
 def test_trusted_ca_wrong_hostname_cert_rejected_before_auth_or_data(
