@@ -410,38 +410,46 @@ function buildUpgradeWithQrResponse() {
   };
 }
 
-type BillingRecordsFixture = ReturnType<typeof buildBillingRecordsResponse>;
+type BillingRecordEntry =
+  | ReturnType<typeof buildBillingRecordsResponse>["records"][number]
+  | ReturnType<typeof buildUpgradeResponse>
+  | ReturnType<typeof buildUpgradeWithQrResponse>;
+
+type BillingRecordsFixture = Omit<ReturnType<typeof buildBillingRecordsResponse>, "records"> & {
+  records: BillingRecordEntry[];
+};
+
+function buildExpiredPromptPayRecordDetail() {
+  const upgrade = buildUpgradeWithQrResponse();
+  return {
+    ...upgrade,
+    record: {
+      ...upgrade.record,
+      id: "record-expired-1",
+      record_number: "EXPIRED-QR-1",
+      status: "awaiting_payment",
+      outstanding_balance: "1500.00",
+    },
+    payment_requests: [
+      {
+        ...upgrade.payment_requests[0],
+        id: "request-expired-1",
+        billing_record_id: "record-expired-1",
+        provider: "promptpay_manual",
+        provider_reference: "expired-promptpay-ref",
+        payment_url: "https://payments.example/expired-qr",
+        qr_payload: "EXPIRED-PROMPTPAY-PAYLOAD",
+        expires_at: "2000-01-01T00:00:00Z",
+      },
+    ],
+  };
+}
 
 function buildExpiredPromptPayBillingRecordsResponse(): BillingRecordsFixture {
   const base = buildBillingRecordsResponse();
-  const upgrade = buildUpgradeWithQrResponse();
   return {
     ...base,
-    records: [
-      {
-        ...upgrade,
-        record: {
-          ...upgrade.record,
-          id: "record-expired-1",
-          record_number: "EXPIRED-QR-1",
-          status: "awaiting_payment",
-          outstanding_balance: "1500.00",
-        },
-        payment_requests: [
-          {
-            ...upgrade.payment_requests[0],
-            id: "request-expired-1",
-            billing_record_id: "record-expired-1",
-            provider: "promptpay_manual",
-            provider_reference: "expired-promptpay-ref",
-            payment_url: "https://payments.example/expired-qr",
-            qr_payload: "EXPIRED-PROMPTPAY-PAYLOAD",
-            expires_at: "2000-01-01T00:00:00Z",
-          },
-        ],
-      },
-      ...base.records,
-    ],
+    records: [buildExpiredPromptPayRecordDetail(), ...base.records],
     total: 2,
     summary: {
       open_records: 1,
@@ -453,8 +461,7 @@ function buildExpiredPromptPayBillingRecordsResponse(): BillingRecordsFixture {
 }
 
 function buildFreshPromptPayRecordDetail() {
-  const fixture = buildExpiredPromptPayBillingRecordsResponse();
-  const detail = fixture.records[0];
+  const detail = buildExpiredPromptPayRecordDetail();
   return {
     ...detail,
     payment_requests: [
@@ -486,7 +493,8 @@ async function mockBillingApp(
     initialBillingRecords?: BillingRecordsFixture;
   } = {},
 ) {
-  let latestBillingRecords = options.initialBillingRecords ??
+  let latestBillingRecords: BillingRecordsFixture =
+    options.initialBillingRecords ??
     (planCode === "one_time_search_pack"
       ? buildOneTimeBillingRecordsResponse()
       : planCode === "monthly_membership"

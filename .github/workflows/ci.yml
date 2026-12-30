@@ -17,6 +17,7 @@ env:
   PYTHON_VERSION: '3.12'
   UV_VERSION: '0.11.32'
   NODE_VERSION: '22'
+  POSTGRES_MAJOR_VERSION: '15'
   DATABASE_URL: 'postgresql://egp:egp_dev@localhost:5432/egp_test'
 
 jobs:
@@ -41,11 +42,17 @@ jobs:
       - name: Sync frozen Python workspace
         run: uv sync --frozen --all-packages --all-extras
 
+      - name: Verify Python 3.12 toolchain
+        run: uv run --frozen python -c "import sys; assert sys.version_info[:2] == (3, 12), sys.version"
+
       - name: Run ruff check
         run: uv run --frozen ruff check apps/ packages/ tests/ scripts/
 
       - name: Run ruff format check
         run: uv run --frozen ruff format --check apps/ packages/ tests/ scripts/
+
+      - name: Verify Python bytecode compilation
+        run: uv run --frozen python -m compileall -q apps packages scripts
 
   lint-frontend:
     name: Frontend Lint & Typecheck
@@ -60,6 +67,9 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
+
+      - name: Verify Node 22 toolchain
+        run: node -e "const major = Number(process.versions.node.split('.')[0]); if (major !== 22) { console.error(process.versions.node); process.exit(1); }"
 
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
@@ -83,6 +93,10 @@ jobs:
       - name: Run TypeScript type check
         working-directory: apps/web
         run: npm run typecheck
+
+      - name: Run frontend test TypeScript type check
+        working-directory: apps/web
+        run: npx tsc -p tsconfig.tests.json --noEmit
 
       - name: Run frontend unit tests
         working-directory: apps/web
@@ -125,6 +139,11 @@ jobs:
       - name: Sync frozen Python workspace
         run: uv sync --frozen --all-packages --all-extras
 
+      - name: Verify Python 3.12 and PostgreSQL 15 server
+        run: |
+          uv run --frozen python -c "import sys; assert sys.version_info[:2] == (3, 12), sys.version"
+          uv run --frozen python -c "import os; from egp_db.dev_postgres import verify_postgres_server_major; verify_postgres_server_major(os.environ['DATABASE_URL'], required_major=15)"
+
       - name: Verify migration manifest
         run: uv run --frozen python scripts/check_migration_manifest.py --check
 
@@ -133,6 +152,9 @@ jobs:
           uv run --frozen python -m egp_db.migration_runner
           --database-url "$DATABASE_URL"
           --migrations-dir packages/db/src/migrations
+
+      - name: Run read-only tenant integrity audit
+        run: uv run --frozen python -m egp_db.tenant_integrity_audit
 
       - name: Run PostgreSQL API contracts
         env:
@@ -187,6 +209,26 @@ jobs:
       - name: Sync frozen Python workspace
         run: uv sync --frozen --all-packages --all-extras
 
+      - name: Provision native PostgreSQL 15 binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg postgresql-common
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update
+          printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
+          sudo chmod +x /usr/sbin/policy-rc.d
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-15 postgresql-client-15
+          sudo rm -f /usr/sbin/policy-rc.d
+          echo "/usr/lib/postgresql/15/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Python 3.12 and PostgreSQL 15 toolchain
+        run: |
+          uv run --frozen python -c "import sys; assert sys.version_info[:2] == (3, 12), sys.version"
+          uv run --frozen python -c "import os; from egp_db.dev_postgres import resolve_postgres_binaries, verify_postgres_server_major; resolve_postgres_binaries(required_major=15, include_backup=True); verify_postgres_server_major(os.environ['DATABASE_URL'], required_major=15)"
+
       - name: Apply exact migration set
         run: >-
           uv run --frozen python -m egp_db.migration_runner
@@ -194,7 +236,9 @@ jobs:
           --migrations-dir packages/db/src/migrations
 
       - name: Run Python tests
-        run: uv run --frozen python -m pytest tests/ apps/ packages/ -v --tb=short
+        env:
+          EGP_REQUIRE_POSTGRES_TESTS: '1'
+        run: uv run --frozen python -m pytest test_egp_crawler.py tests/ apps/ packages/ -v --tb=short
 
       - name: Audit Python dependencies
         run: |
@@ -217,6 +261,9 @@ jobs:
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
 
+      - name: Verify Node 22 toolchain
+        run: node -e "const major = Number(process.versions.node.split('.')[0]); if (major !== 22) { console.error(process.versions.node); process.exit(1); }"
+
       - name: Install frontend dependencies
         working-directory: apps/web
         run: npm ci
@@ -234,7 +281,7 @@ jobs:
   critical-playwright:
     name: Critical Playwright Smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@v4
@@ -245,6 +292,9 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
+
+      - name: Verify Node 22 toolchain
+        run: node -e "const major = Number(process.versions.node.split('.')[0]); if (major !== 22) { console.error(process.versions.node); process.exit(1); }"
 
       - name: Install frontend dependencies
         working-directory: apps/web
@@ -257,6 +307,10 @@ jobs:
       - name: Run critical Playwright smoke
         working-directory: apps/web
         run: npm run test:e2e:critical
+
+      - name: Run full mocked Playwright suite
+        working-directory: apps/web
+        run: npm run test:e2e
 
   build:
     name: Build Docker Images

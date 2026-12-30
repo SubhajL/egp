@@ -19,7 +19,11 @@ from sqlalchemy import event
 from egp_api.services.discovery_dispatch import DiscoveryDispatchProcessor
 from egp_api.services.discovery_worker_dispatcher import SubprocessDiscoveryDispatcher
 from egp_api.services.run_service import RunService
-from egp_db.dev_postgres import TempPostgresCluster, postgres_binaries_available
+from egp_db.dev_postgres import (
+    TempPostgresCluster,
+    postgres_binaries_available,
+    resolve_ci_postgres_contract_url,
+)
 from egp_db.migration_runner import apply_migrations
 from egp_db.repositories.candidate_attempt_repo import SqlCandidateAttemptRepository
 from egp_db.repositories.discovery_job_repo import (
@@ -58,8 +62,8 @@ def database_url(postgres_cluster: TempPostgresCluster) -> Iterator[str]:
 
 @pytest.fixture
 def ci_database_url() -> str:
-    url = os.environ.get("DATABASE_URL")
-    if os.environ.get("EGP_CI_POSTGRES_CONTRACT") != "1" or not url:
+    url = resolve_ci_postgres_contract_url()
+    if url is None:
         pytest.skip("required CI PostgreSQL contract not enabled")
     return url
 

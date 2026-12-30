@@ -36,21 +36,43 @@ def test_pg_backup_sh_help_exits_zero_and_mentions_env_vars(repo_root: Path) -> 
 def test_pg_backup_sh_fails_friendly_when_pg_dump_missing(
     repo_root: Path, tmp_path: Path
 ) -> None:
-    # Sanitized PATH that does not contain pg_dump (no system bin dirs)
-    safe_path = "/usr/bin:/bin"
+    # Controlled PATH directory containing only basic shell utils, never pg_dump
+    controlled_bin = tmp_path / "controlled-bin"
+    controlled_bin.mkdir()
+    for tool in (
+        "bash",
+        "dirname",
+        "pwd",
+        "gzip",
+        "df",
+        "awk",
+        "mkdir",
+        "rm",
+        "cat",
+        "date",
+        "mktemp",
+    ):
+        resolved = subprocess.run(
+            ["which", tool], capture_output=True, text=True, check=False
+        ).stdout.strip()
+        if resolved:
+            (controlled_bin / tool).symlink_to(resolved)
+
     completed = subprocess.run(
         ["bash", str(repo_root / "scripts" / "pg_backup.sh")],
         capture_output=True,
         text=True,
         env={
-            "PATH": safe_path,
+            "PATH": str(controlled_bin),
             "DATABASE_URL": "postgresql://x/y",
             "EGP_BACKUP_TARGET": "local-fs",
             "EGP_BACKUP_LOCAL_CACHE_DIR": str(tmp_path),
         },
     )
-    assert completed.returncode != 0
-    assert "pg_dump" in (completed.stdout + completed.stderr)
+    assert completed.returncode == 127
+    assert "required binary 'pg_dump' not found on PATH" in (
+        completed.stdout + completed.stderr
+    )
 
 
 def test_pg_restore_sh_help_exits_zero(repo_root: Path) -> None:

@@ -53,6 +53,9 @@ const SESSION: CurrentSessionResponse = {
     created_at: "2026-05-16T00:00:00Z",
     updated_at: "2026-05-16T00:00:00Z",
   },
+  effective_plan_code: "monthly_membership",
+  effective_plan_label: "Monthly Membership",
+  effective_subscription_status: "active",
   requires_billing_update: false,
 };
 

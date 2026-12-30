@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable, Iterator, Mapping
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
+import threading
+import time
+from typing import Any, Literal
+from urllib.parse import quote
+from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from psycopg import connect
+from psycopg import Connection, connect, sql
 
 from egp_api.main import create_app
 from egp_db.migration_runner import apply_migrations
@@ -32,19 +41,348 @@ DEFAULT_LOCAL_DEV_POSTGRES_DATABASE = "egp"
 LOCAL_PHASE1_SMOKE_PAYMENT_CALLBACK_SECRET = (
     "local-phase1-postgres-smoke-callback-secret"
 )
+REQUIRED_POSTGRES_MAJOR_VERSION = 15
+POSTGRES_CORE_BINARIES: tuple[str, ...] = ("initdb", "pg_ctl", "psql", "postgres")
+POSTGRES_BACKUP_BINARIES: tuple[str, ...] = ("pg_dump", "pg_restore")
+DEFAULT_SOCKET_PORT = 5432
+DEFAULT_TCP_BIND_ATTEMPTS = 5
+DEFAULT_STARTUP_TIMEOUT_SECONDS = 15.0
+
+_PG_VERSION_RE = re.compile(r"\(PostgreSQL\)\s+(\d+)(?:\.\d+)?")
+_BIND_CONFLICT_PATTERNS: tuple[str, ...] = (
+    "address already in use",
+    "could not bind ipv4 address",
+    "could not bind ipv6 address",
+    "could not create any tcp/ip sockets",
+    "is another postmaster already running",
+)
+_HOSTILE_PG_ENV_VARS: tuple[str, ...] = (
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGUSER",
+    "PGDATABASE",
+    "PGDATA",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "PGSERVICE",
+    "PGSERVICEFILE",
+    "PGOPTIONS",
+    "PGSSLMODE",
+)
 
 
-def _find_binary(name: str) -> Path | None:
+class PostgresTargetError(RuntimeError):
+    """Base error for unavailable, mismatched, or isolated PostgreSQL test targets."""
+
+
+class PostgresBinaryUnavailableError(PostgresTargetError):
+    """Raised when required PostgreSQL binaries are missing or not executable."""
+
+
+class PostgresVersionMismatchError(PostgresTargetError):
+    """Raised when a PostgreSQL binary or server does not match the required major version."""
+
+
+class PostgresStartupIsolationError(PostgresTargetError):
+    """Raised when a disposable cluster fails bind isolation, identity verification, or startup."""
+
+
+_ENV_GUARD_LOCK = threading.Lock()
+_LIBPQ_SERVICE_ENV_VARS: tuple[str, ...] = ("PGSERVICE", "PGSERVICEFILE")
+
+
+@contextlib.contextmanager
+def _without_pgservice_env() -> Iterator[None]:
+    """Temporarily mask PGSERVICE/PGSERVICEFILE around libpq connect calls when set."""
+    if not any(name in os.environ for name in _LIBPQ_SERVICE_ENV_VARS):
+        yield
+        return
+    with _ENV_GUARD_LOCK:
+        saved = {
+            name: os.environ.pop(name)
+            for name in _LIBPQ_SERVICE_ENV_VARS
+            if name in os.environ
+        }
+        try:
+            yield
+        finally:
+            os.environ.update(saved)
+
+
+def _sanitized_pg_env(
+    extra: Mapping[str, str] | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    source = os.environ if base_env is None else base_env
+    cleaned = {k: v for k, v in source.items() if k not in _HOSTILE_PG_ENV_VARS}
+    if extra:
+        cleaned.update(extra)
+    return cleaned
+
+
+def _psycopg_url(database_url: str) -> str:
+    if database_url.startswith("postgresql+psycopg://"):
+        return database_url.replace("postgresql+psycopg://", "postgresql://", 1)
+    return database_url
+
+
+def _parse_postgres_major_version(version_output: str) -> int | None:
+    match = _PG_VERSION_RE.search(version_output)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def _find_binary(name: str, *, bin_dir: Path | None = None) -> Path | None:
+    explicit_dir = bin_dir
+    if explicit_dir is None:
+        env_bin_dir = os.environ.get("EGP_POSTGRES_BIN_DIR", "").strip()
+        if env_bin_dir:
+            explicit_dir = Path(env_bin_dir)
+    if explicit_dir is not None:
+        candidate = explicit_dir / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+        return None
     resolved = shutil.which(name)
     return Path(resolved) if resolved is not None else None
 
 
-def postgres_binaries_available() -> bool:
-    return all(_find_binary(name) is not None for name in ("initdb", "pg_ctl", "psql"))
+def probe_postgres_binary_major(
+    binary_path: Path,
+    *,
+    timeout_seconds: float = 10.0,
+) -> int:
+    """Return the PostgreSQL major version reported by ``binary_path --version``."""
+    candidate = Path(binary_path)
+    if not candidate.is_file() or not os.access(candidate, os.X_OK):
+        raise PostgresBinaryUnavailableError(
+            f"PostgreSQL binary is missing or not executable: {candidate}"
+        )
+    try:
+        completed = subprocess.run(
+            [str(candidate), "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            env=_sanitized_pg_env(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise PostgresBinaryUnavailableError(
+            f"Timed out probing PostgreSQL binary version: {candidate}"
+        ) from exc
+    except OSError as exc:
+        raise PostgresBinaryUnavailableError(
+            f"Failed to execute PostgreSQL binary {candidate}: {exc}"
+        ) from exc
+    output = f"{completed.stdout}\n{completed.stderr}".strip()
+    if completed.returncode != 0:
+        raise PostgresBinaryUnavailableError(
+            f"PostgreSQL binary {candidate} exited {completed.returncode} on --version: {output}"
+        )
+    major = _parse_postgres_major_version(output)
+    if major is None:
+        raise PostgresVersionMismatchError(
+            f"Unable to parse PostgreSQL major version from {candidate} --version: {output!r}"
+        )
+    return major
 
 
-def postgres_backup_binaries_available() -> bool:
-    return all(_find_binary(name) is not None for name in ("pg_dump", "pg_restore"))
+def resolve_postgres_binaries(
+    *,
+    required_major: int = REQUIRED_POSTGRES_MAJOR_VERSION,
+    include_backup: bool = False,
+    bin_dir: Path | None = None,
+) -> dict[str, Path]:
+    """Resolve and version-verify a coherent PostgreSQL binary set."""
+    required_names = (
+        (*POSTGRES_CORE_BINARIES, *POSTGRES_BACKUP_BINARIES)
+        if include_backup
+        else POSTGRES_CORE_BINARIES
+    )
+    resolved: dict[str, Path] = {}
+    missing: list[str] = []
+    for name in required_names:
+        found = _find_binary(name, bin_dir=bin_dir)
+        if found is None:
+            missing.append(name)
+        else:
+            resolved[name] = found
+    if missing:
+        hint = (
+            f" in EGP_POSTGRES_BIN_DIR={bin_dir or os.environ.get('EGP_POSTGRES_BIN_DIR')}"
+            if (
+                bin_dir is not None
+                or os.environ.get("EGP_POSTGRES_BIN_DIR", "").strip()
+            )
+            else " on PATH"
+        )
+        raise PostgresBinaryUnavailableError(
+            f"Missing PostgreSQL {required_major} binaries ({', '.join(missing)}){hint}."
+        )
+    for name, binary_path in resolved.items():
+        actual_major = probe_postgres_binary_major(binary_path)
+        if actual_major != required_major:
+            raise PostgresVersionMismatchError(
+                f"PostgreSQL binary '{name}' at {binary_path} reports major version "
+                f"{actual_major}; required PostgreSQL {required_major}."
+            )
+    return resolved
+
+
+def is_postgres_tests_required(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when mandatory real-PostgreSQL qualification mode is active."""
+    source = os.environ if env is None else env
+    raw = source.get("EGP_REQUIRE_POSTGRES_TESTS", "").strip().lower()
+    return raw in {"1", "true", "yes"}
+
+
+def postgres_binaries_available(
+    *,
+    required_major: int = REQUIRED_POSTGRES_MAJOR_VERSION,
+    strict: bool | None = None,
+    bin_dir: Path | None = None,
+) -> bool:
+    """Check whether required PG15 server/client binaries are available.
+
+    When mandatory mode (``EGP_REQUIRE_POSTGRES_TESTS=1`` or ``strict=True``) is
+    active, unavailable or wrong-major binaries raise ``PostgresTargetError``
+    rather than allowing tests to silently return or skip.
+    """
+    enforce = is_postgres_tests_required() if strict is None else strict
+    try:
+        resolve_postgres_binaries(
+            required_major=required_major,
+            include_backup=False,
+            bin_dir=bin_dir,
+        )
+        return True
+    except PostgresTargetError:
+        if enforce:
+            raise
+        return False
+
+
+def postgres_backup_binaries_available(
+    *,
+    required_major: int = REQUIRED_POSTGRES_MAJOR_VERSION,
+    strict: bool | None = None,
+    bin_dir: Path | None = None,
+) -> bool:
+    """Check whether required PG15 backup binaries (pg_dump/pg_restore) are available."""
+    enforce = is_postgres_tests_required() if strict is None else strict
+    try:
+        missing: list[str] = []
+        resolved: dict[str, Path] = {}
+        for name in POSTGRES_BACKUP_BINARIES:
+            found = _find_binary(name, bin_dir=bin_dir)
+            if found is None:
+                missing.append(name)
+            else:
+                resolved[name] = found
+        if missing:
+            raise PostgresBinaryUnavailableError(
+                f"Missing PostgreSQL {required_major} backup binaries ({', '.join(missing)})."
+            )
+        for name, binary_path in resolved.items():
+            actual_major = probe_postgres_binary_major(binary_path)
+            if actual_major != required_major:
+                raise PostgresVersionMismatchError(
+                    f"PostgreSQL backup binary '{name}' at {binary_path} reports major "
+                    f"version {actual_major}; required PostgreSQL {required_major}."
+                )
+        return True
+    except PostgresTargetError:
+        if enforce:
+            raise
+        return False
+
+
+def require_postgres_target(
+    *,
+    required: bool | None = None,
+    require_backup_binaries: bool = False,
+    required_major: int = REQUIRED_POSTGRES_MAJOR_VERSION,
+    bin_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Path] | None:
+    """Resolve the explicit disposable PG15 binary target.
+
+    Returns the resolved binary map when ready. When unavailable or wrong-major:
+    raises ``PostgresTargetError`` if mandatory, or returns ``None`` for an
+    honest local optional skip.
+    """
+    enforce = is_postgres_tests_required(env) if required is None else required
+    try:
+        return resolve_postgres_binaries(
+            required_major=required_major,
+            include_backup=require_backup_binaries,
+            bin_dir=bin_dir,
+        )
+    except PostgresTargetError:
+        if enforce:
+            raise
+        return None
+
+
+def verify_postgres_server_major(
+    database_url: str,
+    *,
+    required_major: int = REQUIRED_POSTGRES_MAJOR_VERSION,
+) -> int:
+    """Verify the actual running PostgreSQL server reports ``required_major``."""
+    try:
+        with (
+            _without_pgservice_env(),
+            connect(_psycopg_url(database_url), connect_timeout=5) as connection,
+            connection.cursor() as cursor,
+        ):
+            cursor.execute("SHOW server_version_num")
+            raw_num = str(cursor.fetchone()[0]).strip()
+    except Exception as exc:
+        raise PostgresTargetError(
+            "Unable to verify running PostgreSQL server major version."
+        ) from exc
+    if not raw_num.isdigit():
+        raise PostgresVersionMismatchError(
+            f"Unexpected server_version_num from PostgreSQL server: {raw_num!r}"
+        )
+    actual_major = int(raw_num) // 10_000
+    if actual_major != required_major:
+        raise PostgresVersionMismatchError(
+            f"Running PostgreSQL server reports major version {actual_major} "
+            f"(server_version_num={raw_num}); required PostgreSQL {required_major}."
+        )
+    return actual_major
+
+
+def resolve_ci_postgres_contract_url(
+    *,
+    required: bool | None = None,
+    required_major: int = REQUIRED_POSTGRES_MAJOR_VERSION,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve and verify the provisioned CI ``DATABASE_URL`` contract target.
+
+    Returns ``None`` when ``EGP_CI_POSTGRES_CONTRACT`` is not enabled and
+    ``required`` is not True (caller skips honestly). When enabled/required,
+    validates that ``DATABASE_URL`` is present and serves PostgreSQL 15.
+    """
+    source = os.environ if env is None else env
+    enabled = source.get("EGP_CI_POSTGRES_CONTRACT", "").strip() == "1"
+    enforce = enabled if required is None else required
+    if not enforce:
+        return None
+    database_url = source.get("DATABASE_URL", "").strip()
+    if not database_url:
+        raise PostgresTargetError(
+            "DATABASE_URL is required when EGP_CI_POSTGRES_CONTRACT=1."
+        )
+    verify_postgres_server_major(database_url, required_major=required_major)
+    return database_url
 
 
 def _create_phase1_smoke_app(*, artifact_root: Path, database_url: str) -> FastAPI:
@@ -165,11 +503,19 @@ def get_local_dev_postgres_status(
     }
 
 
-def _require_postgres_binaries() -> None:
-    if not postgres_binaries_available():
-        raise RuntimeError(
-            "PostgreSQL binaries are required on PATH (expected initdb, pg_ctl, and psql)."
+def _require_persistent_dev_binaries() -> None:
+    missing = [
+        name for name in ("initdb", "pg_ctl", "psql") if _find_binary(name) is None
+    ]
+    if missing:
+        raise PostgresBinaryUnavailableError(
+            "PostgreSQL binaries are required on PATH (expected initdb, pg_ctl, and psql; "
+            f"missing: {', '.join(missing)})."
         )
+
+
+def _require_postgres_binaries() -> None:
+    _require_persistent_dev_binaries()
 
 
 def _create_database_if_missing(config: LocalDevPostgresConfig) -> None:
@@ -305,37 +651,232 @@ def stop_local_dev_postgres(
 class TempPostgresCluster:
     root_dir: Path | None = None
     user: str = "egp"
+    transport: Literal["socket", "tcp"] | None = None
+    required_major: int = REQUIRED_POSTGRES_MAJOR_VERSION
+    max_bind_attempts: int = DEFAULT_TCP_BIND_ATTEMPTS
+    port_allocator: Callable[[], int] = _find_free_port
+    bin_dir: Path | None = None
+    startup_timeout_seconds: float = DEFAULT_STARTUP_TIMEOUT_SECONDS
+    _tempdir: tempfile.TemporaryDirectory[str] | None = field(
+        default=None, init=False, repr=False
+    )
+    _owned_cluster_dir: Path = field(init=False, repr=False)
+    _socket_dir: Path = field(init=False, repr=False)
+    _cluster_id: str = field(init=False, repr=False)
+    _data_dir: Path = field(init=False, repr=False)
+    _log_path: Path = field(init=False, repr=False)
+    _port: int | None = field(default=None, init=False, repr=False)
+    _process: subprocess.Popen[str] | None = field(default=None, init=False, repr=False)
+    _log_handle: object | None = field(default=None, init=False, repr=False)
+    _binaries: dict[str, Path] | None = field(default=None, init=False, repr=False)
+    _server_major_version: int | None = field(default=None, init=False, repr=False)
+    _started: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self._tempdir: tempfile.TemporaryDirectory[str] | None = None
-        self._owned_root = self.root_dir is None
+        raw_transport = (
+            self.transport
+            if self.transport is not None
+            else os.environ.get("EGP_POSTGRES_TEST_TRANSPORT", "socket").strip().lower()
+            or "socket"
+        )
+        if raw_transport not in {"socket", "tcp"}:
+            raise ValueError(
+                f"Unsupported TempPostgresCluster transport: {raw_transport!r} "
+                "(expected 'socket' or 'tcp')."
+            )
+        self.transport = raw_transport  # type: ignore[assignment]
+        if self.max_bind_attempts < 1:
+            raise ValueError("max_bind_attempts must be >= 1")
+        if self.startup_timeout_seconds <= 0:
+            raise ValueError("startup_timeout_seconds must be > 0")
+
+        self._cluster_id = f"egp-tmp-{uuid4().hex[:16]}"
         if self.root_dir is None:
             self._tempdir = tempfile.TemporaryDirectory(prefix="egp-postgres-")
-            self.root_dir = Path(self._tempdir.name)
-        self._root_dir = Path(self.root_dir)
-        self._data_dir = self._root_dir / "data"
-        self._log_path = self._root_dir / "postgres.log"
-        self._port = _find_free_port()
-        self._started = False
+            self._owned_cluster_dir = Path(self._tempdir.name).resolve()
+            self.root_dir = self._owned_cluster_dir
+        else:
+            caller_root = Path(self.root_dir).resolve()
+            caller_root.mkdir(parents=True, exist_ok=True)
+            self._owned_cluster_dir = caller_root / f"cluster-{uuid4().hex[:12]}"
+            self._owned_cluster_dir.mkdir(parents=True, exist_ok=True)
+
+        # Keep socket dir short under /tmp so macOS 104-byte AF_UNIX limit is never hit.
+        self._socket_dir = Path(
+            tempfile.mkdtemp(prefix="egp-pgs-", dir="/tmp")
+        ).resolve()
+        os.chmod(self._socket_dir, 0o700)
+
+        self._data_dir = self._owned_cluster_dir / "data"
+        self._log_path = self._owned_cluster_dir / "postgres.log"
 
     @property
-    def port(self) -> int:
+    def cluster_id(self) -> str:
+        return self._cluster_id
+
+    @property
+    def owned_cluster_dir(self) -> Path:
+        return self._owned_cluster_dir
+
+    @property
+    def socket_dir(self) -> Path:
+        return self._socket_dir
+
+    @property
+    def server_major_version(self) -> int | None:
+        return self._server_major_version
+
+    @property
+    def port(self) -> int | None:
         return self._port
 
     @property
     def postgres_url(self) -> str:
-        return f"postgresql://{self.user}@127.0.0.1:{self.port}/postgres"
+        return self.database_url("postgres")
 
     def database_url(self, database_name: str) -> str:
-        return f"postgresql://{self.user}@127.0.0.1:{self.port}/{database_name}"
+        if self.transport == "socket":
+            encoded_socket = quote(str(self._socket_dir), safe="/")
+            return (
+                f"postgresql://{self.user}@/{database_name}"
+                f"?host={encoded_socket}&port={DEFAULT_SOCKET_PORT}&hostaddr=&options="
+            )
+        if self._port is None:
+            raise PostgresStartupIsolationError(
+                "TCP TempPostgresCluster has no bound port yet; call start() first."
+            )
+        return (
+            f"postgresql://{self.user}@127.0.0.1:{self._port}/{database_name}"
+            "?hostaddr=127.0.0.1&sslmode=disable&options="
+        )
 
-    def start(self) -> "TempPostgresCluster":
-        if self._started:
-            return self
-        self._root_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
+    def _read_log_tail(self, max_chars: int = 1200) -> str:
+        if not self._log_path.is_file():
+            return ""
+        content = self._log_path.read_text(encoding="utf-8", errors="replace")
+        return content[-max_chars:].strip()
+
+    @staticmethod
+    def _is_bind_conflict_log(log_text: str) -> bool:
+        lowered = log_text.lower()
+        return any(pattern in lowered for pattern in _BIND_CONFLICT_PATTERNS)
+
+    def _close_log_handle(self) -> None:
+        if self._log_handle is not None:
+            with contextlib.suppress(OSError):
+                self._log_handle.close()  # type: ignore[attr-defined]
+            self._log_handle = None
+
+    def _terminate_child_process(self) -> bool:
+        """Stop and reap the directly supervised postgres child.
+
+        Returns True iff no child process remains alive.
+        """
+        proc = self._process
+        if proc is None:
+            self._close_log_handle()
+            return True
+        if proc.poll() is None:
+            # SIGINT triggers PostgreSQL Fast Shutdown: disconnects active/pooled
+            # client sessions immediately and cleanly releases the SysV shared-memory
+            # control segment. (SIGTERM is Smart Shutdown and blocks on open pools,
+            # forcing timeout -> SIGKILL which leaks SysV shm on macOS/SHMMNI=32.)
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.send_signal(signal.SIGQUIT)
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=5.0)
+        exited = proc.poll() is not None
+        if exited:
+            self._process = None
+        self._close_log_handle()
+        return exited
+
+    def _cleanup_owned_dirs(self) -> None:
+        if self._tempdir is not None:
+            self._tempdir.cleanup()
+            self._tempdir = None
+        elif self._owned_cluster_dir.exists():
+            shutil.rmtree(self._owned_cluster_dir, ignore_errors=True)
+        if self._socket_dir.exists():
+            shutil.rmtree(self._socket_dir, ignore_errors=True)
+
+    def _connect_isolated(self, database_name: str = "postgres") -> Connection[Any]:
+        """Connect to this cluster without letting ambient PG* env vars interfere."""
+        kwargs: dict[str, object] = {
+            "user": self.user,
+            "dbname": database_name,
+            "connect_timeout": 2,
+            "options": "",
+        }
+        if self.transport == "socket":
+            kwargs["host"] = str(self._socket_dir)
+            kwargs["hostaddr"] = ""
+            kwargs["port"] = DEFAULT_SOCKET_PORT
+        else:
+            kwargs["host"] = "127.0.0.1"
+            kwargs["hostaddr"] = "127.0.0.1"
+            kwargs["port"] = self._port
+            kwargs["sslmode"] = "disable"
+        with _without_pgservice_env():
+            return connect(**kwargs)
+
+    def _verify_cluster_identity(self) -> int:
+        with (
+            self._connect_isolated("postgres") as connection,
+            connection.cursor() as cursor,
+        ):
+            cursor.execute(
+                "SELECT current_setting('cluster_name'), "
+                "current_setting('data_directory'), "
+                "current_setting('server_version_num')"
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise PostgresStartupIsolationError(
+                "PostgreSQL identity verification query returned no row."
+            )
+        observed_cluster_name = str(row[0])
+        observed_data_dir = Path(str(row[1])).resolve()
+        raw_version_num = str(row[2]).strip()
+        if observed_cluster_name != self._cluster_id:
+            raise PostgresStartupIsolationError(
+                f"Connected to foreign PostgreSQL cluster_name={observed_cluster_name!r}; "
+                f"expected {self._cluster_id!r}."
+            )
+        if observed_data_dir != self._data_dir.resolve():
+            raise PostgresStartupIsolationError(
+                f"Connected to foreign PostgreSQL data_directory={observed_data_dir}; "
+                f"expected {self._data_dir.resolve()}."
+            )
+        if not raw_version_num.isdigit():
+            raise PostgresVersionMismatchError(
+                f"Unexpected server_version_num={raw_version_num!r} from disposable cluster."
+            )
+        major = int(raw_version_num) // 10_000
+        if major != self.required_major:
+            raise PostgresVersionMismatchError(
+                f"Disposable PostgreSQL server reported major version {major}; "
+                f"required PostgreSQL {self.required_major}."
+            )
+        return major
+
+    def _initdb_once(self, initdb_bin: Path) -> None:
+        if (self._data_dir / "PG_VERSION").is_file():
+            return
+        self._owned_cluster_dir.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
             [
-                str(_find_binary("initdb")),
+                str(initdb_bin),
                 "-D",
                 str(self._data_dir),
                 "-A",
@@ -346,62 +887,153 @@ class TempPostgresCluster:
                 "-E",
                 "UTF8",
             ],
-            check=True,
+            check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=_sanitized_pg_env(),
         )
-        subprocess.run(
-            [
-                str(_find_binary("pg_ctl")),
-                "-D",
-                str(self._data_dir),
-                "-l",
-                str(self._log_path),
-                "-o",
-                f"-F -p {self.port} -c listen_addresses=127.0.0.1",
-                "-w",
-                "start",
-            ],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+        if result.returncode != 0:
+            raise PostgresStartupIsolationError(
+                f"initdb failed with exit code {result.returncode}: "
+                f"{(result.stderr or result.stdout).strip()}"
+            )
+
+    def _launch_and_verify_once(
+        self,
+        *,
+        postgres_bin: Path,
+        tcp_port: int | None,
+    ) -> tuple[bool, str | None]:
+        """Launch foreground postgres once and verify identity within timeout.
+
+        Returns ``(True, None)`` on success, or ``(False, reason)`` on a
+        retryable TCP bind conflict. Non-retryable errors raise immediately.
+        """
+        self._port = tcp_port
+        args = [
+            str(postgres_bin),
+            "-D",
+            str(self._data_dir),
+            "-F",
+            "-k",
+            str(self._socket_dir),
+            "-c",
+            f"cluster_name={self._cluster_id}",
+        ]
+        if self.transport == "socket":
+            args.extend(["-c", "listen_addresses=", "-p", str(DEFAULT_SOCKET_PORT)])
+        else:
+            assert tcp_port is not None
+            args.extend(["-c", "listen_addresses=127.0.0.1", "-p", str(tcp_port)])
+
+        log_handle = self._log_path.open("w", encoding="utf-8")
+        self._log_handle = log_handle
+        self._process = subprocess.Popen(
+            args,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
             text=True,
+            env=_sanitized_pg_env(),
+            start_new_session=True,
         )
-        self._started = True
-        return self
+
+        deadline = time.monotonic() + self.startup_timeout_seconds
+        last_connect_error: Exception | None = None
+        while time.monotonic() < deadline:
+            exit_code = self._process.poll()
+            if exit_code is not None:
+                self._close_log_handle()
+                log_tail = self._read_log_tail()
+                self._process = None
+                if self.transport == "tcp" and self._is_bind_conflict_log(log_tail):
+                    return False, f"port {tcp_port} bind conflict: {log_tail}"
+                raise PostgresStartupIsolationError(
+                    f"Disposable postgres exited prematurely (code {exit_code}): {log_tail}"
+                )
+            try:
+                major = self._verify_cluster_identity()
+                self._server_major_version = major
+                return True, None
+            except PostgresVersionMismatchError:
+                raise
+            except PostgresStartupIsolationError as exc:
+                if self.transport == "tcp":
+                    self._terminate_child_process()
+                    return (
+                        False,
+                        f"port {tcp_port} occupied by foreign PostgreSQL cluster: {exc}",
+                    )
+                raise
+            except Exception as exc:
+                last_connect_error = exc
+                time.sleep(0.05)
+
+        log_tail = self._read_log_tail()
+        raise PostgresStartupIsolationError(
+            f"Timed out waiting {self.startup_timeout_seconds:.1f}s for disposable "
+            f"PostgreSQL cluster ({self.transport}): {last_connect_error}; log={log_tail}"
+        )
+
+    def start(self) -> "TempPostgresCluster":
+        if self._started:
+            return self
+        try:
+            self._binaries = resolve_postgres_binaries(
+                required_major=self.required_major,
+                include_backup=False,
+                bin_dir=self.bin_dir,
+            )
+            self._initdb_once(self._binaries["initdb"])
+            postgres_bin = self._binaries["postgres"]
+
+            if self.transport == "socket":
+                self._launch_and_verify_once(postgres_bin=postgres_bin, tcp_port=None)
+            else:
+                attempts = self.max_bind_attempts
+                last_conflict = ""
+                started = False
+                for _attempt in range(1, attempts + 1):
+                    candidate_port = int(self.port_allocator())
+                    ok, conflict_reason = self._launch_and_verify_once(
+                        postgres_bin=postgres_bin,
+                        tcp_port=candidate_port,
+                    )
+                    if ok:
+                        started = True
+                        break
+                    last_conflict = (
+                        conflict_reason or f"port {candidate_port} contended"
+                    )
+                    self._terminate_child_process()
+                if not started:
+                    raise PostgresStartupIsolationError(
+                        f"Failed to bind disposable PostgreSQL TCP cluster after "
+                        f"{attempts} attempt(s): {last_conflict}"
+                    )
+            self._started = True
+            return self
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
-        if self._started:
-            subprocess.run(
-                [
-                    str(_find_binary("pg_ctl")),
-                    "-D",
-                    str(self._data_dir),
-                    "-w",
-                    "stop",
-                    "-m",
-                    "fast",
-                ],
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            self._started = False
-        if self._owned_root and self._tempdir is not None:
-            self._tempdir.cleanup()
-            self._tempdir = None
+        self._started = False
+        exited = self._terminate_child_process()
+        if exited:
+            self._cleanup_owned_dirs()
 
     def create_database(self, database_name: str) -> None:
-        with connect(self.postgres_url) as connection:
+        with self._connect_isolated("postgres") as connection:
             connection.autocommit = True
             with connection.cursor() as cursor:
-                cursor.execute(f'CREATE DATABASE "{database_name}"')
+                cursor.execute(
+                    sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database_name))
+                )
 
     def drop_database(self, database_name: str) -> None:
         """Drop ``database_name``, forcibly disconnecting open sessions."""
-        with connect(self.postgres_url) as connection:
+        with self._connect_isolated("postgres") as connection:
             connection.autocommit = True
             with connection.cursor() as cursor:
                 cursor.execute(
@@ -412,12 +1044,23 @@ class TempPostgresCluster:
                     """,
                     (database_name,),
                 )
-                cursor.execute(f'DROP DATABASE IF EXISTS "{database_name}"')
+                cursor.execute(
+                    sql.SQL("DROP DATABASE IF EXISTS {}").format(
+                        sql.Identifier(database_name)
+                    )
+                )
 
     def apply_sql(self, sql_path: Path, *, database_name: str) -> None:
+        psql_bin = (
+            self._binaries["psql"]
+            if self._binaries is not None
+            else resolve_postgres_binaries(
+                required_major=self.required_major, bin_dir=self.bin_dir
+            )["psql"]
+        )
         subprocess.run(
             [
-                str(_find_binary("psql")),
+                str(psql_bin),
                 self.database_url(database_name),
                 "-v",
                 "ON_ERROR_STOP=1",
@@ -428,6 +1071,7 @@ class TempPostgresCluster:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=_sanitized_pg_env(),
         )
 
     def __enter__(self) -> "TempPostgresCluster":
@@ -889,14 +1533,16 @@ def run_pg_backup_restore_smoke(
                 seeded_count = int(cursor.fetchone()[0])
             connection.commit()
 
+        backup_binaries = resolve_postgres_binaries(include_backup=True)
         archive_name = build_backup_name(
             created_at=datetime.now(UTC), git_sha="abc1234"
         )
         archive_path = backup_root / archive_name
         raw = subprocess.run(
-            ["pg_dump", "-Fc", "-Z0", database_url],
+            [str(backup_binaries["pg_dump"]), "-Fc", "-Z0", database_url],
             check=True,
             capture_output=True,
+            env=_sanitized_pg_env(),
         )
         with gzip.open(archive_path, "wb") as gz:
             gz.write(raw.stdout)
@@ -912,10 +1558,17 @@ def run_pg_backup_restore_smoke(
         with gzip.open(archive_path, "rb") as gz:
             payload = gz.read()
         subprocess.run(
-            ["pg_restore", "--no-owner", "--no-acl", "-d", restored_url],
+            [
+                str(backup_binaries["pg_restore"]),
+                "--no-owner",
+                "--no-acl",
+                "-d",
+                restored_url,
+            ],
             input=payload,
             check=True,
             capture_output=True,
+            env=_sanitized_pg_env(),
         )
 
         with connect(restored_url) as connection:

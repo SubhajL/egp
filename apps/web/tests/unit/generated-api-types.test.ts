@@ -122,9 +122,13 @@ describe("generated API contract", () => {
         subscription_status: null,
         has_active_subscription: false,
         keyword_limit: null,
+        saved_keyword_count: 0,
+        enabled_keyword_count: 0,
         active_keyword_count: 0,
+        runnable_keyword_count: 0,
         remaining_keyword_slots: null,
         active_keywords: [],
+        runnable_keywords: [],
         over_keyword_limit: false,
         runs_allowed: false,
         exports_allowed: false,
@@ -159,7 +163,7 @@ describe("generated API contract", () => {
       },
     };
 
-    const generatedProjectList: ProjectListOpenApiResponse = projectList;
+    const generatedProjectList: ProjectListResponse = projectList;
     const generatedProjectDetail: ProjectDetailOpenApiResponse = projectDetail;
     const generatedDocuments: DocumentListOpenApiResponse = documents;
     const generatedRules: RulesOpenApiResponse = rules;
@@ -335,6 +339,9 @@ describe("generated API contract", () => {
         mfa_enabled: false,
       },
       tenant: admin.tenant,
+      effective_plan_code: "starter",
+      effective_plan_label: "Starter",
+      effective_subscription_status: "active",
       requires_billing_update: false,
     };
     const mfaSetup: MfaSetupResponse = { secret: "secret", otpauth_uri: "otpauth://totp" };
