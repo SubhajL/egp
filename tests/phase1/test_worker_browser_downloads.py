@@ -120,6 +120,19 @@ class FakePage:
         self.url = "https://process5.gprocurement.go.th/example"
         self.context = type("Context", (), {"pages": []})()
         self.evaluate_calls: list[tuple[str, object | None]] = []
+        self._listeners: dict[str, list[object]] = {}
+
+    def on(self, event: str, handler) -> None:
+        self._listeners.setdefault(event, []).append(handler)
+
+    def remove_listener(self, event: str, handler) -> None:
+        handlers = self._listeners.get(event) or []
+        if handler in handlers:
+            handlers.remove(handler)
+
+    def emit(self, event: str, payload: object) -> None:
+        for handler in list(self._listeners.get(event) or []):
+            handler(payload)
 
     def query_selector_all(self, selector: str):
         if selector == ".modal.show, .modal.fade.show, .swal2-popup, [role='dialog']":
@@ -374,6 +387,19 @@ class FakeModalPage:
             (),
             {"pages": [FakeContextPageRecord("chrome://new-tab-page/")]},
         )()
+        self._listeners: dict[str, list[object]] = {}
+
+    def on(self, event: str, handler) -> None:
+        self._listeners.setdefault(event, []).append(handler)
+
+    def remove_listener(self, event: str, handler) -> None:
+        handlers = self._listeners.get(event) or []
+        if handler in handlers:
+            handlers.remove(handler)
+
+    def emit(self, event: str, payload: object) -> None:
+        for handler in list(self._listeners.get(event) or []):
+            handler(payload)
 
     def query_selector_all(self, selector: str):
         if selector == ".modal.show, .modal.fade.show, .swal2-popup, [role='dialog']":
@@ -1789,7 +1815,7 @@ def test_invitation_row_opens_modal_before_direct_download_timeout(monkeypatch) 
         "egp_worker.browser_downloads._sleep", lambda *args, **kwargs: None
     )
     monkeypatch.setattr(
-        "egp_worker.browser_downloads._handle_direct_or_page_download",
+        "egp_worker.browser_downloads.run_with_toast_recovery",
         lambda *args, **kwargs: (_ for _ in ()).throw(
             AssertionError("invitation modal path should avoid direct-download timeout")
         ),
@@ -1806,7 +1832,7 @@ def test_invitation_row_opens_modal_before_direct_download_timeout(monkeypatch) 
         return [
             {
                 "file_name": "69069247778_15062569.zip",
-                "file_bytes": b"zip",
+                "file_bytes": _EXPIRED_ZIP,
                 "source_label": source_doc_label,
                 "source_status_text": "",
                 "source_page_text": "",
@@ -1822,10 +1848,10 @@ def test_invitation_row_opens_modal_before_direct_download_timeout(monkeypatch) 
 
     assert opener.click_calls == 1
     assert include_results == [True]
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "69069247778_15062569.zip",
-            "file_bytes": b"zip",
+            "file_bytes": _EXPIRED_ZIP,
             "source_label": "หนังสือเชิญชวน/ประกาศเชิญชวน",
             "source_status_text": "",
             "source_page_text": "",
@@ -1996,7 +2022,8 @@ def test_handle_direct_or_page_download_skips_expect_download_for_modal_buttons(
 
     downloaded = _handle_direct_or_page_download(page, clickable, "ประกาศเชิญชวน")
 
-    assert downloaded is None
+    assert downloaded == []
+    assert getattr(downloaded, "outcome_reason", None) == "no_signal"
     assert clickable.click_calls == 1
 
 
@@ -2036,7 +2063,7 @@ def test_handle_direct_or_page_download_modal_button_captures_online_viewer_tab(
         return [
             {
                 "file_name": "invite.pdf",
-                "file_bytes": b"invite",
+                "file_bytes": _INVITE_PDF,
                 "source_label": file_label,
                 "source_status_text": document_context["source_status_text"],
                 "source_page_text": document_context["source_page_text"],
@@ -2079,10 +2106,10 @@ def test_handle_direct_or_page_download_modal_button_captures_online_viewer_tab(
 
     assert clickable.click_calls == 1
     assert delayed_viewer.closed is True
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "invite.pdf",
-            "file_bytes": b"invite",
+            "file_bytes": _INVITE_PDF,
             "source_label": "ประกาศเชิญชวน",
             "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
             "source_page_text": "รายละเอียดโครงการ",
@@ -2130,10 +2157,10 @@ def test_download_documents_from_current_view_handles_modal_button_popup_without
     )
     monkeypatch.setattr(
         "egp_worker.browser_downloads._save_from_new_tab",
-        lambda new_page, file_label, document_context=None: [
+        lambda new_page, file_label, fallback_url=None, document_context=None: [
             {
                 "file_name": "invite.pdf",
-                "file_bytes": b"invite",
+                "file_bytes": _INVITE_PDF,
                 "source_label": file_label,
                 "source_status_text": "",
                 "source_page_text": "",
@@ -2149,10 +2176,10 @@ def test_download_documents_from_current_view_handles_modal_button_popup_without
         include_label=lambda label: "ประกาศเชิญชวน" in label,
     )
 
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "invite.pdf",
-            "file_bytes": b"invite",
+            "file_bytes": _INVITE_PDF,
             "source_label": "ประกาศเชิญชวน",
             "source_status_text": "",
             "source_page_text": "",
@@ -2164,7 +2191,21 @@ def test_download_documents_from_current_view_captures_zip_fetch_response_first(
     monkeypatch,
 ) -> None:
     page = FakeModalPage(None)
-    download_button = FakeClickable(
+    zip_response = FakeUrlResponse(
+        _EXPIRED_ZIP,
+        url="https://process5.gprocurement.go.th/egp-upload-service/v1/downloadFileTest?fileId=abc",
+        headers={
+            "content-type": "application/zip",
+            "content-disposition": 'attachment; filename="69069247778_15062569.zip"',
+        },
+    )
+
+    class FakeResponseEmittingClickable(FakeClickable):
+        def click(self) -> None:
+            super().click()
+            page.emit("response", zip_response)
+
+    download_button = FakeResponseEmittingClickable(
         {
             "href": None,
             "onclick": None,
@@ -2202,16 +2243,6 @@ def test_download_documents_from_current_view_captures_zip_fetch_response_first(
         ),
     )
     monkeypatch.setattr(
-        "egp_worker.browser_downloads._click_and_capture_response_document",
-        lambda page, click_action, file_label, document_context=None: {
-            "file_name": "69069247778_15062569.zip",
-            "file_bytes": b"PK\x03\x04zip",
-            "source_label": file_label,
-            "source_status_text": "",
-            "source_page_text": "",
-        },
-    )
-    monkeypatch.setattr(
         "egp_worker.browser_downloads._click_back_or_exit", lambda page: None
     )
 
@@ -2220,10 +2251,11 @@ def test_download_documents_from_current_view_captures_zip_fetch_response_first(
         include_label=lambda label: True,
     )
 
-    assert downloaded == [
+    assert download_button.click_calls == 1
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "69069247778_15062569.zip",
-            "file_bytes": b"PK\x03\x04zip",
+            "file_bytes": _EXPIRED_ZIP,
             "source_label": "ฉบับแรก 69069247778_15062569.zip",
             "source_status_text": "",
             "source_page_text": "",
@@ -2362,11 +2394,10 @@ def test_capture_followup_collects_download_modal_after_plain_link_click(
 def test_download_documents_from_current_view_does_not_recurse_when_modal_reopens_unchanged(
     monkeypatch,
 ) -> None:
-    page = FakeModalPage(None)
-    clock = {"now": 0.0}
+    from egp_crawler_core.download_observation import AcquisitionBudget
+    from egp_worker import browser_downloads as downloads
 
-    def fake_sleep(*args, **kwargs) -> None:
-        clock["now"] += 0.1
+    page = FakeModalPage(None)
 
     class FakeReopensSameModalClickable(FakeClickable):
         def __init__(self, metadata: dict[str, object] | None = None) -> None:
@@ -2399,41 +2430,32 @@ def test_download_documents_from_current_view_does_not_recurse_when_modal_reopen
     )
     page._modal = modal
 
-    monkeypatch.setattr("egp_worker.browser_downloads._sleep", fake_sleep)
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads.time.monotonic", lambda: clock["now"]
-    )
+    monkeypatch.setattr("egp_worker.browser_downloads._sleep", lambda *a, **kw: None)
     monkeypatch.setattr(
         "egp_worker.browser_downloads._skip_known_missing_file_modal",
         lambda *args, **kwargs: False,
     )
     monkeypatch.setattr(
-        "egp_worker.browser_downloads._click_and_capture_immediate_download_or_missing_modal",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads.run_with_toast_recovery",
-        lambda *args, **kwargs: (_ for _ in ()).throw(PlaywrightTimeout("timed out")),
-    )
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads._cancel_pending_downloads", lambda page: None
-    )
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads._wait_for_actionable_new_page",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
         "egp_worker.browser_downloads._click_back_or_exit", lambda page: None
     )
 
-    downloaded = _download_documents_from_current_view(
-        page,
-        include_label=lambda label: "ร่างขอบเขตของงาน" in label,
-        source_doc_label="ร่างเอกสารประกวดราคา(e-Bidding)",
-    )
+    import time
 
-    assert download_button.click_calls == 3
+    with downloads._AcquisitionSession(
+        page,
+        budget=AcquisitionBudget(
+            deadline_monotonic=time.monotonic() + 10.0, max_attempts=1
+        ),
+    ):
+        downloaded = _download_documents_from_current_view(
+            page,
+            include_label=lambda label: "ร่างขอบเขตของงาน" in label,
+            source_doc_label="ร่างเอกสารประกวดราคา(e-Bidding)",
+        )
+
+    assert download_button.click_calls == 1
     assert downloaded == []
+    assert getattr(downloaded, "outcome_status", None) == "timeout"
 
 
 def test_capture_followup_ignores_blank_new_tab_until_modal_appears(
@@ -2607,7 +2629,7 @@ def test_capture_followup_closes_surplus_new_tabs_before_processing_latest(
             or [
                 {
                     "file_name": "invite.pdf",
-                    "file_bytes": b"invite",
+                    "file_bytes": _INVITE_PDF,
                     "source_label": file_label,
                     "source_status_text": document_context["source_status_text"],
                     "source_page_text": document_context["source_page_text"],
@@ -2631,19 +2653,59 @@ def test_capture_followup_closes_surplus_new_tabs_before_processing_latest(
         timeout_s=0.2,
     )
 
-    assert captured_pages == [latest_tab]
+    # Both owned tabs are inspected and collapsed by identical digest (never blind latest-wins).
+    assert captured_pages == [first_tab, latest_tab]
     assert first_tab.closed is True
     assert latest_tab.closed is True
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "invite.pdf",
-            "file_bytes": b"invite",
+            "file_bytes": _INVITE_PDF,
             "source_label": "ประกาศเชิญชวน",
             "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
             "source_page_text": "รายละเอียดโครงการ",
             "project_state": "open_invitation",
         }
     ]
+
+    # Conflicting digests across two owned tabs must quarantine rather than pick latest.
+    first_tab_conflict = FakeContextPageRecord(
+        "blob:https://process5.gprocurement.go.th/c1"
+    )
+    second_tab_conflict = FakeContextPageRecord(
+        "blob:https://process5.gprocurement.go.th/c2"
+    )
+    page.context.pages = [
+        FakeContextPageRecord("chrome://new-tab-page/"),
+        first_tab_conflict,
+        second_tab_conflict,
+    ]
+    monkeypatch.setattr(
+        "egp_worker.browser_downloads._save_from_new_tab",
+        lambda new_page, file_label, document_context=None: [
+            {
+                "file_name": "invite.pdf",
+                "file_bytes": _INVITE_PDF
+                if new_page is first_tab_conflict
+                else _PRICE_PDF,
+                "source_label": file_label,
+                "source_status_text": "",
+                "source_page_text": "",
+            }
+        ],
+    )
+    quarantined = _capture_followup_after_click(
+        page,
+        file_label="ประกาศเชิญชวน",
+        url_before_click=page.url,
+        pages_before_click=1,
+        source_doc_label="ประกาศเชิญชวน",
+        timeout_s=0.2,
+    )
+    assert quarantined == []
+    assert getattr(quarantined, "outcome_reason", None) == "ambiguous_channel_conflict"
+    assert first_tab_conflict.closed is True
+    assert second_tab_conflict.closed is True
 
 
 def test_capture_followup_detects_same_page_inline_viewer(
@@ -2706,13 +2768,27 @@ def test_handle_direct_or_page_download_uses_followup_after_plain_link_click(
     monkeypatch,
 ) -> None:
     page = FakePage([])
-    clickable = FakeClickable(
+    modal = FakeModal(
+        [
+            FakeRow(
+                [
+                    FakeCell("1"),
+                    FakeCell("เอกสารแผนการจัดซื้อจัดจ้าง"),
+                    FakeCell("18/02/2569"),
+                    FakeCell(""),
+                ]
+            )
+        ]
+    )
+    clickable = FakeOpensModalClickable(
+        page,
+        modal,
         {
             "href": None,
             "onclick": None,
             "tag": "a",
             "textContent": "P69020016424 - แผนการจัดซื้อจัดจ้าง",
-        }
+        },
     )
 
     monkeypatch.setattr("egp_worker.browser_downloads.dismiss_modal", lambda page: None)
@@ -2722,25 +2798,16 @@ def test_handle_direct_or_page_download_uses_followup_after_plain_link_click(
     monkeypatch.setattr(
         "egp_worker.browser_downloads._sleep", lambda *args, **kwargs: None
     )
-
-    def fake_immediate(page, click_action, **kwargs):
-        click_action()
-        return None
-
     monkeypatch.setattr(
-        "egp_worker.browser_downloads._click_and_capture_immediate_download_or_missing_modal",
-        fake_immediate,
-    )
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads._capture_followup_after_click",
-        lambda page, **kwargs: [
+        "egp_worker.browser_downloads._download_documents_from_current_view",
+        lambda page, include_label, source_doc_label="", document_context=None, **kwargs: [
             {
                 "file_name": "procurement-plan.pdf",
-                "file_bytes": b"plan",
-                "source_label": kwargs["source_doc_label"],
-                "source_status_text": kwargs["document_context"]["source_status_text"],
-                "source_page_text": kwargs["document_context"]["source_page_text"],
-                "project_state": kwargs["document_context"]["project_state"],
+                "file_bytes": _PLAN_PDF,
+                "source_label": source_doc_label,
+                "source_status_text": document_context["source_status_text"],
+                "source_page_text": document_context["source_page_text"],
+                "project_state": document_context["project_state"],
             }
         ],
     )
@@ -2763,10 +2830,10 @@ def test_handle_direct_or_page_download_uses_followup_after_plain_link_click(
     )
 
     assert clickable.click_calls == 1
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "procurement-plan.pdf",
-            "file_bytes": b"plan",
+            "file_bytes": _PLAN_PDF,
             "source_label": "P69020016424 - แผนการจัดซื้อจัดจ้าง",
             "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
             "source_page_text": "รายละเอียดโครงการ",
@@ -2779,17 +2846,23 @@ def test_handle_direct_or_page_download_closes_surplus_new_tabs_for_consulting_i
     monkeypatch,
 ) -> None:
     page = FakePage([])
-    clickable = FakeClickable(
+    first_tab = FakeContextPageRecord("blob:https://process5.gprocurement.go.th/first")
+    latest_tab = FakeContextPageRecord(
+        "blob:https://process5.gprocurement.go.th/latest"
+    )
+
+    class FakeTwoTabClickable(FakeClickable):
+        def click(self) -> None:
+            super().click()
+            page.context.pages.extend([first_tab, latest_tab])
+
+    clickable = FakeTwoTabClickable(
         {
             "href": "javascript:void(0)",
             "onclick": None,
             "tag": "a",
             "textContent": "ประกาศเชิญชวน",
         }
-    )
-    first_tab = FakeContextPageRecord("blob:https://process5.gprocurement.go.th/first")
-    latest_tab = FakeContextPageRecord(
-        "blob:https://process5.gprocurement.go.th/latest"
     )
     captured_pages: list[FakeContextPageRecord] = []
 
@@ -2800,16 +2873,6 @@ def test_handle_direct_or_page_download_closes_surplus_new_tabs_for_consulting_i
     monkeypatch.setattr(
         "egp_worker.browser_downloads._sleep", lambda *args, **kwargs: None
     )
-
-    def fake_immediate(page, click_action, **kwargs):
-        click_action()
-        page.context.pages.extend([first_tab, latest_tab])
-        return None
-
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads._click_and_capture_immediate_download_or_missing_modal",
-        fake_immediate,
-    )
     monkeypatch.setattr(
         "egp_worker.browser_downloads._save_from_new_tab",
         lambda new_page, file_label, fallback_url=None, document_context=None: (
@@ -2817,7 +2880,7 @@ def test_handle_direct_or_page_download_closes_surplus_new_tabs_for_consulting_i
             or [
                 {
                     "file_name": "invite.pdf",
-                    "file_bytes": b"invite",
+                    "file_bytes": _INVITE_PDF,
                     "source_label": file_label,
                     "source_status_text": "",
                     "source_page_text": "",
@@ -2833,16 +2896,18 @@ def test_handle_direct_or_page_download_closes_surplus_new_tabs_for_consulting_i
         document_context={"project_state": "open_consulting"},
     )
 
-    assert captured_pages == [latest_tab]
+    assert clickable.click_calls == 1
+    assert captured_pages == [first_tab, latest_tab]
     assert first_tab.closed is True
     assert latest_tab.closed is True
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "invite.pdf",
-            "file_bytes": b"invite",
+            "file_bytes": _INVITE_PDF,
             "source_label": "ประกาศเชิญชวน",
             "source_status_text": "",
             "source_page_text": "",
+            "project_state": "open_consulting",
         }
     ]
 
@@ -2850,6 +2915,8 @@ def test_handle_direct_or_page_download_closes_surplus_new_tabs_for_consulting_i
 def test_handle_direct_or_page_download_uses_longer_followup_for_consulting_invitation(
     monkeypatch,
 ) -> None:
+    from egp_worker import browser_downloads as downloads
+
     page = FakePage([])
     clickable = FakeClickable(
         {
@@ -2860,6 +2927,11 @@ def test_handle_direct_or_page_download_uses_longer_followup_for_consulting_invi
         }
     )
     captured_timeouts: list[float] = []
+    real_execute = downloads._execute_obligation_with_retries
+
+    def spy_execute(session, **kwargs):
+        captured_timeouts.append(float(kwargs["observe_timeout_s"]))
+        return real_execute(session, **kwargs)
 
     monkeypatch.setattr("egp_worker.browser_downloads.dismiss_modal", lambda page: None)
     monkeypatch.setattr(
@@ -2868,22 +2940,8 @@ def test_handle_direct_or_page_download_uses_longer_followup_for_consulting_invi
     monkeypatch.setattr(
         "egp_worker.browser_downloads._sleep", lambda *args, **kwargs: None
     )
-
-    def fake_immediate(page, click_action, **kwargs):
-        click_action()
-        return None
-
     monkeypatch.setattr(
-        "egp_worker.browser_downloads._click_and_capture_immediate_download_or_missing_modal",
-        fake_immediate,
-    )
-
-    def fake_followup(page, **kwargs):
-        captured_timeouts.append(float(kwargs["timeout_s"]))
-        return []
-
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads._capture_followup_after_click", fake_followup
+        "egp_worker.browser_downloads._execute_obligation_with_retries", spy_execute
     )
 
     downloaded = _handle_direct_or_page_download(
@@ -2894,12 +2952,16 @@ def test_handle_direct_or_page_download_uses_longer_followup_for_consulting_invi
     )
 
     assert downloaded == []
+    assert getattr(downloaded, "outcome_reason", None) == "no_signal"
+    assert clickable.click_calls == 1
     assert captured_timeouts == [4.0]
 
 
 def test_handle_direct_or_page_download_open_invitation_anchor_without_href_uses_followup(
     monkeypatch,
 ) -> None:
+    from egp_worker import browser_downloads as downloads
+
     page = FakePage([])
     clickable = FakeClickable(
         {
@@ -2910,6 +2972,11 @@ def test_handle_direct_or_page_download_open_invitation_anchor_without_href_uses
         }
     )
     captured_timeouts: list[float] = []
+    real_execute = downloads._execute_obligation_with_retries
+
+    def spy_execute(session, **kwargs):
+        captured_timeouts.append(float(kwargs["observe_timeout_s"]))
+        return real_execute(session, **kwargs)
 
     monkeypatch.setattr("egp_worker.browser_downloads.dismiss_modal", lambda page: None)
     monkeypatch.setattr(
@@ -2917,15 +2984,6 @@ def test_handle_direct_or_page_download_open_invitation_anchor_without_href_uses
     )
     monkeypatch.setattr(
         "egp_worker.browser_downloads._sleep", lambda *args, **kwargs: None
-    )
-
-    def fake_immediate(page, click_action, **kwargs):
-        click_action()
-        return None
-
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads._click_and_capture_immediate_download_or_missing_modal",
-        fake_immediate,
     )
     monkeypatch.setattr(
         "egp_worker.browser_downloads.run_with_toast_recovery",
@@ -2935,13 +2993,8 @@ def test_handle_direct_or_page_download_open_invitation_anchor_without_href_uses
             )
         ),
     )
-
-    def fake_followup(page, **kwargs):
-        captured_timeouts.append(float(kwargs["timeout_s"]))
-        return []
-
     monkeypatch.setattr(
-        "egp_worker.browser_downloads._capture_followup_after_click", fake_followup
+        "egp_worker.browser_downloads._execute_obligation_with_retries", spy_execute
     )
 
     downloaded = _handle_direct_or_page_download(
@@ -2952,6 +3005,7 @@ def test_handle_direct_or_page_download_open_invitation_anchor_without_href_uses
     )
 
     assert downloaded == []
+    assert getattr(downloaded, "outcome_reason", None) == "no_signal"
     assert clickable.click_calls == 1
     assert captured_timeouts == [2.0]
 
@@ -2960,7 +3014,17 @@ def test_handle_direct_or_page_download_standard_invitation_skips_probe_click(
     monkeypatch,
 ) -> None:
     page = FakePage([])
-    clickable = FakeClickable(
+
+    class FakeDownload:
+        suggested_filename = "invite.pdf"
+        url = "https://process5.gprocurement.go.th/download/invite.pdf"
+
+    class FakeDownloadClickable(FakeClickable):
+        def click(self) -> None:
+            super().click()
+            page.emit("download", FakeDownload())
+
+    clickable = FakeDownloadClickable(
         {
             "href": "javascript:void(0)",
             "onclick": None,
@@ -2968,9 +3032,6 @@ def test_handle_direct_or_page_download_standard_invitation_skips_probe_click(
             "textContent": "ประกาศเชิญชวน",
         }
     )
-
-    class FakeDownload:
-        suggested_filename = "invite.pdf"
 
     monkeypatch.setattr("egp_worker.browser_downloads.dismiss_modal", lambda page: None)
     monkeypatch.setattr(
@@ -2980,30 +3041,10 @@ def test_handle_direct_or_page_download_standard_invitation_skips_probe_click(
         "egp_worker.browser_downloads._sleep", lambda *args, **kwargs: None
     )
     monkeypatch.setattr(
-        "egp_worker.browser_downloads._click_and_capture_immediate_download_or_missing_modal",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError(
-                "standard invitation path should not pre-click before expect_download"
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads._capture_followup_after_click",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError(
-                "standard invitation path should not prefer followup capture"
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads.run_with_toast_recovery",
-        lambda *args, **kwargs: FakeDownload(),
-    )
-    monkeypatch.setattr(
         "egp_worker.browser_downloads._download_to_document",
-        lambda download, source_label, file_name, document_context=None: {
+        lambda download, source_label, file_name, document_context=None, **_kw: {
             "file_name": file_name,
-            "file_bytes": b"invite",
+            "file_bytes": _INVITE_PDF,
             "source_label": source_label,
             "source_status_text": "",
             "source_page_text": "",
@@ -3012,10 +3053,11 @@ def test_handle_direct_or_page_download_standard_invitation_skips_probe_click(
 
     downloaded = _handle_direct_or_page_download(page, clickable, "ประกาศเชิญชวน")
 
-    assert downloaded == [
+    assert clickable.click_calls == 1
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "ประกาศเชิญชวน.pdf",
-            "file_bytes": b"invite",
+            "file_bytes": _INVITE_PDF,
             "source_label": "ประกาศเชิญชวน",
             "source_status_text": "",
             "source_page_text": "",
@@ -3026,6 +3068,8 @@ def test_handle_direct_or_page_download_standard_invitation_skips_probe_click(
 def test_handle_direct_or_page_download_td_invitation_prefers_probe_followup(
     monkeypatch,
 ) -> None:
+    from egp_worker import browser_downloads as downloads
+
     page = FakePage([])
     clickable = FakeClickable(
         {
@@ -3036,6 +3080,11 @@ def test_handle_direct_or_page_download_td_invitation_prefers_probe_followup(
         }
     )
     captured_timeouts: list[float] = []
+    real_execute = downloads._execute_obligation_with_retries
+
+    def spy_execute(session, **kwargs):
+        captured_timeouts.append(float(kwargs["observe_timeout_s"]))
+        return real_execute(session, **kwargs)
 
     monkeypatch.setattr("egp_worker.browser_downloads.dismiss_modal", lambda page: None)
     monkeypatch.setattr(
@@ -3044,28 +3093,14 @@ def test_handle_direct_or_page_download_td_invitation_prefers_probe_followup(
     monkeypatch.setattr(
         "egp_worker.browser_downloads._sleep", lambda *args, **kwargs: None
     )
-
-    def fake_immediate(page, click_action, **kwargs):
-        click_action()
-        return None
-
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads._click_and_capture_immediate_download_or_missing_modal",
-        fake_immediate,
-    )
     monkeypatch.setattr(
         "egp_worker.browser_downloads.run_with_toast_recovery",
         lambda *args, **kwargs: (_ for _ in ()).throw(
             AssertionError("td invitation path should probe before expect_download")
         ),
     )
-
-    def fake_followup(page, **kwargs):
-        captured_timeouts.append(float(kwargs["timeout_s"]))
-        return []
-
     monkeypatch.setattr(
-        "egp_worker.browser_downloads._capture_followup_after_click", fake_followup
+        "egp_worker.browser_downloads._execute_obligation_with_retries", spy_execute
     )
 
     downloaded = _handle_direct_or_page_download(
@@ -3076,6 +3111,7 @@ def test_handle_direct_or_page_download_td_invitation_prefers_probe_followup(
     )
 
     assert downloaded == []
+    assert getattr(downloaded, "outcome_reason", None) == "no_signal"
     assert clickable.click_calls == 1
     assert captured_timeouts == [2.0]
 
@@ -3086,7 +3122,13 @@ def test_handle_direct_or_page_download_waits_for_delayed_online_viewer_after_ti
     page = FakePage([])
     page.context.pages = [page]
     delayed_viewer = FakeContextPageRecord("about:blank")
-    clickable = FakeClickable(
+
+    class FakeDelayedViewerClickable(FakeClickable):
+        def click(self) -> None:
+            super().click()
+            page.context.pages.append(delayed_viewer)
+
+    clickable = FakeDelayedViewerClickable(
         {
             "href": "javascript:void(0)",
             "onclick": None,
@@ -3095,11 +3137,6 @@ def test_handle_direct_or_page_download_waits_for_delayed_online_viewer_after_ti
         }
     )
     sleep_state = {"after_viewer_added": 0}
-
-    def fake_run_with_toast_recovery(page, action, label, retries=0, **kwargs):
-        assert retries == 0
-        page.context.pages.append(delayed_viewer)
-        raise PlaywrightTimeout("direct download timed out")
 
     def fake_sleep(*args, **kwargs) -> None:
         if delayed_viewer in page.context.pages:
@@ -3117,7 +3154,7 @@ def test_handle_direct_or_page_download_waits_for_delayed_online_viewer_after_ti
         return [
             {
                 "file_name": "invite.pdf",
-                "file_bytes": b"invite",
+                "file_bytes": _INVITE_PDF,
                 "source_label": file_label,
                 "source_status_text": document_context["source_status_text"],
                 "source_page_text": document_context["source_page_text"],
@@ -3130,13 +3167,6 @@ def test_handle_direct_or_page_download_waits_for_delayed_online_viewer_after_ti
         "egp_worker.browser_downloads.clear_site_error_toast", lambda page: False
     )
     monkeypatch.setattr("egp_worker.browser_downloads._sleep", fake_sleep)
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads.run_with_toast_recovery",
-        fake_run_with_toast_recovery,
-    )
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads._cancel_pending_downloads", lambda page: None
-    )
     monkeypatch.setattr(
         "egp_worker.browser_downloads._skip_known_missing_file_modal",
         lambda *args, **kwargs: False,
@@ -3157,11 +3187,12 @@ def test_handle_direct_or_page_download_waits_for_delayed_online_viewer_after_ti
         },
     )
 
+    assert clickable.click_calls == 1
     assert delayed_viewer.closed is True
-    assert downloaded == [
+    assert _strip_validation_fields(downloaded) == [
         {
             "file_name": "invite.pdf",
-            "file_bytes": b"invite",
+            "file_bytes": _INVITE_PDF,
             "source_label": "ประกาศเชิญชวน",
             "source_status_text": "หนังสือเชิญชวน/ประกาศเชิญชวน",
             "source_page_text": "รายละเอียดโครงการ",
@@ -3175,7 +3206,9 @@ def test_handle_direct_or_page_download_skips_known_missing_file_modal(
 ) -> None:
     page = FakePage([])
     missing_modal = FakeMissingFileModal()
-    clickable = FakeClickable(
+    clickable = FakeMissingFileClickable(
+        page,
+        missing_modal,
         {
             "href": None,
             "onclick": None,
@@ -3183,12 +3216,8 @@ def test_handle_direct_or_page_download_skips_known_missing_file_modal(
             "dataToggle": None,
             "className": "btn btn-light btn-icon",
             "textContent": "download",
-        }
+        },
     )
-
-    def fake_download_attempt(page, action, label, retries=0, **kwargs):
-        page._modal = missing_modal
-        raise PlaywrightTimeout("timed out")
 
     monkeypatch.setattr("egp_worker.browser_downloads.dismiss_modal", lambda page: None)
     monkeypatch.setattr(
@@ -3197,18 +3226,14 @@ def test_handle_direct_or_page_download_skips_known_missing_file_modal(
     monkeypatch.setattr(
         "egp_worker.browser_downloads._sleep", lambda *args, **kwargs: None
     )
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads.run_with_toast_recovery",
-        fake_download_attempt,
-    )
-    monkeypatch.setattr(
-        "egp_worker.browser_downloads._cancel_pending_downloads", lambda page: None
-    )
 
     downloaded = _handle_direct_or_page_download(page, clickable, "ประกาศเชิญชวน")
 
+    assert clickable.click_calls == 1
     assert downloaded == []
     assert missing_modal.dismissed is True
+    assert getattr(downloaded, "outcome_status", None) == "unavailable"
+    assert getattr(downloaded, "outcome_reason", None) == "source_missing"
 
 
 def test_handle_direct_or_page_download_consulting_path_checks_immediate_missing_modal_before_download_wait(
