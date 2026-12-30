@@ -1,13 +1,13 @@
-"""Crawler-agent V1 endpoints — authenticated, and dark by default.
+"""Crawler-agent V1 endpoints — authenticated, dark by default, primary contained.
 
-Dependency order is deliberate and load-bearing:
+Pre-body gate ordering is deliberate and load-bearing:
 
-``require_internal_worker_token`` runs first, so the auth matrix (401 missing /
-403 wrong / accepted for valid) applies exactly as it does to every other
-``/internal/worker/*`` route. ``require_crawler_agent_enabled`` runs next, as a
-*router-level dependency*, so a disabled contract answers 404 before FastAPI
-validates the request body — otherwise a malformed body against a disabled
-endpoint would return 422 and leak that the payload shape was even inspected.
+``_CrawlerAgentGatedRoute`` runs ``require_internal_worker_token`` first (503
+unconfigured / 401 missing / 403 invalid) and the per-endpoint containment gate
+second (404 when disabled) *before* FastAPI decodes JSON or validates Pydantic
+request models. Both decodable invalid-model bodies and syntactically malformed
+raw JSON therefore receive 401/403/503 on auth failure or 404 when disabled,
+without revealing payload-shape inspection.
 
 404 (not 503) for the disabled state: 503 means "enabled but a dependency is
 unhealthy", which is a different operational signal an agent should retry
@@ -17,11 +17,12 @@ are public and already publish every internal path.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Coroutine
+from dataclasses import asdict
 from typing import Any
 
-from dataclasses import asdict
-
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, HTTPException, Request, Response, status
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
 from egp_api.auth import require_internal_worker_token, require_run_operator_role
@@ -37,24 +38,58 @@ from egp_db.repositories.crawler_agent_repo import (
 from egp_shared_types.crawler_agent import CRAWLER_AGENT_CONTRACT_VERSION
 
 
-def require_crawler_agent_enabled(request: Request) -> None:
-    """Refuse every agent endpoint while the protocol is off.
-
-    Registered as a router dependency so it runs before body validation.
-    """
+def require_crawler_agent_claim_enabled(request: Request) -> None:
+    """Refuse ``/claim`` unless claiming is explicitly enabled on the service."""
 
     service = getattr(request.app.state, "crawler_agent_service", None)
-    if service is None or not service.enabled:
+    if service is None or not service.claim_enabled:
         raise HTTPException(status_code=404, detail="crawler agent protocol disabled")
+
+
+def require_crawler_agent_renew_enabled(request: Request) -> None:
+    """Refuse ``/renew`` unless lease renewal is explicitly enabled on the service."""
+
+    service = getattr(request.app.state, "crawler_agent_service", None)
+    if service is None or not service.renew_enabled:
+        raise HTTPException(status_code=404, detail="crawler agent protocol disabled")
+
+
+def require_crawler_agent_result_enabled(request: Request) -> None:
+    """Refuse ``/result`` unless result observation is enabled on the service."""
+
+    service = getattr(request.app.state, "crawler_agent_service", None)
+    if service is None or not service.result_enabled:
+        raise HTTPException(status_code=404, detail="crawler agent protocol disabled")
+
+
+_ENDPOINT_GATES: dict[str, Callable[[Request], None]] = {
+    "/internal/worker/agent/v1/claim": require_crawler_agent_claim_enabled,
+    "/internal/worker/agent/v1/renew": require_crawler_agent_renew_enabled,
+    "/internal/worker/agent/v1/result": require_crawler_agent_result_enabled,
+}
+
+
+class _CrawlerAgentGatedRoute(APIRoute):
+    """Run worker-token auth and per-endpoint protocol gate before JSON decoding."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original_route_handler = super().get_route_handler()
+        gate = _ENDPOINT_GATES.get(self.path)
+
+        async def gated_route_handler(request: Request) -> Response:
+            require_internal_worker_token(request)
+            if gate is None:
+                raise HTTPException(status_code=404, detail="crawler agent protocol disabled")
+            gate(request)
+            return await original_route_handler(request)
+
+        return gated_route_handler
 
 
 internal_router = APIRouter(
     prefix="/internal/worker/agent/v1",
     tags=["crawler-agent"],
-    dependencies=[
-        Depends(require_internal_worker_token),
-        Depends(require_crawler_agent_enabled),
-    ],
+    route_class=_CrawlerAgentGatedRoute,
 )
 
 # Operator reads. Deliberately NOT under /internal/worker: this is answered for a

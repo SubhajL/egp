@@ -512,6 +512,8 @@ def build_crawler_agent_inbox_runtime(
     Deliberately does not read `app.state`: this runs as its own container.
     """
 
+    protocol = get_crawler_agent_protocol(None)
+
     from egp_api.bootstrap.notifications import build_notification_stack
     from egp_api.config import get_smtp_config
     from egp_api.services.webhook_security_audit import WebhookSecurityAuditRecorder
@@ -594,7 +596,7 @@ def build_crawler_agent_inbox_runtime(
                 or DEFAULT_PROCESSOR_ID
             ),
         ),
-        protocol=get_crawler_agent_protocol(None),
+        protocol=protocol,
     )
 
 

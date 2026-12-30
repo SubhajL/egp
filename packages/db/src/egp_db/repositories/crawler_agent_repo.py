@@ -501,22 +501,11 @@ class SqlCrawlerAgentRepository:
                 claim_token=normalized_claim_token,
             )
             if existing is not None:
-                if existing["envelope_sha256"] == envelope_sha256:
-                    # Mode must agree: identical bytes offered as an observation
-                    # and as a real write are different requests, and silently
-                    # replaying one as the other is how a shadow rollout would
-                    # start applying.
-                    if str(existing["delivery_mode"]) != resolved_mode.value:
-                        raise IdempotencyConflictError(
-                            f"job {job_id} already has a "
-                            f"{existing['delivery_mode']} result; refusing to "
-                            f"replay it as {resolved_mode.value}"
-                        )
-                    return _submission_from_row(existing, replayed=True)
-                # Same claim attempt, different body. Never overwrite: one claim
-                # attempt yields exactly one terminal result.
-                raise IdempotencyConflictError(
-                    f"a different result was already recorded for job {job_id}"
+                return _resolve_existing_inbox_row(
+                    existing,
+                    job_id=job_id,
+                    envelope_sha256=envelope_sha256,
+                    delivery_mode=resolved_mode.value,
                 )
 
             if resolved_mode is AgentDeliveryMode.SHADOW:
@@ -525,8 +514,8 @@ class SqlCrawlerAgentRepository:
                 # consumed. Lock the job row and re-check under the lock — a plain
                 # read is a TOCTOU under READ COMMITTED, because the lease can
                 # expire and another worker can reclaim between the read and the
-                # insert. The lock is held until this transaction commits, so the
-                # inbox row can never be bound to an obsolete claim.
+                # insert. Capture `checked_at` AFTER lock acquisition so waiting
+                # on row-lock contention past lease expiry still rejects.
                 live = (
                     connection.execute(
                         select(DISCOVERY_JOBS_TABLE)
@@ -542,13 +531,29 @@ class SqlCrawlerAgentRepository:
                     .mappings()
                     .first()
                 )
+                checked_at = _now()
                 if (
                     live is None
+                    or str(live["execution_backend"] or "")
+                    != ExecutionBackend.LEGACY.value
                     or str(live["claim_token"] or "") != normalized_claim_token
                     or str(live["job_status"]) != DiscoveryJobStatus.PENDING.value
                     or live["lease_expires_at"] is None
-                    or _as_utc(live["lease_expires_at"]) <= now
+                    or _as_utc(live["lease_expires_at"]) <= checked_at
                 ):
+                    raced = _select_inbox_row(
+                        connection,
+                        tenant_id=normalized_tenant_id,
+                        job_id=normalized_job_id,
+                        claim_token=normalized_claim_token,
+                    )
+                    if raced is not None:
+                        return _resolve_existing_inbox_row(
+                            raced,
+                            job_id=job_id,
+                            envelope_sha256=envelope_sha256,
+                            delivery_mode=resolved_mode.value,
+                        )
                     raise StaleAgentClaimError(
                         f"shadow claim is stale for job {job_id}; report rejected"
                     )
@@ -562,7 +567,7 @@ class SqlCrawlerAgentRepository:
                     envelope=envelope,
                     envelope_sha256=envelope_sha256,
                     delivery_mode=resolved_mode.value,
-                    now=now,
+                    now=checked_at,
                 )
 
             # 2. Consume the claim and make the job non-claimable, atomically with
@@ -605,10 +610,11 @@ class SqlCrawlerAgentRepository:
                     claim_token=normalized_claim_token,
                 )
                 if raced is not None:
-                    if raced["envelope_sha256"] == envelope_sha256:
-                        return _submission_from_row(raced, replayed=True)
-                    raise IdempotencyConflictError(
-                        f"a different result was already recorded for job {job_id}"
+                    return _resolve_existing_inbox_row(
+                        raced,
+                        job_id=job_id,
+                        envelope_sha256=envelope_sha256,
+                        delivery_mode=resolved_mode.value,
                     )
                 raise StaleAgentClaimError(
                     f"agent claim is stale for job {job_id}; result rejected"
@@ -686,15 +692,13 @@ class SqlCrawlerAgentRepository:
                 job_id=job_id,
                 claim_token=claim_token,
             )
-            if raced is not None and raced["envelope_sha256"] == envelope_sha256:
-                # A replay must agree on MODE too: the same bytes submitted as a
-                # shadow observation and as a primary write are different requests.
-                if str(raced["delivery_mode"]) != delivery_mode:
-                    raise IdempotencyConflictError(
-                        f"job {job_id} already has a {raced['delivery_mode']} result; "
-                        f"refusing to replay it as {delivery_mode}"
-                    ) from None
-                return _submission_from_row(raced, replayed=True)
+            if raced is not None:
+                return _resolve_existing_inbox_row(
+                    raced,
+                    job_id=job_id,
+                    envelope_sha256=envelope_sha256,
+                    delivery_mode=delivery_mode,
+                )
             raise IdempotencyConflictError(
                 f"a different result was already recorded for job {job_id}"
             ) from None
@@ -967,7 +971,12 @@ class SqlCrawlerAgentRepository:
         processor_token: str,
         error_code: str,
     ) -> bool:
-        """Terminal failure: never retried, and the job is closed as failed."""
+        """Terminal failure: never retried.
+
+        Primary rows release the owning job out of ``result_received`` into
+        ``failed``. Shadow rows stay inbox-only because shadow observations never
+        moved the legacy job into ``result_received``.
+        """
 
         now = _now()
         with self._engine.begin() as connection:
@@ -1011,6 +1020,12 @@ class SqlCrawlerAgentRepository:
                 .mappings()
                 .one()
             )
+            if str(row["delivery_mode"]) == AgentDeliveryMode.SHADOW.value:
+                # Shadow rows never moved the legacy job into `result_received`;
+                # rejecting a malformed or retry-exhausted observation must stay
+                # inbox-only so it never disturbs the legacy job or crashes the
+                # inbox processor with JobReleaseFailedError.
+                return True
             released = connection.execute(
                 update(DISCOVERY_JOBS_TABLE)
                 .where(
@@ -1557,6 +1572,32 @@ def _select_inbox_row(connection, *, tenant_id: str, job_id: str, claim_token: s
         .mappings()
         .first()
     )
+
+
+def _resolve_existing_inbox_row(
+    existing: Any,
+    *,
+    job_id: str,
+    envelope_sha256: str,
+    delivery_mode: str,
+) -> InboxSubmission:
+    """Classify an existing inbox row for the same (tenant, job, claim).
+
+    Mode must agree alongside digest: identical bytes offered as a shadow
+    observation and as a primary write are different requests and must raise
+    ``IdempotencyConflictError`` rather than replaying across modes.
+    """
+
+    if existing["envelope_sha256"] == envelope_sha256:
+        if str(existing["delivery_mode"]) != delivery_mode:
+            raise IdempotencyConflictError(
+                f"job {job_id} already has a {existing['delivery_mode']} result; "
+                f"refusing to replay it as {delivery_mode}"
+            ) from None
+        return _submission_from_row(existing, replayed=True)
+    raise IdempotencyConflictError(
+        f"a different result was already recorded for job {job_id}"
+    ) from None
 
 
 def _inbox_record_from_row(row) -> InboxRecord:

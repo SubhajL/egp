@@ -296,10 +296,252 @@ def test_the_loop_backs_off_and_continues_after_a_transport_error() -> None:
     assert slept, "a transport error must back off before retrying"
 
 
-def test_main_reports_a_configuration_error_instead_of_crashing() -> None:
-    from egp_worker.agent_runtime import main
+def test_agent_runtime_main_and_browser_executor_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """T13 (PR-1F): main() exits 2 before constructing/calling client or executor,
+    and _build_browser_executor() raises AgentRuntimeContainedError directly."""
 
-    assert main(["--once"], client=None, executor=_envelope_executor) in (0, 2)
+    from egp_worker import agent_client, agent_runtime
+
+    claim_calls: list[str] = []
+    exec_calls: list[object] = []
+
+    class _TrackingClient(_FakeClient):
+        def claim(self, *, agent_id, lease_seconds=300.0):
+            claim_calls.append(agent_id)
+            return super().claim(agent_id=agent_id, lease_seconds=lease_seconds)
+
+    def _tracking_executor(claim):
+        exec_calls.append(claim)
+        return _envelope_executor(claim)
+
+    def _must_not_build_client(*args, **kwargs):
+        raise AssertionError(
+            "main() must fail closed before build_agent_client_from_env"
+        )
+
+    def _must_not_build_executor(*args, **kwargs):
+        raise AssertionError("main() must fail closed before _build_browser_executor")
+
+    monkeypatch.setattr(
+        agent_client, "build_agent_client_from_env", _must_not_build_client
+    )
+    monkeypatch.setattr(
+        agent_runtime, "_build_browser_executor", _must_not_build_executor
+    )
+
+    for argv in (["--once"], []):
+        rc = agent_runtime.main(
+            argv, client=_TrackingClient(), executor=_tracking_executor
+        )
+        assert rc == 2
+        err = capsys.readouterr().err.lower()
+        assert "contained" in err or "disabled" in err
+
+    assert agent_runtime.main(["--once"]) == 2
+    assert claim_calls == []
+    assert exec_calls == []
+
+    # Restore real _build_browser_executor and verify it fails closed before DB touch.
+    monkeypatch.undo()
+    from egp_db.repositories import run_repo
+
+    def _must_not_open_db(*args, **kwargs):
+        raise AssertionError("_build_browser_executor must not open DB repositories")
+
+    monkeypatch.setattr(run_repo, "create_run_repository", _must_not_open_db)
+    with pytest.raises(agent_runtime.AgentRuntimeContainedError):
+        agent_runtime._build_browser_executor()
+
+
+def test_agent_runtime_loop_stops_cleanly_against_contained_api(
+    tmp_path,
+) -> None:
+    """T14 (PR-1F): run_loop stops cleanly with {'stopped': 1} against real FastAPI
+    + PG15 in both off and shadow modes, never invoking the executor."""
+
+    from pathlib import Path
+    from uuid import uuid4
+
+    from fastapi.testclient import TestClient
+    from psycopg import connect
+
+    from egp_db.dev_postgres import TempPostgresCluster, postgres_binaries_available
+    from egp_db.migration_runner import apply_migrations
+    from egp_worker.agent_client import CrawlerAgentApiClient
+    from egp_worker.agent_runtime import run_loop
+    from tests.support.app_factory import create_test_app
+
+    if not postgres_binaries_available():
+        pytest.skip("PostgreSQL binaries are required for contained API loop test")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    migrations_dir = repo_root / "packages/db/src/migrations"
+    worker_token = "pr1f-runtime-loop-token"
+
+    with TempPostgresCluster() as cluster:
+        cluster.create_database("egp_pr1f_runtime_loop")
+        database_url = cluster.database_url("egp_pr1f_runtime_loop")
+        apply_migrations(database_url=database_url, migrations_dir=migrations_dir)
+
+        tenant_id, profile_id, job_id = str(uuid4()), str(uuid4()), str(uuid4())
+        with connect(database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO tenants (id, name, slug) VALUES (%s, 'T14', %s)",
+                    (tenant_id, f"t14-{tenant_id[:8]}"),
+                )
+                cursor.execute(
+                    "INSERT INTO crawl_profiles (id, tenant_id, name, execution_backend) "
+                    "VALUES (%s, %s, 'p', 'agent')",
+                    (profile_id, tenant_id),
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO discovery_jobs
+                        (id, tenant_id, profile_id, profile_type, keyword,
+                         next_attempt_at, execution_backend)
+                    VALUES (%s, %s, %s, 'custom', 'ครุภัณฑ์',
+                            NOW() - INTERVAL '1 minute', 'agent')
+                    """,
+                    (job_id, tenant_id, profile_id),
+                )
+            connection.commit()
+
+        for protocol in ("off", "shadow"):
+            executor_calls: list[object] = []
+
+            def _never_run(claim):
+                executor_calls.append(claim)
+                raise AssertionError("executor must never run against contained API")
+
+            app = create_test_app(
+                artifact_root=tmp_path,
+                database_url=database_url,
+                auth_required=True,
+                jwt_secret="t14-jwt",
+                internal_worker_token=worker_token,
+                background_runtime_mode="external",
+                crawler_agent_protocol=protocol,
+                bootstrap_schema=False,
+            )
+            with TestClient(app) as transport:
+                client = CrawlerAgentApiClient(
+                    base_url="http://testserver",
+                    worker_token=worker_token,
+                    client=transport,
+                    require_https=False,
+                )
+                counts = run_loop(
+                    client=client,
+                    executor=_never_run,
+                    agent_id="canary",
+                    max_iterations=3,
+                    sleeper=lambda _s: None,
+                )
+                assert counts == {"stopped": 1}
+                assert executor_calls == []
+
+
+def test_lease_renewer_cancels_immediately_on_disabled_or_auth_and_blocks_post_exit_submit() -> (
+    None
+):
+    """T15 (PR-1F / B8): terminal renewal errors (disabled/auth) cancel on attempt 1,
+    and a lease loss arriving during _LeaseRenewer.__exit__ blocks submit_result()."""
+
+    import threading
+    import time
+
+    from egp_worker.agent_client import (
+        AgentAuthError,
+        AgentClaimRejectedError,
+        AgentProtocolDisabledError,
+    )
+    from egp_worker.agent_runtime import run_once
+
+    # (a) Immediate cancellation on protocol-disabled or auth errors (1 attempt only).
+    for terminal_error in (
+        AgentProtocolDisabledError("disabled"),
+        AgentAuthError("forbidden"),
+    ):
+        client = _FakeClient(renew_error=terminal_error)
+
+        class _CancellableExec:
+            cancelled = False
+
+            def execute_cancellable(self, claim, *, cancellation_event):
+                del claim
+                assert cancellation_event.wait(timeout=1.0)
+                self.cancelled = True
+                return {"kind": "discovery", "payload": {"projects": []}}
+
+        executor = _CancellableExec()
+        outcome = run_once(
+            client=client,
+            executor=executor,
+            agent_id="canary",
+            renew_interval_seconds=0.02,
+        )
+        assert outcome == "lease_lost"
+        assert executor.cancelled is True
+        assert client.renewals == 1
+        assert client.submitted == []
+
+    # (b) Rejection arriving during _LeaseRenewer.__exit__ must block submission.
+    renew_entered = threading.Event()
+
+    class _ExitRaceClient(_FakeClient):
+        def renew(self, *, claim, lease_seconds=300.0):
+            del claim, lease_seconds
+            self.renewals += 1
+            renew_entered.set()
+            time.sleep(0.1)
+            raise AgentClaimRejectedError("superseded during __exit__")
+
+    race_client = _ExitRaceClient()
+
+    def _finish_while_renew_in_flight(claim):
+        del claim
+        assert renew_entered.wait(timeout=2.0)
+        return {"kind": "discovery", "payload": {"projects": []}}
+
+    race_outcome = run_once(
+        client=race_client,
+        executor=_finish_while_renew_in_flight,
+        agent_id="canary",
+        renew_interval_seconds=0.01,
+    )
+    assert race_outcome == "lease_lost"
+    assert race_client.submitted == []
+
+    # (c) A renewal thread still alive after __exit__ join timeout marks lease
+    #     lost so run_once refuses to submit an envelope with unknown lease state.
+    from egp_worker.agent_runtime import _LeaseRenewer
+
+    class _HungThread:
+        def __init__(self) -> None:
+            self.join_timeouts: list[float | None] = []
+
+        def join(self, timeout: float | None = None) -> None:
+            self.join_timeouts.append(timeout)
+
+        def is_alive(self) -> bool:
+            return True
+
+    renewer = _LeaseRenewer(
+        client=_FakeClient(),
+        claim=_FakeClaim(),
+        interval_seconds=10.0,
+        lease_seconds=300.0,
+    )
+    hung = _HungThread()
+    renewer._thread = hung  # type: ignore[assignment]
+    renewer.__exit__(None, None, None)
+    assert hung.join_timeouts == [5.0]
+    assert renewer.lost is True
+    assert renewer.cancellation_event.is_set() is True
 
 
 # ----------------------------------------------------------------------

@@ -1,34 +1,30 @@
 #!/usr/bin/env python3
-"""Route one crawl profile between the legacy crawler and the agent backend.
+"""Roll back a crawl profile from the agent backend to the legacy crawler.
 
-This is the canary control for U8, and the rollback for it.
+V1 crawler-agent primary execution is contained until V2: promoting any profile
+to ``execution_backend='agent'`` is refused unconditionally (both CLI and Python
+helper) before touching the database. Rollback to ``legacy`` remains available
+independently of ``EGP_CRAWLER_AGENT_PROTOCOL``.
 
-**A flip is not self-reversing.** `discovery_jobs.execution_backend` is stamped per
-job at insert and is immutable afterwards, and the in-flight dedupe is
-backend-agnostic. So setting a profile back to `legacy` does NOT rescue jobs
-already queued as `agent`: they stay agent-owned, and their presence *blocks*
-creation of a replacement legacy job for the same (profile, keyword). Without
-`--reroute-pending` the rollback silently leaves that profile's keywords
-uncrawled by anyone.
+**A rollback is not self-reversing without ``--reroute-pending``.**
+``discovery_jobs.execution_backend`` is stamped per job at insert and is
+immutable afterwards, and in-flight dedupe is backend-agnostic. Setting a
+profile back to ``legacy`` does NOT rescue jobs already queued as ``agent``:
+they stay agent-owned and block creation of a replacement legacy job for the
+same ``(profile, keyword)``.
 
-Ordering that matters:
-
-* Flip to `agent` only AFTER an agent runtime is actually claiming. Otherwise the
-  profile's jobs queue up and nothing drains them — visible as a rising
-  `agent_queue_pending_count` on `/v1/rules/crawler-agent-inbox`.
-* Flip back to `legacy` WITH `--reroute-pending`, or the queue stays stuck.
+Note: ``--reroute-pending`` rewrites only unclaimed pending jobs
+(``claim_token IS NULL``). Claimed or stranded in-flight jobs retain their
+previous backend and may require separate recovery.
 
 Examples::
 
-    # preview
+    # preview rollback
     python scripts/set_profile_execution_backend.py \\
-        --tenant-id <uuid> --profile-id <uuid> --backend agent --dry-run
+        --tenant-id <uuid> --profile-id <uuid> --backend legacy \\
+        --reroute-pending --dry-run
 
-    # canary on
-    python scripts/set_profile_execution_backend.py \\
-        --tenant-id <uuid> --profile-id <uuid> --backend agent --confirm
-
-    # roll back, including work already queued
+    # roll back to legacy, including unclaimed work already queued
     python scripts/set_profile_execution_backend.py \\
         --tenant-id <uuid> --profile-id <uuid> --backend legacy \\
         --reroute-pending --confirm
@@ -70,6 +66,11 @@ def set_profile_execution_backend(
     """
 
     target = ExecutionBackend(backend)
+    if target is ExecutionBackend.AGENT:
+        raise ValueError(
+            "promoting profiles to execution_backend='agent' is disabled until "
+            "the V2 promotion policy exists; rollback to 'legacy' remains available"
+        )
     normalized_tenant_id = normalize_uuid_string(tenant_id)
     normalized_profile_id = normalize_uuid_string(profile_id)
 
@@ -185,6 +186,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.backend == ExecutionBackend.AGENT.value:
+        print(
+            "promoting profiles to execution_backend='agent' is disabled until "
+            "the V2 promotion policy exists; rollback to 'legacy' remains available",
+            file=sys.stderr,
+        )
+        return 2
     if not args.dry_run and not args.confirm:
         print(
             "refusing to change routing without --confirm (use --dry-run to preview)",

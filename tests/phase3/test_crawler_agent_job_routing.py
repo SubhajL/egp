@@ -313,7 +313,7 @@ def test_an_agent_routed_job_is_claimable_only_by_the_agent_claimer(
 # ----------------------------------------------------------------------
 
 
-def _run_cli(argv: list[str]) -> int:
+def _load_cli_module():
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(
@@ -322,13 +322,17 @@ def _run_cli(argv: list[str]) -> int:
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.main(argv)
+    return module
+
+
+def _run_cli(argv: list[str]) -> int:
+    return _load_cli_module().main(argv)
 
 
 def test_the_cli_refuses_to_change_routing_without_confirmation(
     migrated_database_url: str,
 ) -> None:
-    tenant_id, profile_id = _seed_profile(migrated_database_url)
+    tenant_id, profile_id = _seed_profile(migrated_database_url, backend="agent")
     assert (
         _run_cli(
             [
@@ -339,7 +343,7 @@ def test_the_cli_refuses_to_change_routing_without_confirmation(
                 "--profile-id",
                 profile_id,
                 "--backend",
-                "agent",
+                "legacy",
             ]
         )
         == 2
@@ -347,11 +351,11 @@ def test_the_cli_refuses_to_change_routing_without_confirmation(
     with connect(migrated_database_url) as connection:
         with connection.cursor() as cursor:
             cursor.execute("SELECT execution_backend FROM crawl_profiles")
-            assert cursor.fetchone()[0] == "legacy"
+            assert cursor.fetchone()[0] == "agent"
 
 
 def test_the_cli_dry_run_never_writes(migrated_database_url: str) -> None:
-    tenant_id, profile_id = _seed_profile(migrated_database_url)
+    tenant_id, profile_id = _seed_profile(migrated_database_url, backend="agent")
     assert (
         _run_cli(
             [
@@ -362,7 +366,7 @@ def test_the_cli_dry_run_never_writes(migrated_database_url: str) -> None:
                 "--profile-id",
                 profile_id,
                 "--backend",
-                "agent",
+                "legacy",
                 "--dry-run",
             ]
         )
@@ -371,7 +375,63 @@ def test_the_cli_dry_run_never_writes(migrated_database_url: str) -> None:
     with connect(migrated_database_url) as connection:
         with connection.cursor() as cursor:
             cursor.execute("SELECT execution_backend FROM crawl_profiles")
+            assert cursor.fetchone()[0] == "agent"
+
+
+def test_cli_and_function_reject_promoting_to_agent_backend(
+    migrated_database_url: str,
+    repository,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """PR-1F: promoting any profile to execution_backend='agent' is refused
+    unconditionally (CLI exit 2 / function ValueError) before touching the DB."""
+
+    tenant_id, profile_id = _seed_profile(migrated_database_url, backend="legacy")
+    repository.create_pending_discovery_job_if_absent(
+        tenant_id=tenant_id, profile_id=profile_id, profile_type="custom", keyword="ก"
+    )
+
+    base_args = [
+        "--database-url",
+        migrated_database_url,
+        "--tenant-id",
+        tenant_id,
+        "--profile-id",
+        profile_id,
+        "--backend",
+        "agent",
+    ]
+    for extra in ([], ["--dry-run"], ["--confirm"], ["--reroute-pending", "--confirm"]):
+        assert _run_cli(base_args + extra) == 2
+        err = capsys.readouterr().err
+        assert "disabled" in err.lower() or "agent" in err.lower()
+
+    with connect(migrated_database_url) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT execution_backend FROM crawl_profiles")
             assert cursor.fetchone()[0] == "legacy"
+    assert _backends(migrated_database_url, tenant_id) == ["legacy"]
+
+    # Direct Python helper MUST raise ValueError BEFORE create_shared_engine()
+    # for both dry_run=False and dry_run=True.
+    module = _load_cli_module()
+
+    def _must_not_connect(*args, **kwargs):
+        raise AssertionError(
+            "set_profile_execution_backend must not touch DB for agent"
+        )
+
+    monkeypatch.setattr(module, "create_shared_engine", _must_not_connect)
+    for dry_run in (False, True):
+        with pytest.raises(ValueError, match="agent"):
+            module.set_profile_execution_backend(
+                database_url=migrated_database_url,
+                tenant_id=tenant_id,
+                profile_id=profile_id,
+                backend="agent",
+                dry_run=dry_run,
+            )
 
 
 def test_the_cli_fails_loudly_on_an_unknown_profile(
