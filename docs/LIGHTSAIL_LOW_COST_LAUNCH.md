@@ -393,29 +393,40 @@ This avoids duplicate queue processing while keeping all services on one cheap h
 ### Roll back the application release
 
 PostgreSQL API startup requires the external background topology. During an incident, keep
-`EGP_BACKGROUND_RUNTIME_MODE=external` and roll back the application release:
+`EGP_BACKGROUND_RUNTIME_MODE=external` and preserve the **GC-C1 completion-protocol safety fence**
+(never roll back to a pre-GC-C1 release that can bypass or race the completion fence; if no
+GC-C1-compatible previous release exists, hold `admissions_off` instead):
 
-1. stop the API and executor services:
+1. Verify the target rollback SHA has GC-C1 compatibility evidence (matching `backout.mode ==
+   "c1_compatible_release"` in the active GC-C1 activation receipt). Otherwise, stop admissions
+   (`admissions_off`) and do **not** downgrade across the GC-C1 boundary.
+2. Stop the API and all executor services (including `crawler-agent-inbox-executor`):
 
 ```bash
-docker compose --env-file /etc/egp/egp.env stop api webhook-executor discovery-executor
+docker compose --env-file /etc/egp/egp.env stop \
+    api webhook-executor crawler-agent-inbox-executor discovery-executor
 ```
 
-2. check out the previous known-good release SHA and restart the same topology:
+3. Check out the verified GC-C1-compatible previous release SHA and restart the topology:
 
 ```bash
-git worktree add --detach ../egp-rollback <previous-release-sha>
-./scripts/release_compose.sh --source-root ../egp-rollback --project-name egp --env-file /etc/egp/egp.env up -d --build api webhook-executor discovery-executor
+git worktree add --detach ../egp-rollback <previous-c1-compatible-release-sha>
+./scripts/release_compose.sh --source-root ../egp-rollback --project-name egp --env-file /etc/egp/egp.env up -d --build \
+    api webhook-executor crawler-agent-inbox-executor discovery-executor
 curl -fsS https://api.yourdomain.com/ready
 git worktree remove ../egp-rollback
 ```
 
+4. Re-verify post-backout readiness, migration checksum alignment (`/ready` HTTP 200), and
+   `scripts/check_launch_gates.sh` against the active profile before reopening traffic.
+
 The current release's wrapper stays available while it targets the detached rollback worktree. A
-pre-wrapper revision is supported only when it still defines all five current Python services; the
-wrapper fails closed for a pre-U7c or otherwise incompatible topology. Follow the historical
-image/digest procedure in [`DEPLOYMENT.md`](DEPLOYMENT.md#rollback) for those older targets. For a
-compatible target, the wrapper overwrites any caller value with the exact clean rollback `HEAD` and
-fails before Compose on source drift.
+pre-wrapper revision is supported only when it still defines all five current Python services and
+is GC-C1 compatible; the wrapper fails closed for a pre-U7c or otherwise incompatible topology.
+Follow the historical image/digest procedure in [`DEPLOYMENT.md`](DEPLOYMENT.md#rollback) for
+older targets only under an explicit `admissions_off` maintenance window. For a compatible target,
+the wrapper overwrites any caller value with the exact clean rollback `HEAD` and fails before
+Compose on source drift.
 
 Do not enable embedded mode against PostgreSQL; startup rejects it to prevent duplicate queue
 ownership.
@@ -561,20 +572,38 @@ For detailed OPN/Lambda-specific notes, see [`docs/AWS_LAMBDA_OPN_WEBHOOK.md`](A
 
 ## Pre-ramp operational validation
 
-After Compose is up and HTTPS is live, validate the post-PR-08 safe operating point before exposing the URL publicly:
+After Compose is up and HTTPS is live, validate the release profile with the fail-closed launch
+gate checker before exposing the URL publicly:
 
 ```bash
-# Point at your running API; needs DATABASE_URL and EGP_BROWSER_PROFILE_ROOT to match prod env
+# Point at your running API; requires DATABASE_URL, authoritative runtime evidence,
+# worker-originated metrics (--worker-metrics-url or --worker-metrics-file),
+# explicit aggregate inflight cap, and a GC-C1 receipt.
+# For warmed persistent crawler profiles (supervised-legacy), pass --profile-mode persistent
+# and point EGP_BROWSER_PROFILE_ROOT / --profile-root at the persistent profile directory.
 API_URL=https://api.yourdomain.com \
 DATABASE_URL=postgresql://egp:...@127.0.0.1:5432/egp \
 EGP_BROWSER_PROFILE_ROOT=/srv/egp/browser-profiles \
 EGP_DISCOVERY_WORKER_COUNT=1 \
-  ./scripts/check_launch_gates.sh
+  ./scripts/check_launch_gates.sh \
+    --profile supervised-legacy \
+    --profile-mode persistent \
+    --expected-release-sha <40-hex-release-sha> \
+    --runtime-evidence /var/lib/egp/runtime-evidence.json \
+    --gc-c1-receipt /var/lib/egp/gc-c1-receipt.json \
+    --target-deployment prod-lightsail-bkk \
+    --worker-metrics-file /var/lib/egp/worker-metrics.prom \
+    --max-concurrent-runs-cap 1
 ```
 
-Expect **PASS** for `/live`, `/ready`, `/metrics`, Chrome PID cap, project/document upsert outcomes,
-and the 429-rate gate. **SKIP** is acceptable for the rate-limiter-engaging and cross-tenant DB
-gates until you have driven at least one real crawl.
+Every mandatory gate in the selected profile (`supervised-legacy` or `full-agent-beta`) MUST
+return **PASS** (exit `0`). Any missing evidence, `UNKNOWN`, `SKIP`, or `FAIL` exits `1`; invalid
+CLI arguments or profiles exit `2`. Cross-tenant verification runs the authoritative PostgreSQL 15
+`python -m egp_db.tenant_integrity_audit` contract, and `--probe-admission` is strictly opt-in
+(using `--bearer-file`, `EGP_PROBE_BEARER`, or `--bearer-stdin`, never `--bearer` on argv) and
+executes only after all mandatory read-only gates pass. Note that the read-only checker validates
+GC-C1 receipt integrity and deployment/manifest binding; preventing replay of a superseded receipt
+still requires an authoritative external activation-state reference.
 
 Before any ramp of `EGP_DISCOVERY_WORKER_COUNT` past 1, also run the Mode C dry run against a local stub:
 
