@@ -315,20 +315,115 @@ jobs:
   build:
     name: Build Docker Images
     runs-on: ubuntu-latest
+    env:
+      WEB_API_BASE_URL: ${{ vars.NEXT_PUBLIC_EGP_API_BASE_URL || 'https://api.candidate.invalid' }}
+      WEB_SITE_URL: ${{ vars.NEXT_PUBLIC_SITE_URL || 'https://app.candidate.invalid' }}
 
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Install skopeo
+        run: |
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+
+      - name: Prepare candidate bundle directory
+        run: mkdir -p dist/release-candidates
+
       - name: Validate API Docker image
-        run: docker build --build-arg EGP_RELEASE_SHA=${GITHUB_SHA} -t egp-api:ci -f apps/api/Dockerfile .
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg EGP_RELEASE_SHA=${GITHUB_SHA} \
+            --output type=oci,dest=dist/release-candidates/egp-api.oci.tar,name=egp-api:ci \
+            -f apps/api/Dockerfile \
+            .
+          skopeo copy oci-archive:dist/release-candidates/egp-api.oci.tar docker-daemon:egp-api:ci
 
       - name: Validate Worker Docker image
-        run: docker build --build-arg EGP_RELEASE_SHA=${GITHUB_SHA} -t egp-worker:ci -f apps/worker/Dockerfile .
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg EGP_RELEASE_SHA=${GITHUB_SHA} \
+            --output type=oci,dest=dist/release-candidates/egp-worker.oci.tar,name=egp-worker:ci \
+            -f apps/worker/Dockerfile \
+            .
+          skopeo copy oci-archive:dist/release-candidates/egp-worker.oci.tar docker-daemon:egp-worker:ci
 
       - name: Smoke runtime images
         env:
           EGP_EXPECTED_RELEASE_SHA: ${{ github.sha }}
         run: ./scripts/smoke_runtime_images.sh egp-api:ci egp-worker:ci
 
+      - name: Probe capture-completion reconciler CLI
+        run: |
+          docker run --rm --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m,mode=1777 \
+            --entrypoint python egp-api:ci \
+            -m egp_api.executors.capture_completion_reconcile --help
+
       - name: Validate Frontend Docker image
-        run: docker build -f apps/web/Dockerfile apps/web
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg EGP_RELEASE_SHA=${GITHUB_SHA} \
+            --build-arg "NEXT_PUBLIC_EGP_API_BASE_URL=${WEB_API_BASE_URL}" \
+            --build-arg "NEXT_PUBLIC_SITE_URL=${WEB_SITE_URL}" \
+            --output type=oci,dest=dist/release-candidates/egp-web.oci.tar,name=egp-web:ci \
+            -f apps/web/Dockerfile \
+            apps/web
+          skopeo copy oci-archive:dist/release-candidates/egp-web.oci.tar docker-daemon:egp-web:ci
+
+      - name: Smoke Frontend Docker image
+        env:
+          EGP_EXPECTED_RELEASE_SHA: ${{ github.sha }}
+          EGP_EXPECTED_WEB_API_BASE_URL: ${{ env.WEB_API_BASE_URL }}
+          EGP_EXPECTED_WEB_SITE_URL: ${{ env.WEB_SITE_URL }}
+        run: ./scripts/smoke_web_image.sh egp-web:ci
+
+      - name: Generate release manifest
+        run: |
+          API_IMAGE_ID="$(skopeo inspect --raw docker-daemon:egp-api:ci | python3 -c 'import json, sys; print(json.load(sys.stdin)["config"]["digest"])')"
+          WORKER_IMAGE_ID="$(skopeo inspect --raw docker-daemon:egp-worker:ci | python3 -c 'import json, sys; print(json.load(sys.stdin)["config"]["digest"])')"
+          WEB_IMAGE_ID="$(skopeo inspect --raw docker-daemon:egp-web:ci | python3 -c 'import json, sys; print(json.load(sys.stdin)["config"]["digest"])')"
+          python3 -m scripts.release_manifest generate \
+            --git-sha "${GITHUB_SHA}" \
+            --bundle-dir dist/release-candidates \
+            --api-archive egp-api.oci.tar \
+            --worker-archive egp-worker.oci.tar \
+            --web-archive egp-web.oci.tar \
+            --expected-api-image-id "${API_IMAGE_ID}" \
+            --expected-worker-image-id "${WORKER_IMAGE_ID}" \
+            --expected-web-image-id "${WEB_IMAGE_ID}" \
+            --web-api-base-url "${WEB_API_BASE_URL}" \
+            --web-site-url "${WEB_SITE_URL}" \
+            --output dist/release-candidates/release-manifest.json
+
+      - name: Upload release candidate bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-candidates-${{ github.sha }}
+          path: |
+            dist/release-candidates/egp-api.oci.tar
+            dist/release-candidates/egp-worker.oci.tar
+            dist/release-candidates/egp-web.oci.tar
+            dist/release-candidates/release-manifest.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14

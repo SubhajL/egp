@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "policy_version": "v0",
+  "status": "baseline",
+  "enforced": false,
+  "description": "Forward-compatible baseline database security policy descriptor pending dedicated role separation and RLS enforcement.",
+  "roles": {
+    "migrator": {
+      "role_name": "egp_migrator",
+      "purpose": "Schema migrations and DDL ownership",
+      "ddl_allowed": true,
+      "dml_allowed": true,
+      "bypass_rls": true
+    },
+    "runtime": {
+      "role_name": "egp_runtime",
+      "purpose": "Control-plane API and executor least-privilege DML runtime",
+      "ddl_allowed": false,
+      "dml_allowed": true,
+      "bypass_rls": false
+    },
+    "auditor": {
+      "role_name": "egp_auditor",
+      "purpose": "Read-only integrity audits and operational verification",
+      "ddl_allowed": false,
+      "dml_allowed": false,
+      "bypass_rls": false
+    }
+  },
+  "grants": {
+    "enforced": false,
+    "mode": "baseline_single_role"
+  },
+  "row_level_security": {
+    "enforced": false,
+    "mode": "application_tenant_scoping"
+  }
+}
