@@ -265,7 +265,7 @@ def test_dispatcher_extracts_framed_result_from_fake_worker(
             return (framed_stdout.encode("utf-8"), b"")
 
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
-    spawner = _make_discover_spawner("sqlite+pysqlite:///test.sqlite3")
+    spawner = _make_discover_spawner(f"sqlite+pysqlite:///{tmp_path / 'test.sqlite3'}")
     spawner(
         tenant_id="t1",
         profile_id="profile-1",
@@ -311,7 +311,7 @@ def test_dispatch_events_written_to_log_handle(
 
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
     spawner = _make_discover_spawner(
-        "sqlite+pysqlite:///test.sqlite3",
+        f"sqlite+pysqlite:///{tmp_path / 'test.sqlite3'}",
         artifact_root=tmp_path,
     )
     spawner(
@@ -373,7 +373,7 @@ def test_dispatch_failed_event_on_nonzero_exit(
 
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
     spawner = _make_discover_spawner(
-        "sqlite+pysqlite:///test.sqlite3",
+        f"sqlite+pysqlite:///{tmp_path / 'test.sqlite3'}",
         artifact_root=tmp_path,
         run_repository=_ConfirmingRunRepository(),
     )
@@ -459,7 +459,7 @@ def test_non_retriable_error_gets_specific_dispatch_failed_reason(
 
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
     spawner = _make_discover_spawner(
-        "sqlite+pysqlite:///test.sqlite3",
+        f"sqlite+pysqlite:///{tmp_path / 'test.sqlite3'}",
         artifact_root=tmp_path,
         run_repository=_ConfirmingRunRepository(),
     )
@@ -561,7 +561,7 @@ def test_stdout_capture_close_failure_does_not_prevent_log_handle_close(
     monkeypatch.setattr(_tempfile.SpooledTemporaryFile, "close", bomb_close)
 
     spawner = _make_discover_spawner(
-        "sqlite+pysqlite:///test.sqlite3",
+        f"sqlite+pysqlite:///{tmp_path / 'test.sqlite3'}",
         artifact_root=tmp_path,
         run_repository=_ConfirmingRunRepository(),
     )
@@ -614,7 +614,7 @@ def test_log_handle_closed_on_payload_serialization_failure(
     monkeypatch.setattr(Path, "open", tracking_open)
     monkeypatch.setattr(json, "dumps", failing_dumps)
     spawner = _make_discover_spawner(
-        "sqlite+pysqlite:///test.sqlite3",
+        f"sqlite+pysqlite:///{tmp_path / 'test.sqlite3'}",
         artifact_root=tmp_path,
         run_repository=_ConfirmingRunRepository(),
     )
