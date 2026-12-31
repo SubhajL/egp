@@ -22,6 +22,7 @@ from egp_api.config import (
 )
 from egp_api.services.entitlement_service import EntitlementError
 from egp_db.repositories.document_models import DocumentArtifactUnverifiedError
+from egp_db.repositories.document_persistence import ProjectNotFoundError
 from egp_db.repositories.document_repo import (
     DocumentArtifactReadError,
     DocumentDiffRecord,
@@ -442,6 +443,8 @@ def ingest_document(payload: DocumentIngestRequest, request: Request, response: 
             source_page_text=payload.source_page_text,
             actor_subject=_actor_subject_from_request(request),
         )
+    except ProjectNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="project not found") from exc
     except (ArtifactValidationError, DocumentArtifactUnverifiedError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     response.status_code = status.HTTP_201_CREATED if result.created else status.HTTP_200_OK

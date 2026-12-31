@@ -7,7 +7,8 @@ from datetime import UTC, datetime
 import logging
 import mimetypes
 
-from sqlalchemy import and_, desc, insert, select, update
+from sqlalchemy import and_, desc, insert, or_, select, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
 from egp_db.artifact_store import ArtifactStore
@@ -43,14 +44,149 @@ from .document_utils import (
     _to_db_timestamp,
     build_document_record,
 )
+from .project_schema import PROJECTS_TABLE
 
 
 logger = logging.getLogger("egp_db.repositories.document_repo")
 
 
+class ProjectNotFoundError(KeyError):
+    """Raised when the target (tenant_id, project_id) parent project does not exist."""
+
+    def __init__(self, project_id: str) -> None:
+        super().__init__(project_id)
+        self.project_id = project_id
+
+
 class DocumentPersistenceMixin:
     def _ensure_schema(self) -> None:
         METADATA.create_all(self._engine)
+
+    def _lock_project_row_for_current_version_update(
+        self,
+        connection: Connection,
+        *,
+        tenant_id: str,
+        project_id: str,
+    ) -> None:
+        """Acquire a PostgreSQL FOR UPDATE lock on the parent project row.
+
+        Establishes the global lock order ``projects`` -> ``documents`` ->
+        ``capture_completion_operations`` so concurrent document ingests for
+        the same project serialize current-version transitions and cannot
+        AB-BA deadlock with capture completion finalization.
+        """
+        if connection.dialect.name != "postgresql":
+            return
+        locked_project_id = connection.execute(
+            select(PROJECTS_TABLE.c.id)
+            .where(
+                and_(
+                    PROJECTS_TABLE.c.tenant_id == tenant_id,
+                    PROJECTS_TABLE.c.id == project_id,
+                )
+            )
+            .limit(1)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if locked_project_id is None:
+            raise ProjectNotFoundError(project_id)
+
+    def _ensure_physical_sqlite_transaction(self, connection: Connection) -> None:
+        """Ensure SQLite has an active physical BEGIN before entering a SAVEPOINT.
+
+        Python's sqlite3 driver defers ``BEGIN`` until the first DML statement.
+        Without an outer transaction, ``SAVEPOINT`` becomes the outermost
+        SQLite transaction and ``RELEASE SAVEPOINT`` commits prematurely before
+        diffs and ``on_persisted_in_connection`` execute.
+        """
+        if connection.dialect.name != "sqlite":
+            return
+        dbapi_conn = getattr(connection, "connection", None)
+        driver_conn = getattr(dbapi_conn, "driver_connection", None)
+        if driver_conn is not None and not getattr(driver_conn, "in_transaction", True):
+            connection.exec_driver_sql("BEGIN")
+
+    def _find_referenced_storage_keys(
+        self,
+        connection: Connection,
+        *,
+        tenant_id: str,
+        project_id: str,
+        candidate_keys: set[str],
+    ) -> set[str]:
+        if not candidate_keys:
+            return set()
+        rows = connection.execute(
+            select(
+                DOCUMENTS_TABLE.c.storage_key,
+                DOCUMENTS_TABLE.c.managed_backup_storage_key,
+            ).where(
+                and_(
+                    DOCUMENTS_TABLE.c.tenant_id == tenant_id,
+                    DOCUMENTS_TABLE.c.project_id == project_id,
+                    or_(
+                        DOCUMENTS_TABLE.c.storage_key.in_(candidate_keys),
+                        DOCUMENTS_TABLE.c.managed_backup_storage_key.in_(
+                            candidate_keys
+                        ),
+                    ),
+                )
+            )
+        ).all()
+        referenced: set[str] = set()
+        for storage_key, backup_key in rows:
+            if storage_key is not None:
+                referenced.add(str(storage_key))
+            if backup_key is not None:
+                referenced.add(str(backup_key))
+        return referenced
+
+    def _cleanup_failed_write_blobs(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        cleanup_targets: list[tuple[str, ArtifactStore, str]],
+    ) -> int:
+        if not cleanup_targets:
+            return 0
+        candidate_keys: set[str] = set()
+        for provider, _, cleanup_storage_key in cleanup_targets:
+            candidate_keys.add(cleanup_storage_key)
+            candidate_keys.add(
+                encode_provider_storage_key(provider, cleanup_storage_key)
+            )
+        with self._engine.begin() as cleanup_connection:
+            try:
+                self._lock_project_row_for_current_version_update(
+                    cleanup_connection,
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                )
+            except ProjectNotFoundError:
+                pass
+            referenced_keys = self._find_referenced_storage_keys(
+                cleanup_connection,
+                tenant_id=tenant_id,
+                project_id=project_id,
+                candidate_keys=candidate_keys,
+            )
+            cleanup_count = 0
+            for provider, cleanup_artifact_store, cleanup_storage_key in reversed(
+                cleanup_targets
+            ):
+                encoded_cleanup_storage_key = encode_provider_storage_key(
+                    provider, cleanup_storage_key
+                )
+                if (
+                    cleanup_storage_key in referenced_keys
+                    or encoded_cleanup_storage_key in referenced_keys
+                ):
+                    continue
+                cleanup_artifact_store.delete(cleanup_storage_key)
+                cleanup_count += 1
+            return cleanup_count
 
     def _find_existing_document(
         self,
@@ -157,10 +293,33 @@ class DocumentPersistenceMixin:
         *,
         cleanup_targets: list[tuple[str, ArtifactStore, str]],
         persisted_document: DocumentRecord,
+        connection: Connection | None = None,
+        tenant_id: str | None = None,
+        project_id: str | None = None,
     ) -> int:
         referenced_storage_keys = {persisted_document.storage_key}
         if persisted_document.managed_backup_storage_key is not None:
             referenced_storage_keys.add(persisted_document.managed_backup_storage_key)
+        if (
+            connection is not None
+            and tenant_id is not None
+            and project_id is not None
+            and cleanup_targets
+        ):
+            candidate_keys: set[str] = set()
+            for provider, _, cleanup_storage_key in cleanup_targets:
+                candidate_keys.add(cleanup_storage_key)
+                candidate_keys.add(
+                    encode_provider_storage_key(provider, cleanup_storage_key)
+                )
+            referenced_storage_keys.update(
+                self._find_referenced_storage_keys(
+                    connection,
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    candidate_keys=candidate_keys,
+                )
+            )
 
         cleanup_count = 0
         for provider, cleanup_artifact_store, cleanup_storage_key in reversed(
@@ -351,8 +510,25 @@ class DocumentPersistenceMixin:
 
         cleanup_targets: list[tuple[str, ArtifactStore, str]] = []
         write_plan: ResolvedDocumentWritePlan | None = None
+        # Resolve tenant storage config outside self._engine.begin() when a resolver
+        # is attached so we never check out a second connection from a shared pool
+        # while holding the parent project row FOR UPDATE lock.
+        prefetched_write_plan: ResolvedDocumentWritePlan | None = None
+        prefetched_write_plan_error: Exception | None = None
+        if self._artifact_store_resolver is not None:
+            try:
+                prefetched_write_plan = self._resolve_document_write_plan(
+                    tenant_id=tenant_id
+                )
+            except Exception as exc:
+                prefetched_write_plan_error = exc
         try:
             with self._engine.begin() as connection:
+                self._lock_project_row_for_current_version_update(
+                    connection,
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                )
                 existing = self._find_existing_document(
                     connection=connection,
                     tenant_id=tenant_id,
@@ -478,7 +654,13 @@ class DocumentPersistenceMixin:
                     if comparison_target is not None:
                         comparison_scope = "phase_transition"
 
-                write_plan = self._resolve_document_write_plan(tenant_id=tenant_id)
+                if prefetched_write_plan_error is not None:
+                    raise prefetched_write_plan_error
+                write_plan = (
+                    prefetched_write_plan
+                    if prefetched_write_plan is not None
+                    else self._resolve_document_write_plan(tenant_id=tenant_id)
+                )
                 logger.info(
                     "Resolved document write plan for %s",
                     file_name,
@@ -580,28 +762,52 @@ class DocumentPersistenceMixin:
                     artifact_verified_at=verified_at_iso,
                 )
 
-                if current_same_class is not None:
-                    connection.execute(
-                        update(DOCUMENTS_TABLE)
-                        .where(
-                            and_(
-                                DOCUMENTS_TABLE.c.tenant_id == tenant_id,
-                                DOCUMENTS_TABLE.c.id == current_same_class.id,
+                self._ensure_physical_sqlite_transaction(connection)
+                with connection.begin_nested() as savepoint:
+                    if current_same_class is not None:
+                        connection.execute(
+                            update(DOCUMENTS_TABLE)
+                            .where(
+                                and_(
+                                    DOCUMENTS_TABLE.c.tenant_id == tenant_id,
+                                    DOCUMENTS_TABLE.c.id == current_same_class.id,
+                                )
                             )
+                            .values(is_current=False)
                         )
-                        .values(is_current=False)
-                    )
 
-                persisted_document, created = self._insert_document_metadata(
-                    connection,
-                    tenant_id=tenant_id,
-                    stored_document=stored_document,
-                )
+                    persisted_document, created = self._insert_document_metadata(
+                        connection,
+                        tenant_id=tenant_id,
+                        stored_document=stored_document,
+                    )
+                    if not created:
+                        savepoint.rollback()
+
                 if not created:
+                    refetched_row = (
+                        connection.execute(
+                            select(DOCUMENTS_TABLE)
+                            .where(
+                                and_(
+                                    DOCUMENTS_TABLE.c.tenant_id == tenant_id,
+                                    DOCUMENTS_TABLE.c.id == persisted_document.id,
+                                )
+                            )
+                            .limit(1)
+                        )
+                        .mappings()
+                        .one()
+                    )
+                    persisted_document = _document_from_mapping(refetched_row)
                     cleanup_count = self._cleanup_unreferenced_blob_writes(
                         cleanup_targets=cleanup_targets,
                         persisted_document=persisted_document,
+                        connection=connection,
+                        tenant_id=tenant_id,
+                        project_id=project_id,
                     )
+                    cleanup_targets.clear()
                     _record_document_upsert_conflict("resolved")
                     logger.info(
                         "Document upsert conflict resolved for %s",
@@ -707,10 +913,11 @@ class DocumentPersistenceMixin:
                     ],
                 },
             )
-            for _, cleanup_artifact_store, cleanup_storage_key in reversed(
-                cleanup_targets
-            ):
-                cleanup_artifact_store.delete(cleanup_storage_key)
+            self._cleanup_failed_write_blobs(
+                tenant_id=tenant_id,
+                project_id=project_id,
+                cleanup_targets=cleanup_targets,
+            )
             raise
 
     def list_documents(self, tenant_id: str, project_id: str) -> list[DocumentRecord]:

@@ -45,7 +45,10 @@ class DocumentDiffMixin:
                         DOCUMENTS_TABLE.c.is_current.is_(True),
                     )
                 )
-                .order_by(desc(DOCUMENTS_TABLE.c.created_at))
+                .order_by(
+                    desc(DOCUMENTS_TABLE.c.created_at),
+                    desc(DOCUMENTS_TABLE.c.id),
+                )
                 .limit(1)
             )
             .mappings()

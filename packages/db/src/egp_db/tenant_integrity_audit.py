@@ -349,26 +349,44 @@ def check_catalog_drift(cur: Cursor[Any]) -> CatalogDriftReport:
             ARRAY(
                 SELECT a.attname
                 FROM unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
-                JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+                JOIN pg_attribute a
+                    ON a.attrelid = t.oid
+                   AND a.attnum = k.attnum
+                   AND a.attnum > 0
+                   AND NOT a.attisdropped
                 WHERE k.ord <= ix.indnkeyatts
                 ORDER BY k.ord
-            ) AS cols
+            ) AS cols,
+            pg_get_expr(ix.indpred, ix.indrelid, true) AS predicate
         FROM pg_index ix
         JOIN pg_class t ON t.oid = ix.indrelid
         JOIN pg_class idx_cls ON idx_cls.oid = ix.indexrelid
         JOIN pg_namespace n ON n.oid = t.relnamespace
         WHERE n.nspname = 'public'
           AND ix.indisunique
+          AND ix.indisvalid
+          AND ix.indisready
+          AND ix.indislive
           AND ix.indpred IS NOT NULL
+          AND ix.indnkeyatts = ix.indnatts
+          AND NOT (0 = ANY(ix.indkey::int2[]))
         """
     )
-    live_partial_uniques: dict[tuple[str, str], tuple[str, ...]] = {
-        (str(r[0]), str(r[1])): tuple(str(c) for c in r[2]) for r in cur.fetchall()
+    live_partial_uniques: dict[tuple[str, str], tuple[tuple[str, ...], str]] = {
+        (str(r[0]), str(r[1])): (tuple(str(c) for c in r[2]), str(r[3]))
+        for r in cur.fetchall()
     }
     missing_partial_uniques_list: list[str] = []
     for spec in PARTIAL_UNIQUE_INDEXES:
         key = (spec.table_name, spec.index_name)
-        if live_partial_uniques.get(key) != spec.columns:
+        live_entry = live_partial_uniques.get(key)
+        if live_entry is None:
+            missing_partial_uniques_list.append(f"{spec.table_name}.{spec.index_name}")
+            continue
+        live_cols, live_predicate = live_entry
+        if live_cols != spec.columns or (
+            spec.predicate is not None and live_predicate != spec.predicate
+        ):
             missing_partial_uniques_list.append(f"{spec.table_name}.{spec.index_name}")
 
     return CatalogDriftReport(
