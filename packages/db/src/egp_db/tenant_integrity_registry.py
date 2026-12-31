@@ -129,6 +129,7 @@ class PartialUniqueIndexSpec:
     table_name: str
     index_name: str
     columns: tuple[str, ...]
+    predicate: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,6 +457,7 @@ TENANT_TABLE_INVENTORY: tuple[TableInventoryEntry, ...] = (
             _col("project_id"),
             _col("document_type"),
             _col("document_phase"),
+            _col("is_current"),
             _col("supersedes_document_id", True),
             _col("artifact_verification_status", True),
             _col("artifact_verified_format", True),
@@ -2063,6 +2065,12 @@ PARTIAL_UNIQUE_INDEXES: tuple[PartialUniqueIndexSpec, ...] = (
         "document_capture_attempts",
         "idx_document_capture_attempts_operation_uq",
         ("tenant_id", "operation_id"),
+    ),
+    PartialUniqueIndexSpec(
+        "documents",
+        "uq_documents_current_version_per_slot",
+        ("tenant_id", "project_id", "document_type", "document_phase"),
+        predicate="is_current IS TRUE",
     ),
     PartialUniqueIndexSpec(
         "recrawl_requests",

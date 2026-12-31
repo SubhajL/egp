@@ -676,7 +676,7 @@ class SqlCaptureCompletionRepository:
         operation_id: str,
         claim_token: str,
         fence_version: int,
-        now: datetime,
+        now: datetime | None,
     ) -> RowMapping:
         stmt = (
             select(CAPTURE_COMPLETION_OPERATIONS_TABLE)
@@ -699,8 +699,9 @@ class SqlCaptureCompletionRepository:
             or int(row["fence_version"]) != int(fence_version)
         ):
             raise CaptureCompletionFenceError("stale_fence")
+        check_now = _db_now(connection, now)
         expires_at = _as_utc(row["claim_expires_at"])
-        if expires_at is None or expires_at <= now:
+        if expires_at is None or expires_at <= check_now:
             raise CaptureCompletionFenceError("lease_expired")
         return row
 
@@ -1106,6 +1107,15 @@ class SqlCaptureCompletionRepository:
         fence_version: int,
         now: datetime | None = None,
     ) -> CaptureCompletionBindingRecord:
+        """Bind a stored document to an obligation inside an existing transaction.
+
+        Global PostgreSQL lock hierarchy: ``projects`` -> ``documents`` ->
+        ``capture_completion_operations``. When called from
+        ``DocumentPersistenceMixin.store_document`` via
+        ``on_persisted_in_connection``, the caller already holds the parent
+        ``projects`` row ``FOR UPDATE`` before this method locks
+        ``capture_completion_operations`` via ``_assert_active_fence``.
+        """
         normalized_tenant_id = normalize_uuid_string(tenant_id)
         normalized_project_id = normalize_uuid_string(project_id)
         normalized_operation_id = normalize_uuid_string(operation_id)
@@ -1226,6 +1236,12 @@ class SqlCaptureCompletionRepository:
         fence_version: int,
         now: datetime | None = None,
     ) -> CaptureCompletionBindingRecord:
+        """Standalone wrapper around ``record_stored_document_in_connection``.
+
+        Only locks ``capture_completion_operations`` (never acquires
+        ``projects``), preserving the global lock order ``projects`` ->
+        ``capture_completion_operations``.
+        """
         with self._engine.begin() as connection:
             return self.record_stored_document_in_connection(
                 connection,
@@ -1262,17 +1278,41 @@ class SqlCaptureCompletionRepository:
         normalized_operation_id = normalize_uuid_string(operation_id)
 
         with self._engine.begin() as connection:
-            effective_now = _db_now(connection, now)
+            # Enforce global lock order: projects -> capture_completion_operations
+            # before _assert_active_fence locks capture_completion_operations,
+            # eliminating AB-BA deadlocks with store_document() while preserving
+            # fence and project-mismatch exception precedence below.
+            project_stmt = (
+                select(PROJECTS_TABLE)
+                .where(
+                    and_(
+                        PROJECTS_TABLE.c.tenant_id == normalized_tenant_id,
+                        PROJECTS_TABLE.c.id == normalized_project_id,
+                    )
+                )
+                .limit(1)
+            )
+            project_row = (
+                connection.execute(_lock_clause(project_stmt, connection))
+                .mappings()
+                .first()
+            )
+            # Evaluate lease expiration using fresh post-lock database time when
+            # no explicit clock override was supplied, so waiting on projects
+            # FOR UPDATE cannot bypass lease expiry.
             op_row = self._assert_active_fence(
                 connection,
                 tenant_id=normalized_tenant_id,
                 operation_id=normalized_operation_id,
                 claim_token=claim_token,
                 fence_version=fence_version,
-                now=effective_now,
+                now=now,
             )
+            effective_now = _db_now(connection, now)
             if str(op_row["project_id"]) != normalized_project_id:
                 raise ValueError("capture_operation_project_mismatch")
+            if project_row is None:
+                raise KeyError(normalized_project_id)
             if not bool(op_row["collection_complete"]):
                 raise ValueError("capture_operation_incomplete_collection")
 
@@ -1399,25 +1439,6 @@ class SqlCaptureCompletionRepository:
                             raise ValueError("missing_document_created_audit")
 
                 verified_doc_rows.append(doc_row)
-
-            # Lock the project row consistently so concurrent winner/closure cannot race
-            project_stmt = (
-                select(PROJECTS_TABLE)
-                .where(
-                    and_(
-                        PROJECTS_TABLE.c.tenant_id == normalized_tenant_id,
-                        PROJECTS_TABLE.c.id == normalized_project_id,
-                    )
-                )
-                .limit(1)
-            )
-            project_row = (
-                connection.execute(_lock_clause(project_stmt, connection))
-                .mappings()
-                .first()
-            )
-            if project_row is None:
-                raise KeyError(normalized_project_id)
 
             # Mark all required bindings as verified inside the same atomic transaction
             for binding in required_bindings:

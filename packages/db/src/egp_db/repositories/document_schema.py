@@ -135,6 +135,16 @@ Index(
     DOCUMENTS_TABLE.c.created_at,
 )
 Index(
+    "uq_documents_current_version_per_slot",
+    DOCUMENTS_TABLE.c.tenant_id,
+    DOCUMENTS_TABLE.c.project_id,
+    DOCUMENTS_TABLE.c.document_type,
+    DOCUMENTS_TABLE.c.document_phase,
+    unique=True,
+    postgresql_where=DOCUMENTS_TABLE.c.is_current.is_(True),
+    sqlite_where=DOCUMENTS_TABLE.c.is_current.is_(True),
+)
+Index(
     "idx_diffs_project",
     DOCUMENT_DIFFS_TABLE.c.tenant_id,
     DOCUMENT_DIFFS_TABLE.c.project_id,

@@ -400,7 +400,7 @@ def test_registry_covers_all_required_categories_and_exports_clean_inventory() -
     assert payload["schema_version"] == 1
     assert len(TENANT_TABLE_INVENTORY) == 45
     assert len(PHYSICAL_FOREIGN_KEYS) == 86
-    assert len(PARTIAL_UNIQUE_INDEXES) == 3
+    assert len(PARTIAL_UNIQUE_INDEXES) == 4
 
     present_categories = {entry.category for entry in TENANT_TABLE_INVENTORY}
     assert present_categories == set(REQUIRED_CATEGORIES)
