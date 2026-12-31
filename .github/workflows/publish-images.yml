@@ -1,19 +1,329 @@
-name: Publish Container Images (Quarantined)
+name: Promote Verified Container Images
 
 on:
   workflow_dispatch:
+    inputs:
+      git_sha:
+        description: Exact 40-character lowercase Git commit SHA qualified on main CI
+        required: true
+        type: string
+      ci_run_id:
+        description: Passing CI Pipeline workflow run ID for git_sha on main
+        required: true
+        type: string
+      promotion_target:
+        description: Promotion destination (rehearsal by default; production requires admin gate)
+        required: true
+        type: choice
+        default: rehearsal
+        options:
+          - rehearsal
+          - production
+      allow_placeholder_web_domains:
+        description: Explicitly permit placeholder web domains for rehearsal promotion only
+        required: false
+        type: boolean
+        default: false
+      acceptance_ref:
+        description: Acceptance/change ticket reference (required for production promotion)
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: promote-${{ inputs.promotion_target }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  quarantined:
-    name: Promotion quarantined pending PR-4C-2
+  verify-candidate:
+    name: verify-candidate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      ci_run_attempt: ${{ steps.qual.outputs.ci_run_attempt }}
+      artifact_id: ${{ steps.qual.outputs.artifact_id }}
+      artifact_digest: ${{ steps.qual.outputs.artifact_digest }}
+      manifest_sha256: ${{ steps.verify.outputs.manifest_sha256 }}
 
     steps:
-      - name: Reject unverified direct publish
+      - name: Assert protected main dispatcher ref
+        env:
+          INPUT_GIT_SHA: ${{ inputs.git_sha }}
+          INPUT_CI_RUN_ID: ${{ inputs.ci_run_id }}
+          INPUT_PROMOTION_TARGET: ${{ inputs.promotion_target }}
         run: |
-          echo "Direct image rebuild-and-push on push to main is quarantined pending PR-4C-2 verified candidate promotion." >&2
-          echo "Use qualified CI release-candidates-<sha> bundles once PR-4C-2 lands." >&2
-          exit 1
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "publish-images.yml must run from refs/heads/main (got ${GITHUB_REF})" >&2
+            exit 1
+          fi
+          if [[ ! "${INPUT_GIT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "inputs.git_sha must be an exact 40-char lowercase SHA" >&2
+            exit 1
+          fi
+          if [[ ! "${INPUT_CI_RUN_ID}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "inputs.ci_run_id must be a positive integer" >&2
+            exit 1
+          fi
+          if [[ "${INPUT_PROMOTION_TARGET}" != "rehearsal" && "${INPUT_PROMOTION_TARGET}" != "production" ]]; then
+            echo "unsupported promotion_target: ${INPUT_PROMOTION_TARGET}" >&2
+            exit 1
+          fi
+
+      - name: Checkout immutable protected main verifier
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Fetch and verify attempt-bound CI qualification
+        id: qual
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_GIT_SHA: ${{ inputs.git_sha }}
+          INPUT_CI_RUN_ID: ${{ inputs.ci_run_id }}
+        run: |
+          set -euo pipefail
+          qual_dir="${RUNNER_TEMP}/ci-qual"
+          mkdir -p -m 0700 "${qual_dir}"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${INPUT_CI_RUN_ID}" > "${qual_dir}/run.json"
+          run_attempt="$(python3 -I -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["run_attempt"])' "${qual_dir}/run.json")"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${INPUT_CI_RUN_ID}/attempts/${run_attempt}/jobs?per_page=100" > "${qual_dir}/jobs.json"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${INPUT_CI_RUN_ID}/artifacts?per_page=100" > "${qual_dir}/artifacts.json"
+
+          python3 -I -B "${GITHUB_WORKSPACE}/scripts/release_manifest.py" verify-qualification \
+            --expected-git-sha "${INPUT_GIT_SHA}" \
+            --expected-repository "${GITHUB_REPOSITORY}" \
+            --run-json "${qual_dir}/run.json" \
+            --jobs-json "${qual_dir}/jobs.json" \
+            --artifacts-json "${qual_dir}/artifacts.json" \
+            --output "${qual_dir}/qualification-summary.json"
+
+          artifact_id="$(python3 -I -B "${GITHUB_WORKSPACE}/scripts/release_manifest.py" verify-qualification \
+            --expected-git-sha "${INPUT_GIT_SHA}" \
+            --expected-repository "${GITHUB_REPOSITORY}" \
+            --run-json "${qual_dir}/run.json" \
+            --jobs-json "${qual_dir}/jobs.json" \
+            --artifacts-json "${qual_dir}/artifacts.json" \
+            --print-artifact-id)"
+          artifact_digest="$(python3 -I -B "${GITHUB_WORKSPACE}/scripts/release_manifest.py" verify-qualification \
+            --expected-git-sha "${INPUT_GIT_SHA}" \
+            --expected-repository "${GITHUB_REPOSITORY}" \
+            --run-json "${qual_dir}/run.json" \
+            --jobs-json "${qual_dir}/jobs.json" \
+            --artifacts-json "${qual_dir}/artifacts.json" \
+            --print-artifact-digest)"
+
+          if [[ -z "${artifact_digest}" ]]; then
+            echo "candidate artifact metadata is missing required SHA-256 digest" >&2
+            exit 1
+          fi
+
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "${qual_dir}/candidate.zip"
+          python3 -I -B "${GITHUB_WORKSPACE}/scripts/release_manifest.py" extract-bundle \
+            --zip "${qual_dir}/candidate.zip" \
+            --dest-dir "${RUNNER_TEMP}/candidate-bundle" \
+            --expected-zip-sha256 "${artifact_digest}"
+
+          printf 'ci_run_attempt=%s\n' "${run_attempt}" >> "${GITHUB_OUTPUT}"
+          printf 'artifact_id=%s\n' "${artifact_id}" >> "${GITHUB_OUTPUT}"
+          printf 'artifact_digest=%s\n' "${artifact_digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: Materialize candidate commit as unexecuted data and verify bundle
+        id: verify
+        env:
+          INPUT_GIT_SHA: ${{ inputs.git_sha }}
+          INPUT_PROMOTION_TARGET: ${{ inputs.promotion_target }}
+          INPUT_ALLOW_PLACEHOLDER_WEB_DOMAINS: ${{ inputs.allow_placeholder_web_domains }}
+        run: |
+          set -euo pipefail
+          qual_dir="${RUNNER_TEMP}/ci-qual"
+          candidate_src="${RUNNER_TEMP}/candidate-src"
+          git fetch --depth=1 origin "${INPUT_GIT_SHA}"
+          git worktree add --detach "${candidate_src}" FETCH_HEAD
+
+          verify_args=(
+            --manifest "${RUNNER_TEMP}/candidate-bundle/release-manifest.json"
+            --bundle-dir "${RUNNER_TEMP}/candidate-bundle"
+            --repo-root "${candidate_src}"
+            --expected-git-sha "${INPUT_GIT_SHA}"
+            --expected-repository "${GITHUB_REPOSITORY}"
+            --run-json "${qual_dir}/run.json"
+            --jobs-json "${qual_dir}/jobs.json"
+            --artifacts-json "${qual_dir}/artifacts.json"
+            --promotion-target "${INPUT_PROMOTION_TARGET}"
+          )
+          if [[ "${INPUT_ALLOW_PLACEHOLDER_WEB_DOMAINS}" == "true" ]]; then
+            verify_args+=(--allow-placeholder-web-domains)
+          fi
+          python3 -I -B "${GITHUB_WORKSPACE}/scripts/release_manifest.py" verify --purpose promotion "${verify_args[@]}"
+
+          manifest_sha256="$(sha256sum "${RUNNER_TEMP}/candidate-bundle/release-manifest.json" | awk '{print $1}')"
+          printf 'manifest_sha256=%s\n' "${manifest_sha256}" >> "${GITHUB_OUTPUT}"
+
+  promote-images:
+    name: promote-images
+    needs: [verify-candidate]
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.promotion_target == 'production' && 'production-image-promotion' || 'rehearsal-image-promotion' }}
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+
+    steps:
+      - name: Enforce protected main ref and admin production promotion gate
+        env:
+          INPUT_GIT_SHA: ${{ inputs.git_sha }}
+          INPUT_CI_RUN_ID: ${{ inputs.ci_run_id }}
+          INPUT_PROMOTION_TARGET: ${{ inputs.promotion_target }}
+          INPUT_ACCEPTANCE_REF: ${{ inputs.acceptance_ref }}
+          EGP_PRODUCTION_IMAGE_PROMOTION_ENABLED: ${{ vars.EGP_PRODUCTION_IMAGE_PROMOTION_ENABLED }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "promote-images must run from refs/heads/main (got ${GITHUB_REF})" >&2
+            exit 1
+          fi
+          if [[ "${INPUT_PROMOTION_TARGET}" == "production" ]]; then
+            if [[ "${EGP_PRODUCTION_IMAGE_PROMOTION_ENABLED:-}" != "true" ]]; then
+              echo "Production image promotion is disabled (vars.EGP_PRODUCTION_IMAGE_PROMOTION_ENABLED != 'true')." >&2
+              exit 1
+            fi
+            if [[ -z "${INPUT_ACCEPTANCE_REF//[[:space:]]/}" ]]; then
+              echo "Production image promotion requires a non-empty acceptance_ref input." >&2
+              exit 1
+            fi
+          fi
+
+      - name: Checkout immutable protected main promoter
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Install skopeo
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+
+      - name: Re-verify qualification, extract bundle, and promote verified digests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_GIT_SHA: ${{ inputs.git_sha }}
+          INPUT_CI_RUN_ID: ${{ inputs.ci_run_id }}
+          INPUT_PROMOTION_TARGET: ${{ inputs.promotion_target }}
+          INPUT_ALLOW_PLACEHOLDER_WEB_DOMAINS: ${{ inputs.allow_placeholder_web_domains }}
+          INPUT_ACCEPTANCE_REF: ${{ inputs.acceptance_ref }}
+          VERIFIED_CI_RUN_ATTEMPT: ${{ needs.verify-candidate.outputs.ci_run_attempt }}
+          VERIFIED_ARTIFACT_ID: ${{ needs.verify-candidate.outputs.artifact_id }}
+          VERIFIED_ARTIFACT_DIGEST: ${{ needs.verify-candidate.outputs.artifact_digest }}
+          VERIFIED_MANIFEST_SHA256: ${{ needs.verify-candidate.outputs.manifest_sha256 }}
+          EGP_PRODUCTION_IMAGE_PROMOTION_ENABLED: ${{ vars.EGP_PRODUCTION_IMAGE_PROMOTION_ENABLED }}
+        run: |
+          set -euo pipefail
+          qual_dir="${RUNNER_TEMP}/ci-qual"
+          receipt_dir="${RUNNER_TEMP}/promotion-receipt"
+          mkdir -p -m 0700 "${qual_dir}" "${receipt_dir}"
+
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${INPUT_CI_RUN_ID}" > "${qual_dir}/run.json"
+          run_attempt="$(python3 -I -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["run_attempt"])' "${qual_dir}/run.json")"
+          if [[ "${run_attempt}" != "${VERIFIED_CI_RUN_ATTEMPT}" ]]; then
+            echo "CI run_attempt drifted between verify-candidate (${VERIFIED_CI_RUN_ATTEMPT}) and promote-images (${run_attempt})" >&2
+            exit 1
+          fi
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${INPUT_CI_RUN_ID}/attempts/${run_attempt}/jobs?per_page=100" > "${qual_dir}/jobs.json"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${INPUT_CI_RUN_ID}/artifacts?per_page=100" > "${qual_dir}/artifacts.json"
+
+          artifact_id="$(python3 -I -B "${GITHUB_WORKSPACE}/scripts/release_manifest.py" verify-qualification \
+            --expected-git-sha "${INPUT_GIT_SHA}" \
+            --expected-repository "${GITHUB_REPOSITORY}" \
+            --run-json "${qual_dir}/run.json" \
+            --jobs-json "${qual_dir}/jobs.json" \
+            --artifacts-json "${qual_dir}/artifacts.json" \
+            --print-artifact-id)"
+          artifact_digest="$(python3 -I -B "${GITHUB_WORKSPACE}/scripts/release_manifest.py" verify-qualification \
+            --expected-git-sha "${INPUT_GIT_SHA}" \
+            --expected-repository "${GITHUB_REPOSITORY}" \
+            --run-json "${qual_dir}/run.json" \
+            --jobs-json "${qual_dir}/jobs.json" \
+            --artifacts-json "${qual_dir}/artifacts.json" \
+            --print-artifact-digest)"
+
+          if [[ -z "${artifact_digest}" || "${artifact_id}" != "${VERIFIED_ARTIFACT_ID}" || "${artifact_digest}" != "${VERIFIED_ARTIFACT_DIGEST}" ]]; then
+            echo "candidate artifact identity drifted between verify-candidate and promote-images" >&2
+            exit 1
+          fi
+
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "${qual_dir}/candidate.zip"
+          python3 -I -B "${GITHUB_WORKSPACE}/scripts/release_manifest.py" extract-bundle \
+            --zip "${qual_dir}/candidate.zip" \
+            --dest-dir "${RUNNER_TEMP}/candidate-bundle" \
+            --expected-zip-sha256 "${artifact_digest}"
+
+          manifest_sha256="$(sha256sum "${RUNNER_TEMP}/candidate-bundle/release-manifest.json" | awk '{print $1}')"
+          if [[ "${manifest_sha256}" != "${VERIFIED_MANIFEST_SHA256}" ]]; then
+            echo "release-manifest.json sha256 drifted between verify-candidate and promote-images" >&2
+            exit 1
+          fi
+
+          candidate_src="${RUNNER_TEMP}/candidate-src"
+          git fetch --depth=1 origin "${INPUT_GIT_SHA}"
+          git worktree add --detach "${candidate_src}" FETCH_HEAD
+
+          if [[ "${INPUT_PROMOTION_TARGET}" == "production" ]]; then
+            promotion_env="production-image-promotion"
+          else
+            promotion_env="rehearsal-image-promotion"
+          fi
+
+          printf '%s' "${GITHUB_TOKEN}" | skopeo login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+          promote_args=(
+            --manifest "${RUNNER_TEMP}/candidate-bundle/release-manifest.json"
+            --bundle-dir "${RUNNER_TEMP}/candidate-bundle"
+            --repo-root "${candidate_src}"
+            --expected-git-sha "${INPUT_GIT_SHA}"
+            --expected-repository "${GITHUB_REPOSITORY}"
+            --run-json "${qual_dir}/run.json"
+            --jobs-json "${qual_dir}/jobs.json"
+            --artifacts-json "${qual_dir}/artifacts.json"
+            --promotion-target "${INPUT_PROMOTION_TARGET}"
+            --promotion-run-id "${GITHUB_RUN_ID}"
+            --promotion-run-attempt "${GITHUB_RUN_ATTEMPT}"
+            --promotion-ref "${GITHUB_REF}"
+            --promotion-environment "${promotion_env}"
+            --output-receipt "${receipt_dir}/promotion-receipt.json"
+          )
+          if [[ "${INPUT_ALLOW_PLACEHOLDER_WEB_DOMAINS}" == "true" ]]; then
+            promote_args+=(--allow-placeholder-web-domains)
+          fi
+          if [[ "${EGP_PRODUCTION_IMAGE_PROMOTION_ENABLED:-}" == "true" ]]; then
+            promote_args+=(--production-promotion-enabled)
+          fi
+          if [[ -n "${INPUT_ACCEPTANCE_REF}" ]]; then
+            promote_args+=(--acceptance-ref="${INPUT_ACCEPTANCE_REF}")
+          fi
+
+          python3 -I -B "${GITHUB_WORKSPACE}/scripts/release_manifest.py" promote "${promote_args[@]}"
+          cp "${RUNNER_TEMP}/candidate-bundle/release-manifest.json" "${receipt_dir}/release-manifest.json"
+
+      - name: Upload promotion receipt bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: promotion-receipt-${{ inputs.promotion_target }}-${{ inputs.git_sha }}
+          path: |
+            ${{ runner.temp }}/promotion-receipt/promotion-receipt.json
+            ${{ runner.temp }}/promotion-receipt/release-manifest.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 90

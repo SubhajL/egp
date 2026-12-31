@@ -1884,8 +1884,45 @@ def verify_release_and_topology(
         manifest_obj, manifest_err = _load_strict_json_file(release_manifest_path)
         if manifest_obj is None:
             errors.append(f"release_manifest_invalid:{manifest_err}")
-        elif manifest_obj.get("release_sha") != expected_release_sha:
-            errors.append("release_manifest_sha_conflict")
+        else:
+            scripts_dir = str(REPO_ROOT / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            try:
+                import release_manifest as _release_manifest_mod
+
+                _release_manifest_mod.validate_release_manifest_structure(manifest_obj)
+            except Exception:
+                errors.append("release_manifest_schema_invalid")
+            else:
+                if manifest_obj.get("git_sha") != expected_release_sha:
+                    errors.append("release_manifest_sha_conflict")
+                manifest_roles = manifest_obj.get("roles")
+                ev_roles = evidence.get("role_revisions")
+                if isinstance(manifest_roles, Mapping) and isinstance(
+                    ev_roles, Mapping
+                ):
+                    for role in PYTHON_ROLES:
+                        ev_role = ev_roles.get(role)
+                        man_role = manifest_roles.get(role)
+                        if not isinstance(ev_role, Mapping) or not isinstance(
+                            man_role, Mapping
+                        ):
+                            errors.append(f"role_{role}_manifest_binding_missing")
+                            continue
+                        allowed_digests = {
+                            man_role.get("config_digest"),
+                            man_role.get("manifest_digest"),
+                        }
+                        img_id = ev_role.get("image_id")
+                        container_img_id = ev_role.get("container_image_id")
+                        if (
+                            not isinstance(img_id, str)
+                            or not isinstance(container_img_id, str)
+                            or img_id not in allowed_digests
+                            or container_img_id not in allowed_digests
+                        ):
+                            errors.append(f"role_{role}_manifest_digest_mismatch")
 
     if errors:
         return GateResult(
@@ -1908,6 +1945,7 @@ def verify_gc_c1_receipt(
     target_deployment: str | None,
     verified_manifest_sha256: str | None,
     expected_completion_protocol: str = "c1-v1",
+    release_manifest_path: Path | None = None,
     now: datetime | None = None,
 ) -> GateResult:
     if expected_completion_protocol not in GC_C1_ALLOWED_COMPLETION_PROTOCOLS:
@@ -2075,6 +2113,30 @@ def verify_gc_c1_receipt(
                 errors.append(f"signoff_{role}_signed_at_invalid")
             elif issued_at is not None and signed_at > issued_at:
                 errors.append(f"signoff_{role}_signed_after_issued")
+
+    if release_manifest_path is not None:
+        manifest_obj, manifest_err = _load_strict_json_file(release_manifest_path)
+        if manifest_obj is None:
+            errors.append(f"release_manifest_invalid:{manifest_err}")
+        else:
+            scripts_dir = str(REPO_ROOT / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            try:
+                import release_manifest as _release_manifest_mod
+
+                cap = _release_manifest_mod.verify_capture_completion_capability(
+                    manifest_obj
+                )
+            except Exception:
+                errors.append("release_manifest_c1_capability_invalid")
+            else:
+                if manifest_obj.get("git_sha") != expected_release_sha:
+                    errors.append("release_manifest_sha_conflict")
+                if cap["migrations_manifest_sha256"] != verified_manifest_sha256:
+                    errors.append("release_manifest_migration_ledger_conflict")
+                if cap["completion_protocol_version"] != receipt_protocol:
+                    errors.append("release_manifest_completion_protocol_conflict")
 
     if errors:
         return GateResult(
@@ -2332,6 +2394,7 @@ def run_launch_gates(config: LaunchGateConfig) -> LaunchGateSummary:
         target_deployment=config.target_deployment,
         verified_manifest_sha256=verified_manifest_sha,
         expected_completion_protocol=config.expected_completion_protocol,
+        release_manifest_path=config.release_manifest_path,
     )
 
     prereq_code, _ = evaluate_gate_inventory(

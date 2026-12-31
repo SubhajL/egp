@@ -181,6 +181,29 @@ Next-PR gate:
 
 - Exactly one Chrome process is confirmed during at least one live crawl.
 
+## Promoted Digest-Pinned Releases (PR-4C-2)
+
+Production deployments use immutable `@sha256:...` images promoted from qualified `main` CI
+candidate bundles via `.github/workflows/publish-images.yml`. `scripts/release_compose.sh`
+fails closed by default and requires `--release-manifest`, `--promotion-receipt`, and
+`--promotion-authority`:
+
+```bash
+./scripts/release_compose.sh \
+  --release-manifest /path/to/release-manifest.json \
+  --promotion-receipt /path/to/promotion-receipt.json \
+  --promotion-authority /path/to/promotion-authority.json \
+  --env-file /etc/egp/egp.env \
+  up -d
+```
+
+The promoted overlay [`docker-compose.promoted.yml`](../docker-compose.promoted.yml) strips all
+inherited `build:` sections (`build: !reset null`), enforces `pull_policy: always` on the
+verified `@sha256:...` image references, and injects `--no-build` on `up`. Because
+`pull_policy: always` pulls by immutable digest, production hosts require registry connectivity
+during deploys and rollbacks. For segregated emergency source-build fallback, operators must
+explicitly pass `--allow-legacy-source-build`.
+
 ## Rollback
 
 > When rolling back **past** the U7c release, stop `crawler-agent-inbox-executor`
@@ -203,14 +226,25 @@ only for a topology-compatible rollback target that still defines all five curre
 ```bash
 # Stop BEFORE checking out the rollback SHA so a retired executor cannot remain
 # active as an orphan. The target SHA used below must still define all five current
-# Python services; pre-U7c targets require the separately approved historical
-# image/digest procedure described above.
+# Python services AND match the database's applied migration ledger (including 041/042+);
+# otherwise hold admissions_off (pause-and-fix-forward).
 docker compose --env-file .deploy/egp.env stop webhook-executor discovery-executor crawler-agent-inbox-executor
-git worktree add --detach ../egp-rollback <previous-release-sha>
-./scripts/release_compose.sh --source-root ../egp-rollback --project-name egp --env-file "$PWD/.deploy/egp.env" up -d --build --remove-orphans api webhook-executor discovery-executor crawler-agent-inbox-executor
+git worktree add --detach ../egp-rollback <previous-c1-compatible-release-sha>
+./scripts/release_compose.sh \
+  --source-root ../egp-rollback \
+  --release-manifest /path/to/rollback-release-manifest.json \
+  --promotion-receipt /path/to/rollback-promotion-receipt.json \
+  --promotion-authority /path/to/rollback-promotion-authority.json \
+  --project-name egp \
+  --env-file "$PWD/.deploy/egp.env" \
+  up -d --remove-orphans api webhook-executor discovery-executor crawler-agent-inbox-executor
 curl -fsS https://api.example.com/ready
 git worktree remove ../egp-rollback
 ```
+
+> Segregated legacy source-build fallback requires explicitly passing
+> `--allow-legacy-source-build` (mutually exclusive with `--release-manifest` /
+> `--promotion-receipt`).
 
 The current release keeps the trusted driver available while it builds the clean detached rollback
 worktree. A revision may predate the wrapper itself only when it remains topology-compatible and

@@ -43,3 +43,13 @@ services:
         EGP_RELEASE_SHA: ${EGP_RELEASE_SHA:?use scripts/release_compose.sh for production builds}
     environment:
       EGP_RELEASE_SHA: ${EGP_RELEASE_SHA:?use scripts/release_compose.sh for production builds}
+
+  web:
+    profiles: ["single-host"]
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+      args:
+        EGP_RELEASE_SHA: ${EGP_RELEASE_SHA:?use scripts/release_compose.sh for production builds}
+    environment:
+      EGP_RELEASE_SHA: ${EGP_RELEASE_SHA:?use scripts/release_compose.sh for production builds}

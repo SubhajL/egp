@@ -725,3 +725,179 @@ Keep activation reversible. Do not claim the HTTP crawler-agent architecture, mu
 concurrency, fault injection, RLS, or broader production readiness from this Track B + C campaign.
 Merging this source change does not execute either live canary, deploy a release, or activate the
 Mac watcher; those remain separately authorized runtime operations requiring the evidence above.
+
+## Promoted Digest-Pinned Release Path (PR-4C-2)
+
+Sections 1–10 above record the historical Track B + C source-build campaign (which now requires
+explicit `--allow-legacy-source-build`). For releases promoted via
+`.github/workflows/publish-images.yml`, `scripts/release_compose.sh` defaults to promoted
+digest-pinned mode (`docker-compose.promoted.yml`, `build: !reset null`, `pull_policy: always`).
+
+### Executable promoted deployment & verification sequence
+
+1. Assemble authenticated promotion-run authority metadata (`jobs_total_count`,
+   `artifacts_total_count`, `receipt_sha256`, `production_acceptance_ref`) directly from GitHub
+   Actions and download the exact `promotion-receipt-production-<sha>` artifact ZIP:
+
+```bash
+set -euo pipefail
+PROMO_RUN_ID="<promotion-run-id>"
+PROMO_RUN_ATTEMPT="<promotion-run-attempt>"
+PROMOTED_SHA="<40-hex-sha>"
+ACCEPTANCE_REF="<production-acceptance-ref>"
+EVIDENCE_DIR="<private-evidence-dir>"
+
+gh api "repos/SubhajL/egp/actions/runs/${PROMO_RUN_ID}" \
+  > "${EVIDENCE_DIR}/promo-run.json"
+gh api --paginate \
+  "repos/SubhajL/egp/actions/runs/${PROMO_RUN_ID}/attempts/${PROMO_RUN_ATTEMPT}/jobs?per_page=100" \
+  | jq -s '{jobs_total_count: (.[0].total_count // 0), jobs: [.[].jobs[]]}' \
+  > "${EVIDENCE_DIR}/promo-jobs.json"
+gh api --paginate \
+  "repos/SubhajL/egp/actions/runs/${PROMO_RUN_ID}/artifacts?per_page=100" \
+  | jq -s '{artifacts_total_count: (.[0].total_count // 0), artifacts: [.[].artifacts[]]}' \
+  > "${EVIDENCE_DIR}/promo-artifacts.json"
+
+PROMO_ARTIFACT_ID="$(
+  jq -er --arg name "promotion-receipt-production-${PROMOTED_SHA}" '
+    [.artifacts[] | select(.name == $name)]
+    | if length == 1 then .[0].id else error("expected exactly one promotion receipt artifact") end
+  ' "${EVIDENCE_DIR}/promo-artifacts.json"
+)"
+gh api "repos/SubhajL/egp/actions/artifacts/${PROMO_ARTIFACT_ID}/zip" \
+  > "${EVIDENCE_DIR}/promotion-receipt-production-${PROMOTED_SHA}.zip"
+unzip -o -j "${EVIDENCE_DIR}/promotion-receipt-production-${PROMOTED_SHA}.zip" \
+  promotion-receipt.json release-manifest.json -d "${EVIDENCE_DIR}"
+RECEIPT_SHA256="$(
+  .venv/bin/python -I -B -c \
+    'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' \
+    "${EVIDENCE_DIR}/promotion-receipt.json"
+)"
+
+jq -n \
+  --slurpfile run "${EVIDENCE_DIR}/promo-run.json" \
+  --slurpfile jobs "${EVIDENCE_DIR}/promo-jobs.json" \
+  --slurpfile arts "${EVIDENCE_DIR}/promo-artifacts.json" \
+  --arg receipt_sha256 "${RECEIPT_SHA256}" \
+  --arg acceptance_ref "${ACCEPTANCE_REF}" \
+  '{
+    repository: "SubhajL/egp",
+    run: $run[0],
+    jobs: $jobs[0].jobs,
+    jobs_total_count: $jobs[0].jobs_total_count,
+    artifacts: $arts[0].artifacts,
+    artifacts_total_count: $arts[0].artifacts_total_count,
+    receipt_sha256: $receipt_sha256,
+    production_acceptance_ref: $acceptance_ref
+  }' > "${EVIDENCE_DIR}/promotion-authority.json"
+```
+
+2. Cryptographically verify the downloaded promotion artifact ZIP (`--promotion-artifact-zip`),
+   receipt, authority, and release manifest before pulling or running Compose:
+
+```bash
+.venv/bin/python -I -B scripts/release_manifest.py verify \
+  --purpose deployment \
+  --manifest "${EVIDENCE_DIR}/release-manifest.json" \
+  --promotion-receipt "${EVIDENCE_DIR}/promotion-receipt.json" \
+  --promotion-authority "${EVIDENCE_DIR}/promotion-authority.json" \
+  --promotion-artifact-zip "${EVIDENCE_DIR}/promotion-receipt-production-${PROMOTED_SHA}.zip" \
+  --expected-git-sha "${PROMOTED_SHA}" \
+  --promotion-target production
+```
+
+3. Resolve immutable `@sha256:...` image references by service key from `promotion-receipt.json`
+   (never via `-<service>` tag suffixes), pull those exact digests, and smoke-verify runtime
+   images against `PROMOTED_SHA`:
+
+```bash
+set -euo pipefail
+PROMOTED_API_IMAGE="$(jq -er '.roles["api"].image_ref' "${EVIDENCE_DIR}/promotion-receipt.json")"
+PROMOTED_WORKER_IMAGE="$(jq -er '.roles["discovery-executor"].image_ref' "${EVIDENCE_DIR}/promotion-receipt.json")"
+
+docker pull "$PROMOTED_API_IMAGE"
+docker pull "$PROMOTED_WORKER_IMAGE"
+EGP_EXPECTED_RELEASE_SHA="$PROMOTED_SHA" \
+  ./scripts/smoke_runtime_images.sh "$PROMOTED_API_IMAGE" "$PROMOTED_WORKER_IMAGE"
+```
+
+4. Run the one-off migration, stop `discovery-executor` before targeted `up -d --no-deps`, prove
+   immutable container-image identity for both non-running roles (`migrate`, `discovery-executor`)
+   and zero running `discovery-executor` containers, then run `check_launch_gates.sh` with
+   `--release-manifest` (append the PostgreSQL tunnel flag to `release_compose.sh` when targeting a
+   remote tunnel host):
+
+```bash
+./scripts/release_compose.sh \
+  --release-manifest "${EVIDENCE_DIR}/release-manifest.json" \
+  --promotion-receipt "${EVIDENCE_DIR}/promotion-receipt.json" \
+  --promotion-authority "${EVIDENCE_DIR}/promotion-authority.json" \
+  --env-file /etc/egp/egp.env \
+  run --rm migrate
+
+./scripts/release_compose.sh \
+  --release-manifest "${EVIDENCE_DIR}/release-manifest.json" \
+  --promotion-receipt "${EVIDENCE_DIR}/promotion-receipt.json" \
+  --promotion-authority "${EVIDENCE_DIR}/promotion-authority.json" \
+  --env-file /etc/egp/egp.env \
+  stop discovery-executor &&
+./scripts/release_compose.sh \
+  --release-manifest "${EVIDENCE_DIR}/release-manifest.json" \
+  --promotion-receipt "${EVIDENCE_DIR}/promotion-receipt.json" \
+  --promotion-authority "${EVIDENCE_DIR}/promotion-authority.json" \
+  --env-file /etc/egp/egp.env \
+  up -d --no-deps api webhook-executor crawler-agent-inbox-executor
+
+(
+  set -euo pipefail
+  MIGRATE_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$PROMOTED_API_IMAGE")"
+  DISCOVERY_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$PROMOTED_WORKER_IMAGE")"
+  [[ "$MIGRATE_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+  [[ "$DISCOVERY_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+  ./scripts/release_compose.sh \
+    --release-manifest "${EVIDENCE_DIR}/release-manifest.json" \
+    --promotion-receipt "${EVIDENCE_DIR}/promotion-receipt.json" \
+    --promotion-authority "${EVIDENCE_DIR}/promotion-authority.json" \
+    --env-file /etc/egp/egp.env \
+    run --no-deps --no-TTY \
+    --name egp-promoted-migrate-identity --entrypoint /bin/true migrate
+  ./scripts/release_compose.sh \
+    --release-manifest "${EVIDENCE_DIR}/release-manifest.json" \
+    --promotion-receipt "${EVIDENCE_DIR}/promotion-receipt.json" \
+    --promotion-authority "${EVIDENCE_DIR}/promotion-authority.json" \
+    --env-file /etc/egp/egp.env \
+    run --no-deps --no-TTY \
+    --name egp-promoted-discovery-identity --entrypoint /bin/true discovery-executor
+
+  MIGRATE_CONTAINER_IMAGE_ID="$(
+    docker inspect --type container --format '{{.Image}}' egp-promoted-migrate-identity
+  )"
+  DISCOVERY_CONTAINER_IMAGE_ID="$(
+    docker inspect --type container --format '{{.Image}}' egp-promoted-discovery-identity
+  )"
+  test "$MIGRATE_CONTAINER_IMAGE_ID" = "$MIGRATE_IMAGE_ID"
+  test "$DISCOVERY_CONTAINER_IMAGE_ID" = "$DISCOVERY_IMAGE_ID"
+  docker rm -f egp-promoted-migrate-identity egp-promoted-discovery-identity
+
+  RUNNING_DISCOVERY="$(
+    ./scripts/release_compose.sh \
+      --release-manifest "${EVIDENCE_DIR}/release-manifest.json" \
+      --promotion-receipt "${EVIDENCE_DIR}/promotion-receipt.json" \
+      --promotion-authority "${EVIDENCE_DIR}/promotion-authority.json" \
+      --env-file /etc/egp/egp.env \
+      ps --status running --services discovery-executor
+  )"
+  test -z "$RUNNING_DISCOVERY"
+)
+
+./scripts/check_launch_gates.sh \
+  --profile supervised-legacy \
+  --expected-release-sha "${PROMOTED_SHA}" \
+  --release-manifest "${EVIDENCE_DIR}/release-manifest.json" \
+  --runtime-evidence "${EVIDENCE_DIR}/runtime-evidence.json" \
+  --gc-c1-receipt "${EVIDENCE_DIR}/gc-c1-receipt.json" \
+  --target-deployment "<target-deployment>" \
+  --worker-metrics-file "${EVIDENCE_DIR}/worker-metrics.prom" \
+  --max-concurrent-runs-cap 1
+```
