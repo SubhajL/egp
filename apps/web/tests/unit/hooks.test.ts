@@ -74,11 +74,21 @@ describe("fetchCurrentSession", () => {
     expect(clearStoredCurrentSession).not.toHaveBeenCalled();
   });
 
-  it("clears only unauthorized sessions", async () => {
-    fetchMe.mockRejectedValue(new ApiError(401, "unauthorized"));
+  it("clears unauthorized and forbidden sessions", async () => {
+    fetchMe.mockRejectedValueOnce(new ApiError(401, "unauthorized"));
 
     await expect(fetchCurrentSession()).rejects.toEqual(new ApiError(401, "unauthorized"));
     expect(clearStoredCurrentSession).toHaveBeenCalledTimes(1);
+    expect(writeStoredCurrentSession).not.toHaveBeenCalled();
+
+    fetchMe.mockRejectedValueOnce(
+      new ApiError(403, "customer access is disabled", "pilot_customer_access_denied"),
+    );
+
+    await expect(fetchCurrentSession()).rejects.toEqual(
+      new ApiError(403, "customer access is disabled", "pilot_customer_access_denied"),
+    );
+    expect(clearStoredCurrentSession).toHaveBeenCalledTimes(2);
     expect(writeStoredCurrentSession).not.toHaveBeenCalled();
   });
 
@@ -92,8 +102,14 @@ describe("fetchCurrentSession", () => {
 });
 
 describe("shouldRetryCurrentSession", () => {
-  it("does not retry unauthorized sessions", () => {
+  it("does not retry unauthorized or forbidden sessions", () => {
     expect(shouldRetryCurrentSession(0, new ApiError(401, "unauthorized"))).toBe(false);
+    expect(
+      shouldRetryCurrentSession(
+        0,
+        new ApiError(403, "user not invited", "pilot_user_not_invited"),
+      ),
+    ).toBe(false);
   });
 
   it("retries transient failures only a bounded number of times", () => {

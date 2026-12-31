@@ -183,6 +183,13 @@ def _actor_subject_from_request(request: Request) -> str:
     return "manual-operator"
 
 
+def _actor_email_from_request(request: Request) -> str | None:
+    auth_context = getattr(request.state, "auth_context", None)
+    if auth_context is not None and getattr(auth_context, "email", None):
+        return str(auth_context.email)
+    return None
+
+
 def _serialize_document(document: DocumentRecord) -> DocumentResponse:
     return DocumentResponse(
         id=document.id,
@@ -442,6 +449,7 @@ def ingest_document(payload: DocumentIngestRequest, request: Request, response: 
             source_status_text=payload.source_status_text,
             source_page_text=payload.source_page_text,
             actor_subject=_actor_subject_from_request(request),
+            actor_email=_actor_email_from_request(request),
         )
     except ProjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail="project not found") from exc
@@ -464,6 +472,7 @@ def list_documents(
     result = service.list_documents_with_capture_status(
         tenant_id=resolved_tenant_id,
         project_id=project_id,
+        actor_email=_actor_email_from_request(request),
     )
     return ListDocumentsResponse(
         documents=[_serialize_document(document) for document in result.documents],
@@ -484,6 +493,7 @@ def list_document_diffs(
     diffs = service.list_document_diffs(
         tenant_id=resolved_tenant_id,
         project_id=project_id,
+        actor_email=_actor_email_from_request(request),
     )
     return ListDocumentDiffsResponse(diffs=[_serialize_diff(diff_record) for diff_record in diffs])
 
@@ -505,6 +515,7 @@ def get_document_diff(
         tenant_id=resolved_tenant_id,
         document_id=document_id,
         other_document_id=other_document_id,
+        actor_email=_actor_email_from_request(request),
     )
     if diff is None:
         raise HTTPException(status_code=404, detail="document diff not found")
@@ -533,6 +544,7 @@ def list_document_reviews(
             status=status_filter,
             limit=limit,
             offset=offset,
+            actor_email=_actor_email_from_request(request),
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -558,6 +570,7 @@ def apply_document_review_action(
             action=payload.action,
             actor_subject=_actor_subject_from_request(request),
             note=payload.note,
+            actor_email=_actor_email_from_request(request),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="document review not found") from exc
@@ -616,6 +629,7 @@ async def download_document(
                 service.download_document,
                 tenant_id=resolved_tenant_id,
                 document_id=document_id,
+                actor_email=_actor_email_from_request(request),
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="document not found") from exc
@@ -659,6 +673,7 @@ async def download_document(
             service.get_document_metadata,
             tenant_id=resolved_tenant_id,
             document_id=document_id,
+            actor_email=_actor_email_from_request(request),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="document not found") from exc
@@ -683,6 +698,7 @@ async def download_document(
             service.iter_document_bytes,
             tenant_id=resolved_tenant_id,
             document_id=document_id,
+            actor_email=_actor_email_from_request(request),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="document not found") from exc
@@ -736,6 +752,7 @@ def get_document_download_link(
             tenant_id=resolved_tenant_id,
             document_id=document_id,
             expires_in=expires_in,
+            actor_email=_actor_email_from_request(request),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="document not found") from exc

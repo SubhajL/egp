@@ -270,6 +270,45 @@ class SqlAuthRepository:
             return None
         return _login_user_from_mapping(row)
 
+    def find_login_user_by_tenant_id(
+        self, *, tenant_id: str, email: str
+    ) -> LoginUserRecord | None:
+        normalized_tenant_id = normalize_uuid_string(tenant_id)
+        normalized_email = _normalize_email(email)
+        with self._engine.connect() as connection:
+            row = (
+                connection.execute(
+                    select(
+                        USERS_TABLE,
+                        TENANTS_TABLE.c.name,
+                        TENANTS_TABLE.c.slug,
+                        TENANTS_TABLE.c.plan_code,
+                        TENANTS_TABLE.c.is_active,
+                    )
+                    .select_from(
+                        USERS_TABLE.join(
+                            TENANTS_TABLE,
+                            and_(
+                                TENANTS_TABLE.c.id == USERS_TABLE.c.tenant_id,
+                                TENANTS_TABLE.c.id == normalized_tenant_id,
+                            ),
+                        )
+                    )
+                    .where(
+                        and_(
+                            USERS_TABLE.c.tenant_id == normalized_tenant_id,
+                            func.lower(USERS_TABLE.c.email) == normalized_email,
+                        )
+                    )
+                    .limit(1)
+                )
+                .mappings()
+                .first()
+            )
+        if row is None:
+            return None
+        return _login_user_from_mapping(row)
+
     def list_login_users_by_email(self, *, email: str) -> list[LoginUserRecord]:
         normalized_email = _normalize_email(email)
         with self._engine.connect() as connection:
@@ -546,6 +585,7 @@ class SqlAuthRepository:
         *,
         token: str,
         purpose: str,
+        target_validator: Callable[[LoginUserRecord, str | None], None] | None = None,
     ) -> tuple[LoginUserRecord, str, str] | None:
         normalized_purpose = str(purpose).strip()
         if normalized_purpose not in ACCOUNT_ACTION_PURPOSES:
@@ -572,6 +612,7 @@ class SqlAuthRepository:
                 .returning(
                     ACCOUNT_ACTION_TOKENS_TABLE.c.tenant_id,
                     ACCOUNT_ACTION_TOKENS_TABLE.c.user_id,
+                    ACCOUNT_ACTION_TOKENS_TABLE.c.delivery_email,
                 )
             )
             .mappings()
@@ -581,6 +622,8 @@ class SqlAuthRepository:
             return None
         tenant_id = str(claimed["tenant_id"])
         user_id = str(claimed["user_id"])
+        raw_delivery_email = claimed.get("delivery_email")
+        delivery_email = None if raw_delivery_email is None else str(raw_delivery_email)
         row = (
             connection.execute(
                 select(
@@ -615,6 +658,8 @@ class SqlAuthRepository:
         user = _login_user_from_mapping(row)
         if not user.tenant_is_active or user.status != "active":
             raise AccountActionTargetInactiveError
+        if target_validator is not None:
+            target_validator(user, delivery_email)
         return user, tenant_id, user_id
 
     def accept_invite_atomically(
@@ -623,13 +668,17 @@ class SqlAuthRepository:
         token: str,
         password_hash_factory: Callable[[], str],
         session_expires_in_seconds: int,
+        target_validator: Callable[[LoginUserRecord, str | None], None] | None = None,
     ) -> AtomicInviteAcceptanceResult | None:
         now = _now()
         raw_session_token = token_urlsafe(SESSION_TOKEN_BYTES)
         try:
             with self._engine.begin() as connection:
                 claimed = self._claim_account_action_target(
-                    connection, token=token, purpose="invite"
+                    connection,
+                    token=token,
+                    purpose="invite",
+                    target_validator=target_validator,
                 )
                 if claimed is None:
                     return None
@@ -676,13 +725,20 @@ class SqlAuthRepository:
         )
 
     def reset_password_atomically(
-        self, *, token: str, password_hash_factory: Callable[[], str]
+        self,
+        *,
+        token: str,
+        password_hash_factory: Callable[[], str],
+        target_validator: Callable[[LoginUserRecord, str | None], None] | None = None,
     ) -> bool:
         now = _now()
         try:
             with self._engine.begin() as connection:
                 claimed = self._claim_account_action_target(
-                    connection, token=token, purpose="password_reset"
+                    connection,
+                    token=token,
+                    purpose="password_reset",
+                    target_validator=target_validator,
                 )
                 if claimed is None:
                     return False
@@ -713,12 +769,20 @@ class SqlAuthRepository:
             return False
         return True
 
-    def verify_email_atomically(self, *, token: str) -> bool:
+    def verify_email_atomically(
+        self,
+        *,
+        token: str,
+        target_validator: Callable[[LoginUserRecord, str | None], None] | None = None,
+    ) -> bool:
         now = _now()
         try:
             with self._engine.begin() as connection:
                 claimed = self._claim_account_action_target(
-                    connection, token=token, purpose="email_verification"
+                    connection,
+                    token=token,
+                    purpose="email_verification",
+                    target_validator=target_validator,
                 )
                 if claimed is None:
                     return False

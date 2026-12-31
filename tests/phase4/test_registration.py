@@ -15,6 +15,7 @@ def _create_client(tmp_path) -> TestClient:
             database_url=database_url,
             auth_required=True,
             jwt_secret="phase4-reg-secret",
+            public_signup_enabled=True,
         ),
         headers={"Origin": "http://localhost:3000"},
         raise_server_exceptions=True,

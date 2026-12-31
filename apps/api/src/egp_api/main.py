@@ -162,6 +162,10 @@ def create_app(
     internal_worker_token: str | None = None,
     background_runtime_mode: BackgroundRuntimeMode | str | None = None,
     bootstrap_schema: bool = False,
+    public_signup_enabled: bool | str | None = None,
+    pilot_exposure_mode: str | None = None,
+    pilot_allowed_tenant_ids: list[str] | tuple[str, ...] | frozenset[str] | str | None = None,
+    pilot_invited_user_emails: list[str] | tuple[str, ...] | frozenset[str] | str | None = None,
 ) -> FastAPI:
     resolved_web_allowed_origins = get_web_allowed_origins(web_allowed_origins)
     resolved_web_allow_origin_regex = get_web_allow_origin_regex(
@@ -223,6 +227,10 @@ def create_app(
         discovery_loop_enabled=_discovery_dispatch_loop_enabled_for_database_url,
         discovery_route_kick_enabled=_discovery_dispatch_route_kick_enabled,
         background_runtime_mode=resolved_background_runtime_mode,
+        public_signup_enabled=public_signup_enabled,
+        pilot_exposure_mode=pilot_exposure_mode,
+        pilot_allowed_tenant_ids=pilot_allowed_tenant_ids,
+        pilot_invited_user_emails=pilot_invited_user_emails,
     )
     configure_http_pipeline(
         app=app,

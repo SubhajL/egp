@@ -20,6 +20,10 @@ from egp_api.config import (
     get_payment_base_url,
     get_payment_callback_secret,
     get_payment_provider,
+    get_pilot_allowed_tenant_ids,
+    get_pilot_exposure_mode,
+    get_pilot_invited_user_emails,
+    get_public_signup_enabled,
     get_discovery_lease_heartbeat_seconds,
     get_discovery_lease_seconds,
     get_discovery_worker_count,
@@ -36,6 +40,7 @@ from egp_api.config import (
     get_verified_artifact_serving_enforced,
     get_web_base_url,
 )
+from egp_api.pilot_exposure import build_pilot_exposure_policy
 from egp_api.services.admin_service import AdminService
 from egp_api.services.audit_service import AuditService
 from egp_api.services.auth_service import AuthService
@@ -87,7 +92,25 @@ def configure_services(
     discovery_route_kick_enabled: Callable[..., bool],
     background_runtime_mode: BackgroundRuntimeMode,
     crawler_agent_protocol: CrawlerAgentProtocol = "off",
+    public_signup_enabled: bool | str | None = None,
+    pilot_exposure_mode: str | None = None,
+    pilot_allowed_tenant_ids: list[str] | tuple[str, ...] | frozenset[str] | str | None = None,
+    pilot_invited_user_emails: list[str] | tuple[str, ...] | frozenset[str] | str | None = None,
 ) -> None:
+    resolved_public_signup_enabled = get_public_signup_enabled(public_signup_enabled)
+    resolved_verified_artifact_serving_enforced = get_verified_artifact_serving_enforced()
+    pilot_exposure_policy = build_pilot_exposure_policy(
+        mode=get_pilot_exposure_mode(pilot_exposure_mode),
+        allowed_tenant_ids=get_pilot_allowed_tenant_ids(pilot_allowed_tenant_ids),
+        invited_user_emails=get_pilot_invited_user_emails(pilot_invited_user_emails),
+        public_signup_enabled=resolved_public_signup_enabled,
+        auth_required=bundle.resolved_auth_required,
+        crawler_agent_protocol=crawler_agent_protocol,
+        verified_artifact_serving_enforced=resolved_verified_artifact_serving_enforced,
+    )
+    app.state.public_signup_enabled = resolved_public_signup_enabled
+    app.state.pilot_exposure_policy = pilot_exposure_policy
+
     # One construction path, shared with the standalone crawler-agent inbox
     # processor — see egp_api.bootstrap.notifications for why the collaborators
     # are no longer named individually here.
@@ -126,18 +149,22 @@ def configure_services(
     if resolved_payment_callback_secret is None:
         raise RuntimeError("payment callback secret is required")
     gated_notification_dispatcher = notification_stack.gated_dispatcher
+    billing_service = BillingService(
+        bundle.billing_repository,
+        payment_provider=resolved_payment_provider,
+        pilot_exposure_policy=pilot_exposure_policy,
+    )
     auth_service = AuthService(
         bundle.auth_repository,
         bundle.admin_repository,
         session_max_age_seconds=bundle.session_cookie_max_age_seconds,
         notification_service=notification_service,
         notification_repository=bundle.notification_repository,
-        billing_service=BillingService(
-            bundle.billing_repository,
-            payment_provider=resolved_payment_provider,
-        ),
+        billing_service=billing_service,
         entitlement_service=entitlement_service,
         web_base_url=resolved_web_base_url,
+        public_signup_enabled=resolved_public_signup_enabled,
+        pilot_exposure_policy=pilot_exposure_policy,
     )
     storage_settings_service = StorageSettingsService(
         bundle.admin_repository,
@@ -178,10 +205,7 @@ def configure_services(
         bundle.audit_repository,
     )
     app.state.storage_settings_service = storage_settings_service
-    app.state.billing_service = BillingService(
-        bundle.billing_repository,
-        payment_provider=resolved_payment_provider,
-    )
+    app.state.billing_service = billing_service
     resolved_line_channel_secret = get_line_channel_secret(None)
     resolved_line_access_token = get_line_channel_access_token(None)
     line_messaging_client = (
@@ -200,6 +224,7 @@ def configure_services(
         messaging_client=line_messaging_client,
         admin_user_ids=get_line_admin_user_ids(None),
         admin_console_base_url=get_admin_console_base_url(None) or resolved_web_base_url,
+        pilot_exposure_policy=pilot_exposure_policy,
     )
 
     # Late-bind so an admin/manual reconciliation (not a LINE slip) still pushes a
@@ -260,7 +285,8 @@ def configure_services(
         capture_completion_repository=bundle.capture_completion_repository,
         notification_dispatcher=gated_notification_dispatcher,
         audit_repository=bundle.audit_repository,
-        verified_artifact_serving_enforced=get_verified_artifact_serving_enforced(),
+        verified_artifact_serving_enforced=resolved_verified_artifact_serving_enforced,
+        download_access_policy=pilot_exposure_policy,
     )
     app.state.capture_completion_coordinator = CaptureCompletionCoordinator(
         document_repository=bundle.document_repository,
@@ -307,6 +333,7 @@ def configure_services(
         capture_completion_repository=bundle.capture_completion_repository,
         entitlement_service=entitlement_service,
         notification_dispatcher=gated_notification_dispatcher,
+        pilot_exposure_policy=pilot_exposure_policy,
     )
     app.state.auth_required = bundle.resolved_auth_required
     app.state.internal_worker_token = bundle.resolved_internal_worker_token

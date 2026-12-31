@@ -21,6 +21,10 @@ def build_openapi_schema() -> dict[str, Any]:
         payment_callback_secret=DEFAULT_PAYMENT_CALLBACK_SECRET,
         auth_required=False,
         background_runtime_mode="external",
+        public_signup_enabled=False,
+        pilot_exposure_mode="off",
+        pilot_allowed_tenant_ids=(),
+        pilot_invited_user_emails=(),
     )
     return app.openapi()
 

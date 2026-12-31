@@ -9,8 +9,16 @@ import re
 from typing import Literal
 from urllib.parse import urlsplit
 
-from egp_db.db_utils import is_sqlite_url
+from egp_db.db_utils import is_sqlite_url, normalize_uuid_string
 from egp_notifications.service import SmtpConfig
+
+PilotExposureMode = Literal["off", "shared_operator_only", "isolated_invited"]
+_PILOT_EMAIL_RE = re.compile(
+    r"^[a-z0-9!#$%&'*+/=?^_`{|}~-]+"
+    r"(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z]{2,63}$"
+)
 
 BackgroundRuntimeMode = Literal["embedded", "external"]
 
@@ -82,6 +90,116 @@ def get_verified_artifact_serving_enforced(
     if raw in {"0", "false", "no", "off"}:
         return False
     raise RuntimeError("EGP_VERIFIED_ARTIFACT_SERVING_ENFORCED must be a boolean (true/false)")
+
+
+def get_public_signup_enabled(
+    override: bool | str | None = None,
+) -> bool:
+    """Resolve whether public self-registration is enabled (default-deny: False)."""
+
+    if override is not None:
+        if isinstance(override, bool):
+            return override
+        raw_input = str(override)
+    else:
+        env_value = os.getenv("EGP_PUBLIC_SIGNUP_ENABLED")
+        if env_value is None:
+            return False
+        raw_input = env_value
+    if raw_input == "":
+        return False
+    raw = raw_input.strip().lower()
+    if not raw:
+        raise RuntimeError("EGP_PUBLIC_SIGNUP_ENABLED must be a boolean (true/false)")
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise RuntimeError("EGP_PUBLIC_SIGNUP_ENABLED must be a boolean (true/false)")
+
+
+def get_pilot_exposure_mode(
+    override: str | None = None,
+) -> PilotExposureMode:
+    """Resolve the pilot exposure mode (off | shared_operator_only | isolated_invited)."""
+
+    if override is not None:
+        raw_input = str(override)
+    else:
+        env_value = os.getenv("EGP_PILOT_EXPOSURE_MODE")
+        if env_value is None:
+            return "off"
+        raw_input = env_value
+    if raw_input == "":
+        return "off"
+    raw = raw_input.strip().lower()
+    if not raw:
+        raise RuntimeError(
+            "EGP_PILOT_EXPOSURE_MODE must be one of: off, shared_operator_only, isolated_invited"
+        )
+    if raw in {"off", "shared_operator_only", "isolated_invited"}:
+        return raw  # type: ignore[return-value]
+    raise RuntimeError(
+        "EGP_PILOT_EXPOSURE_MODE must be one of: off, shared_operator_only, isolated_invited"
+    )
+
+
+def get_pilot_allowed_tenant_ids(
+    override: list[str] | tuple[str, ...] | frozenset[str] | str | None = None,
+) -> frozenset[str]:
+    """Parse and validate comma-separated pilot allowlisted tenant UUIDs."""
+
+    if override is None:
+        raw_items = [
+            part.strip()
+            for part in os.getenv("EGP_PILOT_ALLOWED_TENANT_IDS", "").split(",")
+            if part.strip()
+        ]
+    elif isinstance(override, str):
+        raw_items = [part.strip() for part in override.split(",") if part.strip()]
+    else:
+        raw_items = [str(part).strip() for part in override if str(part).strip()]
+
+    normalized: list[str] = []
+    for item in raw_items:
+        try:
+            normalized.append(normalize_uuid_string(item))
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("EGP_PILOT_ALLOWED_TENANT_IDS must contain valid UUIDs") from exc
+    return frozenset(normalized)
+
+
+def get_pilot_invited_user_emails(
+    override: list[str] | tuple[str, ...] | frozenset[str] | str | None = None,
+) -> frozenset[str]:
+    """Parse and validate comma-separated pilot invited user email addresses."""
+
+    if override is None:
+        raw_items = [
+            part.strip()
+            for part in os.getenv("EGP_PILOT_INVITED_USER_EMAILS", "").split(",")
+            if part.strip()
+        ]
+    elif isinstance(override, str):
+        raw_items = [part.strip() for part in override.split(",") if part.strip()]
+    else:
+        raw_items = [str(part).strip() for part in override if str(part).strip()]
+
+    normalized: list[str] = []
+    for item in raw_items:
+        candidate = item.strip().lower()
+        if (
+            not candidate
+            or "*" in candidate
+            or any(ord(ch) <= 32 or 127 <= ord(ch) <= 159 for ch in candidate)
+            or not _PILOT_EMAIL_RE.fullmatch(candidate)
+            or ".." in candidate
+        ):
+            raise RuntimeError(
+                "EGP_PILOT_INVITED_USER_EMAILS must contain valid non-wildcard email addresses"
+            )
+        normalized.append(candidate)
+    return frozenset(normalized)
 
 
 def validate_background_runtime_topology(

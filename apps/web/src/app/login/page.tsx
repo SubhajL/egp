@@ -8,7 +8,7 @@ import { FormEvent, Suspense, startTransition, useEffect, useMemo, useState } fr
 
 import { ApiError, localizeApiError, login } from "@/lib/api";
 import { normalizeNextPath } from "@/lib/auth";
-import { useMe } from "@/lib/hooks";
+import { useAuthPublicConfig, useMe } from "@/lib/hooks";
 
 function normalizeLoginErrorMessage(error: ApiError): string {
   if (error.code === "workspace_slug_required") {
@@ -34,7 +34,12 @@ function LoginPageContent() {
     () => normalizeNextPath(searchParams.get("next")),
     [searchParams],
   );
-  const { data: currentSession, isLoading: sessionLoading } = useMe();
+  const { data: currentSession, error: sessionError, isLoading: sessionLoading } = useMe();
+  const { data: authConfig, error: authConfigError } = useAuthPublicConfig();
+  const publicSignupEnabled =
+    !authConfigError && authConfig?.public_signup_enabled === true;
+  const customerLoginDisabled =
+    !authConfigError && authConfig?.customer_login_enabled === false;
   const prefilledEmail = searchParams.get("email")?.trim() ?? "";
   const [email, setEmail] = useState(prefilledEmail);
   const [password, setPassword] = useState("");
@@ -50,7 +55,7 @@ function LoginPageContent() {
   }, [prefilledEmail]);
 
   useEffect(() => {
-    if (currentSession) {
+    if (currentSession && !sessionError) {
       const destination = currentSession.requires_billing_update
         ? "/billing?notice=payment_overdue"
         : nextPath;
@@ -58,7 +63,7 @@ function LoginPageContent() {
         router.replace(destination);
       });
     }
-  }, [currentSession, nextPath, router]);
+  }, [currentSession, nextPath, router, sessionError]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -79,7 +84,7 @@ function LoginPageContent() {
       window.location.assign(nextPath);
     } catch (error) {
       if (error instanceof ApiError) {
-        if (error.code === "registration_required") {
+        if (error.code === "registration_required" && publicSignupEnabled) {
           const params = new URLSearchParams();
           params.set("email", email.trim());
           params.set("notice", "registration_required");
@@ -131,7 +136,7 @@ function LoginPageContent() {
             <div>
               <h3 className="font-semibold text-white">ค้นพบโครงการใหม่อัตโนมัติ</h3>
               <p className="mt-1 text-sm text-white/60">
-                ติดตามประกาศจัดซื้อจัดจ้างจาก e-GP แบบ real-time ไม่พลาดทุกโครงการ
+                ติดตามประกาศจัดซื้อจัดจ้างจาก e-GP อัตโนมัติตามรอบการตรวจสอบ
               </p>
             </div>
           </div>
@@ -140,9 +145,9 @@ function LoginPageContent() {
               <FileText className="size-5 text-white" />
             </div>
             <div>
-              <h3 className="font-semibold text-white">เปรียบเทียบเอกสาร TOR</h3>
+              <h3 className="font-semibold text-white">จัดเก็บและดาวน์โหลดเอกสาร TOR</h3>
               <p className="mt-1 text-sm text-white/60">
-                ตรวจจับการเปลี่ยนแปลงระหว่างร่างและฉบับสุดท้ายอัตโนมัติ
+                เข้าถึงเอกสาร TOR ที่ผ่านการตรวจสอบความถูกต้องของไฟล์อย่างปลอดภัย
               </p>
             </div>
           </div>
@@ -153,7 +158,7 @@ function LoginPageContent() {
             <div>
               <h3 className="font-semibold text-white">แจ้งเตือนอัตโนมัติ</h3>
               <p className="mt-1 text-sm text-white/60">
-                รับการแจ้งเตือนเมื่อพบผู้ชนะหรือ TOR เปลี่ยนแปลง
+                รับการแจ้งเตือนเมื่อพบโครงการใหม่ที่ตรงกับคำค้นของคุณ
               </p>
             </div>
           </div>
@@ -179,104 +184,124 @@ function LoginPageContent() {
             </div>
           ) : null}
 
-          <form className="space-y-4" onSubmit={handleSubmit}>
-            <div className="space-y-2">
-              <label htmlFor="email" className="text-sm font-medium text-[var(--text-primary)]">
-                อีเมล
-              </label>
-              <input
-                id="email"
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-                type="email"
-                autoComplete="email"
-                placeholder="name@company.com"
-                required
-                className="h-12 w-full rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
-              />
+          {customerLoginDisabled ? (
+            <div className="space-y-4 rounded-2xl border border-amber-200 bg-amber-50 px-5 py-5 text-sm text-amber-950">
+              <p className="font-semibold">ปิดการเข้าสู่ระบบสำหรับลูกค้าชั่วคราว</p>
+              <p className="leading-relaxed text-amber-900">
+                ขณะนี้ระบบอยู่ในโหมดผู้ดูแลภายใน (Operator-Only Pilot)
+                หากต้องการสอบถามข้อมูลเพิ่มเติมกรุณาติดต่อทีมงาน
+              </p>
+              <Link
+                href="/inquiry"
+                className="inline-flex font-semibold text-primary underline"
+              >
+                ไปหน้าติดต่อสอบถาม
+              </Link>
             </div>
-
-            {requiresWorkspaceSlug ? (
+          ) : (
+            <form className="space-y-4" onSubmit={handleSubmit}>
               <div className="space-y-2">
-                <label htmlFor="tenantSlug" className="text-sm font-medium text-[var(--text-primary)]">
-                  Workspace slug
+                <label htmlFor="email" className="text-sm font-medium text-[var(--text-primary)]">
+                  อีเมล
                 </label>
                 <input
-                  id="tenantSlug"
-                  value={tenantSlug}
-                  onChange={(event) => setTenantSlug(event.target.value)}
-                  autoComplete="organization"
-                  placeholder="example-tenant"
+                  id="email"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                  type="email"
+                  autoComplete="email"
+                  placeholder="name@company.com"
                   required
                   className="h-12 w-full rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
                 />
               </div>
-            ) : null}
 
-            <div className="space-y-2">
-              <label htmlFor="password" className="text-sm font-medium text-[var(--text-primary)]">
-                รหัสผ่าน
-              </label>
-              <input
-                id="password"
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                type="password"
-                autoComplete="current-password"
-                placeholder="••••••••••••"
-                required
-                className="h-12 w-full rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
-              />
-            </div>
-
-            {requiresMfa ? (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="mfaCode" className="text-sm font-medium text-[var(--text-primary)]">
-                    MFA code
+              {requiresWorkspaceSlug ? (
+                <div className="space-y-2">
+                  <label htmlFor="tenantSlug" className="text-sm font-medium text-[var(--text-primary)]">
+                    Workspace slug
                   </label>
+                  <input
+                    id="tenantSlug"
+                    value={tenantSlug}
+                    onChange={(event) => setTenantSlug(event.target.value)}
+                    autoComplete="organization"
+                    placeholder="example-tenant"
+                    required
+                    className="h-12 w-full rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+                  />
+                </div>
+              ) : null}
+
+              <div className="space-y-2">
+                <label htmlFor="password" className="text-sm font-medium text-[var(--text-primary)]">
+                  รหัสผ่าน
+                </label>
+                <input
+                  id="password"
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="••••••••••••"
+                  required
+                  className="h-12 w-full rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+                />
+              </div>
+
+              {requiresMfa ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="mfaCode" className="text-sm font-medium text-[var(--text-primary)]">
+                      MFA code
+                    </label>
+                    <Link href="/forgot-password" className="text-xs font-semibold text-primary">
+                      ลืมรหัสผ่าน?
+                    </Link>
+                  </div>
+                  <input
+                    id="mfaCode"
+                    value={mfaCode}
+                    onChange={(event) => setMfaCode(event.target.value)}
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    placeholder="กรอกรหัส 6 หลักจากแอปยืนยันตัวตน"
+                    required
+                    className="h-12 w-full rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+                  />
+                </div>
+              ) : (
+                <div className="flex justify-end">
                   <Link href="/forgot-password" className="text-xs font-semibold text-primary">
                     ลืมรหัสผ่าน?
                   </Link>
                 </div>
-                <input
-                  id="mfaCode"
-                  value={mfaCode}
-                  onChange={(event) => setMfaCode(event.target.value)}
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  placeholder="กรอกรหัส 6 หลักจากแอปยืนยันตัวตน"
-                  required
-                  className="h-12 w-full rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
-                />
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting || sessionLoading}
+                className="h-12 w-full rounded-xl bg-primary text-sm font-bold text-white hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {submitting ? "กำลังเข้าสู่ระบบ..." : "เข้าสู่ระบบ"}
+              </button>
+            </form>
+          )}
+
+          {publicSignupEnabled ? (
+            <>
+              <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3 text-xs text-[var(--text-muted)]">
+                หากยังไม่มี workspace ของคุณ สามารถเริ่มทดลองใช้ฟรี 7 วันได้ทันที
               </div>
-            ) : (
-              <div className="flex justify-end">
-                <Link href="/forgot-password" className="text-xs font-semibold text-primary">
-                  ลืมรหัสผ่าน?
+
+              <p className="text-center text-sm text-[var(--text-muted)]">
+                ยังไม่มีบัญชี?{" "}
+                <Link href="/signup" className="font-semibold text-primary">
+                  ทดลองใช้ฟรี 7 วัน
                 </Link>
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={submitting || sessionLoading}
-              className="h-12 w-full rounded-xl bg-primary text-sm font-bold text-white hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {submitting ? "กำลังเข้าสู่ระบบ..." : "เข้าสู่ระบบ"}
-            </button>
-          </form>
-
-          <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3 text-xs text-[var(--text-muted)]">
-            หากยังไม่มี workspace ของคุณ สามารถเริ่มทดลองใช้ฟรี 7 วันได้ทันที
-          </div>
-
-          <p className="text-center text-sm text-[var(--text-muted)]">
-            ยังไม่มีบัญชี?{" "}
-            <Link href="/signup" className="font-semibold text-primary">
-              ทดลองใช้ฟรี 7 วัน
-            </Link>
-          </p>
+              </p>
+            </>
+          ) : null}
         </div>
       </div>
     </div>

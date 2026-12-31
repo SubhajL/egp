@@ -12,6 +12,7 @@ import {
   createWebhook,
   fetchAdminSnapshot,
   fetchAuditLog,
+  fetchAuthPublicConfig,
   fetchBillingPlans,
   fetchBillingRecords,
   fetchDashboardSummary,
@@ -26,6 +27,7 @@ import {
   fetchSupportTenants,
   fetchTenantStorageSettings,
   fetchWebhooks,
+  localizeApiError,
   login,
   register,
   resolveDocumentDownloadHref,
@@ -793,5 +795,44 @@ describe("manual recrawl request wrappers", () => {
     expect(new URL(fetchMock.mock.calls[1][0] as string).pathname).toBe(
       `/v1/rules/recrawl/${requestId}`,
     );
+  });
+});
+
+describe("auth public config and pilot error localization", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("fetches /v1/auth/config with typed response", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      Response.json({
+        public_signup_enabled: false,
+        customer_login_enabled: true,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(fetchAuthPublicConfig()).resolves.toEqual({
+      public_signup_enabled: false,
+      customer_login_enabled: true,
+    });
+    expect(new URL(fetchMock.mock.calls[0][0] as string).pathname).toBe(
+      "/v1/auth/config",
+    );
+  });
+
+  it("localizes all 6 pilot exposure and signup denial error codes into Thai", () => {
+    for (const code of [
+      "public_registration_disabled",
+      "pilot_customer_access_denied",
+      "pilot_tenant_not_allowlisted",
+      "pilot_user_not_invited",
+      "pilot_route_denied",
+      "pilot_callback_disabled",
+    ]) {
+      const msg = localizeApiError(new ApiError(403, "denied", code), "fallback");
+      expect(msg).not.toBe("fallback");
+      expect(msg).not.toBe("denied");
+    }
   });
 });

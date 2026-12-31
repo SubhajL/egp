@@ -27,7 +27,11 @@ PASSWORD_HASH = (
 
 
 def _create_client(
-    tmp_path, *, auth_required: bool = True, email_sender=None
+    tmp_path,
+    *,
+    auth_required: bool = True,
+    email_sender=None,
+    public_signup_enabled: bool = False,
 ) -> TestClient:
     database_url = f"sqlite+pysqlite:///{tmp_path / 'phase4-auth.sqlite3'}"
     app = create_app(
@@ -36,6 +40,7 @@ def _create_client(
         auth_required=auth_required,
         jwt_secret=JWT_SECRET if auth_required else None,
         notification_email_sender=email_sender,
+        public_signup_enabled=public_signup_enabled,
     )
     return enter_test_client(
         TestClient(app, headers={"Origin": "http://localhost:3000"})
@@ -284,7 +289,7 @@ def test_login_accepts_email_and_password_without_tenant_slug(tmp_path) -> None:
 def test_login_without_registration_record_returns_structured_registration_code(
     tmp_path,
 ) -> None:
-    client = _create_client(tmp_path)
+    client = _create_client(tmp_path, public_signup_enabled=True)
 
     response = client.post(
         "/v1/auth/login",
@@ -396,7 +401,7 @@ def test_login_without_tenant_slug_requires_workspace_for_duplicate_email_across
 
 
 def test_register_duplicate_email_returns_structured_error_code(tmp_path) -> None:
-    client = _create_client(tmp_path)
+    client = _create_client(tmp_path, public_signup_enabled=True)
 
     first = client.post(
         "/v1/auth/register",
@@ -427,7 +432,7 @@ def test_register_duplicate_email_returns_structured_error_code(tmp_path) -> Non
 def test_register_short_password_validation_returns_structured_field_code(
     tmp_path,
 ) -> None:
-    client = _create_client(tmp_path)
+    client = _create_client(tmp_path, public_signup_enabled=True)
 
     response = client.post(
         "/v1/auth/register",

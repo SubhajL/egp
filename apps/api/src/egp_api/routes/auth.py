@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from egp_api.config import validate_session_cookie_policy
+from egp_api.pilot_exposure import DEFAULT_OFF_PILOT_EXPOSURE_POLICY
 from egp_api.services.auth_service import (
     AuthService,
     CurrentSessionView,
@@ -96,6 +97,11 @@ class ActionStatusResponse(BaseModel):
     status: str
 
 
+class AuthPublicConfigResponse(BaseModel):
+    public_signup_enabled: bool
+    customer_login_enabled: bool
+
+
 class RegisterRequest(BaseModel):
     company_name: str = Field(min_length=1, max_length=200)
     email: str = Field(min_length=3, max_length=254)
@@ -172,6 +178,19 @@ def _clear_session_cookie(request: Request, response: Response) -> None:
         httponly=True,
         secure=request.app.state.session_cookie_secure,
         samesite=request.app.state.session_cookie_samesite,
+    )
+
+
+@router.get("/v1/auth/config", response_model=AuthPublicConfigResponse)
+@router.head("/v1/auth/config", include_in_schema=False)
+def get_auth_config(request: Request) -> AuthPublicConfigResponse:
+    policy = getattr(request.app.state, "pilot_exposure_policy", DEFAULT_OFF_PILOT_EXPOSURE_POLICY)
+    public_signup_enabled = bool(
+        getattr(request.app.state, "public_signup_enabled", False) and not policy.is_pilot_mode
+    )
+    return AuthPublicConfigResponse(
+        public_signup_enabled=public_signup_enabled,
+        customer_login_enabled=bool(policy.customer_login_enabled),
     )
 
 

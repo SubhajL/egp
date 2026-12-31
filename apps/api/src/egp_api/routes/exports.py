@@ -36,6 +36,10 @@ def export_excel(
 ) -> Response:
     service = _service_from_request(request)
     resolved_tenant_id = resolve_request_tenant_id(request, tenant_id)
+    auth_context = getattr(request.state, "auth_context", None)
+    actor_email = (
+        str(auth_context.email) if auth_context is not None and auth_context.email else None
+    )
     try:
         excel_bytes = service.export_to_excel(
             tenant_id=resolved_tenant_id,
@@ -49,6 +53,7 @@ def export_excel(
             updated_after=updated_after,
             has_changed_tor=has_changed_tor,
             has_winner=has_winner,
+            actor_email=actor_email,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

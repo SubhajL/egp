@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 
+import { isPublicSignupEnabled } from "@/lib/exposure";
 import { getSiteBaseUrl } from "@/lib/site-url";
 
 /* ─────────────────────────────────────────────
@@ -10,7 +11,7 @@ import { getSiteBaseUrl } from "@/lib/site-url";
 const BASE_URL = getSiteBaseUrl();
 
 const OG_DESCRIPTION =
-  "ติดตามการประกวดราคาภาครัฐ อัตโนมัติ — รับแจ้งเตือน TOR และโครงการใหม่ก่อนใคร";
+  "ติดตามการประกวดราคาภาครัฐ อัตโนมัติ — รับแจ้งเตือนเอกสาร TOR และโครงการใหม่ตามรอบตรวจสอบ";
 
 /* ─────────────────────────────────────────────
    SEO / AEO metadata
@@ -19,7 +20,7 @@ export const metadata: Metadata = {
   metadataBase: new URL(BASE_URL),
   title: "e-GP Intelligence Platform — ติดตามการประกวดราคาภาครัฐ อัตโนมัติ",
   description:
-    "แพลตฟอร์ม SaaS สำหรับติดตามโครงการจัดซื้อจัดจ้างภาครัฐจากระบบ e-GP ของกรมบัญชีกลาง รับแจ้งเตือนทันที ดูเอกสาร TOR และวิเคราะห์ข้อมูลอย่างครบถ้วน",
+    "แพลตฟอร์ม SaaS สำหรับติดตามโครงการจัดซื้อจัดจ้างภาครัฐจากระบบ e-GP ของกรมบัญชีกลาง รับแจ้งเตือนตามรอบตรวจสอบ ดูเอกสาร TOR และวิเคราะห์ข้อมูลอย่างครบถ้วน",
   keywords: [
     "e-GP",
     "ประกวดราคา",
@@ -61,177 +62,203 @@ export const metadata: Metadata = {
 /* ─────────────────────────────────────────────
    JSON-LD structured data
 ───────────────────────────────────────────── */
-const jsonLd = {
-  "@context": "https://schema.org",
-  "@graph": [
-    /* ── Organization ── */
+function buildJsonLd(publicSignupEnabled: boolean) {
+  const offers = [
+    ...(publicSignupEnabled
+      ? [
+          {
+            "@type": "Offer",
+            name: "Free Trial",
+            price: "0",
+            priceCurrency: "THB",
+            description: "ทดลองใช้ฟรี 7 วัน — 1 คำค้น",
+            availability: "https://schema.org/InStock",
+          },
+        ]
+      : []),
     {
-      "@type": "Organization",
-      "@id": `${BASE_URL}/#organization`,
-      name: "e-GP Intelligence Platform",
-      url: BASE_URL,
-      logo: {
-        "@type": "ImageObject",
-        url: `${BASE_URL}/opengraph-image`,
-        width: 1200,
-        height: 630,
+      "@type": "Offer",
+      name: "One-Time Search Pack",
+      price: "300",
+      priceCurrency: "THB",
+      description: "แพ็กเกจค้นหาครั้งเดียว 3 วัน — 1 คำค้น",
+      availability: publicSignupEnabled
+        ? "https://schema.org/InStock"
+        : "https://schema.org/LimitedAvailability",
+    },
+    {
+      "@type": "Offer",
+      name: "Monthly Membership",
+      price: "1500",
+      priceCurrency: "THB",
+      description: "สมาชิกรายเดือน 1 เดือน — 5 คำค้น",
+      availability: publicSignupEnabled
+        ? "https://schema.org/InStock"
+        : "https://schema.org/LimitedAvailability",
+    },
+  ];
+
+  const faqEntries = [
+    {
+      "@type": "Question",
+      name: "e-GP Intelligence Platform คืออะไร?",
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: "แพลตฟอร์มที่ดึงข้อมูลโครงการจัดซื้อจัดจ้างจากระบบ e-GP ของกรมบัญชีกลาง (gprocurement.go.th) โดยอัตโนมัติ พร้อมแจ้งเตือนเมื่อมีโครงการใหม่ตรงกับคำค้นของคุณ",
       },
-      description:
-        "แพลตฟอร์ม SaaS สำหรับติดตามโครงการจัดซื้อจัดจ้างภาครัฐจากระบบ e-GP ของกรมบัญชีกลาง",
-      inLanguage: "th-TH",
     },
-
-    /* ── WebSite ── */
     {
-      "@type": "WebSite",
-      "@id": `${BASE_URL}/#website`,
-      url: BASE_URL,
-      name: "e-GP Intelligence Platform",
-      description:
-        "แพลตฟอร์มติดตามโครงการจัดซื้อจัดจ้างภาครัฐจากระบบ e-GP",
-      publisher: { "@id": `${BASE_URL}/#organization` },
-      inLanguage: "th-TH",
-      potentialAction: {
-        "@type": "SearchAction",
-        target: {
-          "@type": "EntryPoint",
-          urlTemplate: `${BASE_URL}/projects?q={search_term_string}`,
-        },
-        "query-input": "required name=search_term_string",
+      "@type": "Question",
+      name: "ข้อมูลมาจากแหล่งไหน?",
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: "ข้อมูลทั้งหมดดึงตรงจากเว็บไซต์ gprocurement.go.th ซึ่งเป็นระบบ e-GP ที่ดำเนินการโดยกรมบัญชีกลาง กระทรวงการคลัง",
       },
     },
-
-    /* ── WebPage (root) ── */
     {
-      "@type": "WebPage",
-      "@id": `${BASE_URL}/#webpage`,
-      url: `${BASE_URL}/`,
-      name: "e-GP Intelligence Platform — ติดตามการประกวดราคาภาครัฐ อัตโนมัติ",
-      isPartOf: { "@id": `${BASE_URL}/#website` },
-      about: { "@id": `${BASE_URL}/#organization` },
-      inLanguage: "th-TH",
-      description:
-        "แพลตฟอร์ม SaaS สำหรับติดตามโครงการจัดซื้อจัดจ้างภาครัฐจากระบบ e-GP ของกรมบัญชีกลาง รับแจ้งเตือนทันที ดูเอกสาร TOR และวิเคราะห์ข้อมูลอย่างครบถ้วน",
+      "@type": "Question",
+      name: "การแจ้งเตือนทำงานอย่างไร?",
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: "ระบบจะส่งอีเมลแจ้งเตือนเมื่อตรวจพบโครงการใหม่ที่ตรงกับคำค้นที่คุณตั้งไว้ในแต่ละรอบการตรวจสอบ",
+      },
     },
-
-    /* ── BreadcrumbList ── */
+    ...(publicSignupEnabled
+      ? [
+          {
+            "@type": "Question",
+            name: "ทดลองใช้ฟรีได้นานแค่ไหน?",
+            acceptedAnswer: {
+              "@type": "Answer",
+              text: "แพ็กเกจ Free Trial ใช้งานได้ฟรี 7 วัน รองรับ 1 คำค้น ไม่ต้องชำระเงินใดๆ",
+            },
+          },
+        ]
+      : [
+          {
+            "@type": "Question",
+            name: "เข้าร่วมใช้งานรอบ Private Pilot ได้อย่างไร?",
+            acceptedAnswer: {
+              "@type": "Answer",
+              text: "ขณะนี้ระบบเปิดให้บริการแบบเชิญเข้าร่วม (Private Pilot) สำหรับองค์กรที่ได้รับการอนุมัติ สามารถติดต่อทีมงานผ่านหน้าติดต่อสอบถามเพื่อขอรับสิทธิ์เข้าใช้งาน",
+            },
+          },
+        ]),
     {
-      "@type": "BreadcrumbList",
-      "@id": `${BASE_URL}/#breadcrumb`,
-      itemListElement: [
-        {
-          "@type": "ListItem",
-          position: 1,
-          name: "หน้าแรก",
-          item: `${BASE_URL}/`,
-        },
-      ],
+      "@type": "Question",
+      name: "ความแตกต่างระหว่าง One-Time Pack กับ Monthly Membership?",
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: "One-Time Search Pack (฿300) เหมาะสำหรับการค้นหาชั่วคราว 3 วัน 1 คำค้น Monthly Membership (฿1,500/เดือน) เหมาะสำหรับองค์กรที่ต้องการติดตามต่อเนื่อง รองรับ 5 คำค้นพร้อมฟีเจอร์ครบครัน",
+      },
     },
-
-    /* ── SoftwareApplication ── */
     {
-      "@type": "SoftwareApplication",
-      "@id": `${BASE_URL}/#app`,
-      name: "e-GP Intelligence Platform",
-      applicationCategory: "BusinessApplication",
-      operatingSystem: "Web",
-      url: `${BASE_URL}/`,
-      isPartOf: { "@id": `${BASE_URL}/#website` },
-      description:
-        "แพลตฟอร์มติดตามโครงการจัดซื้อจัดจ้างภาครัฐจากระบบ e-GP ของกรมบัญชีกลาง พร้อมแจ้งเตือน TOR และการวิเคราะห์ข้อมูล",
-      offers: [
-        {
-          "@type": "Offer",
-          name: "Free Trial",
-          price: "0",
-          priceCurrency: "THB",
-          description: "ทดลองใช้ฟรี 7 วัน — 1 คำค้น",
-          availability: "https://schema.org/InStock",
-        },
-        {
-          "@type": "Offer",
-          name: "One-Time Search Pack",
-          price: "300",
-          priceCurrency: "THB",
-          description: "แพ็กเกจค้นหาครั้งเดียว 3 วัน — 1 คำค้น",
-          availability: "https://schema.org/InStock",
-        },
-        {
-          "@type": "Offer",
-          name: "Monthly Membership",
-          price: "1500",
-          priceCurrency: "THB",
-          description: "สมาชิกรายเดือน 1 เดือน — 5 คำค้น",
-          availability: "https://schema.org/InStock",
-        },
-      ],
+      "@type": "Question",
+      name: "ชำระเงินด้วยวิธีใดได้บ้าง?",
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: "รองรับการชำระเงินผ่านพร้อมเพย์ QR และการโอนเงินผ่านธนาคาร ไม่รองรับบัตรเครดิต ทีมงานจะยืนยันและเปิดใช้งานแพ็กเกจหลังตรวจสอบการชำระเงินเรียบร้อย",
+      },
     },
-
-    /* ── FAQPage ── */
     {
-      "@type": "FAQPage",
-      "@id": `${BASE_URL}/#faq`,
-      mainEntity: [
-        {
-          "@type": "Question",
-          name: "e-GP Intelligence Platform คืออะไร?",
-          acceptedAnswer: {
-            "@type": "Answer",
-            text: "แพลตฟอร์มที่ดึงข้อมูลโครงการจัดซื้อจัดจ้างจากระบบ e-GP ของกรมบัญชีกลาง (gprocurement.go.th) โดยอัตโนมัติ พร้อมแจ้งเตือนเมื่อมีโครงการใหม่ตรงกับคำค้นของคุณ",
-          },
-        },
-        {
-          "@type": "Question",
-          name: "ข้อมูลมาจากแหล่งไหน?",
-          acceptedAnswer: {
-            "@type": "Answer",
-            text: "ข้อมูลทั้งหมดดึงตรงจากเว็บไซต์ gprocurement.go.th ซึ่งเป็นระบบ e-GP ที่ดำเนินการโดยกรมบัญชีกลาง กระทรวงการคลัง",
-          },
-        },
-        {
-          "@type": "Question",
-          name: "การแจ้งเตือนทำงานอย่างไร?",
-          acceptedAnswer: {
-            "@type": "Answer",
-            text: "สำหรับแพ็กเกจ One-Time Search Pack และ Monthly Membership ระบบจะส่งอีเมลทันทีเมื่อพบโครงการใหม่ที่ตรงกับคำค้นที่คุณตั้งไว้ ความล่าช้าโดยเฉลี่ยน้อยกว่า 1 นาทีหลังข้อมูลปรากฏบน e-GP",
-          },
-        },
-        {
-          "@type": "Question",
-          name: "ทดลองใช้ฟรีได้นานแค่ไหน?",
-          acceptedAnswer: {
-            "@type": "Answer",
-            text: "แพ็กเกจ Free Trial ใช้งานได้ฟรี 7 วัน รองรับ 1 คำค้น ต้องยืนยันอีเมลเท่านั้น ไม่ต้องชำระเงินใดๆ",
-          },
-        },
-        {
-          "@type": "Question",
-          name: "ความแตกต่างระหว่าง One-Time Pack กับ Monthly Membership?",
-          acceptedAnswer: {
-            "@type": "Answer",
-            text: "One-Time Search Pack (฿300) เหมาะสำหรับการค้นหาชั่วคราว 3 วัน 1 คำค้น Monthly Membership (฿1,500/เดือน) เหมาะสำหรับองค์กรที่ต้องการติดตามต่อเนื่อง รองรับ 5 คำค้นพร้อมฟีเจอร์ครบครัน",
-          },
-        },
-        {
-          "@type": "Question",
-          name: "ชำระเงินด้วยวิธีใดได้บ้าง?",
-          acceptedAnswer: {
-            "@type": "Answer",
-            text: "รองรับการชำระเงิน 2 วิธี: พร้อมเพย์ QR (สแกนจ่ายได้ทันที) และการโอนเงินผ่านธนาคาร ไม่รองรับบัตรเครดิต ระบบจะยืนยันและเปิดใช้งานแพ็กเกจภายใน 1 ชั่วโมงหลังได้รับการยืนยันการชำระเงิน",
-          },
-        },
-        {
-          "@type": "Question",
-          name: "สามารถดูเอกสาร TOR ได้หรือไม่?",
-          acceptedAnswer: {
-            "@type": "Answer",
-            text: "ได้ สำหรับแพ็กเกจ One-Time และ Monthly ระบบจะดาวน์โหลดและจัดเก็บเอกสาร TOR ทุกเวอร์ชัน พร้อม diff view เพื่อเปรียบเทียบการเปลี่ยนแปลงระหว่างเวอร์ชัน แพ็กเกจ Free Trial จะเห็นข้อมูลเมตาโครงการแต่ไม่รองรับการดาวน์โหลดเอกสาร",
-          },
-        },
-      ],
+      "@type": "Question",
+      name: "สามารถดูเอกสาร TOR ได้หรือไม่?",
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: "ได้ สำหรับแพ็กเกจที่รองรับการดาวน์โหลดเอกสาร ระบบจะจัดเก็บและตรวจสอบความถูกต้องของเอกสาร TOR เพื่อให้ดาวน์โหลดได้อย่างปลอดภัย",
+      },
     },
-  ],
-};
+  ];
+
+  return {
+    "@context": "https://schema.org",
+    "@graph": [
+      /* ── Organization ── */
+      {
+        "@type": "Organization",
+        "@id": `${BASE_URL}/#organization`,
+        name: "e-GP Intelligence Platform",
+        url: BASE_URL,
+        logo: {
+          "@type": "ImageObject",
+          url: `${BASE_URL}/opengraph-image`,
+          width: 1200,
+          height: 630,
+        },
+        description:
+          "แพลตฟอร์ม SaaS สำหรับติดตามโครงการจัดซื้อจัดจ้างภาครัฐจากระบบ e-GP ของกรมบัญชีกลาง",
+        inLanguage: "th-TH",
+      },
+
+      /* ── WebSite ── */
+      {
+        "@type": "WebSite",
+        "@id": `${BASE_URL}/#website`,
+        url: BASE_URL,
+        name: "e-GP Intelligence Platform",
+        description: "แพลตฟอร์มติดตามโครงการจัดซื้อจัดจ้างภาครัฐจากระบบ e-GP",
+        publisher: { "@id": `${BASE_URL}/#organization` },
+        inLanguage: "th-TH",
+        potentialAction: {
+          "@type": "SearchAction",
+          target: {
+            "@type": "EntryPoint",
+            urlTemplate: `${BASE_URL}/projects?q={search_term_string}`,
+          },
+          "query-input": "required name=search_term_string",
+        },
+      },
+
+      /* ── WebPage (root) ── */
+      {
+        "@type": "WebPage",
+        "@id": `${BASE_URL}/#webpage`,
+        url: `${BASE_URL}/`,
+        name: "e-GP Intelligence Platform — ติดตามการประกวดราคาภาครัฐ อัตโนมัติ",
+        isPartOf: { "@id": `${BASE_URL}/#website` },
+        about: { "@id": `${BASE_URL}/#organization` },
+        inLanguage: "th-TH",
+        description:
+          "แพลตฟอร์ม SaaS สำหรับติดตามโครงการจัดซื้อจัดจ้างภาครัฐจากระบบ e-GP ของกรมบัญชีกลาง รับแจ้งเตือน ดูเอกสาร TOR และวิเคราะห์ข้อมูลอย่างครบถ้วน",
+      },
+
+      /* ── BreadcrumbList ── */
+      {
+        "@type": "BreadcrumbList",
+        "@id": `${BASE_URL}/#breadcrumb`,
+        itemListElement: [
+          {
+            "@type": "ListItem",
+            position: 1,
+            name: "หน้าแรก",
+            item: `${BASE_URL}/`,
+          },
+        ],
+      },
+
+      /* ── SoftwareApplication ── */
+      {
+        "@type": "SoftwareApplication",
+        "@id": `${BASE_URL}/#app`,
+        name: "e-GP Intelligence Platform",
+        applicationCategory: "BusinessApplication",
+        operatingSystem: "Web",
+        url: `${BASE_URL}/`,
+        isPartOf: { "@id": `${BASE_URL}/#website` },
+        description:
+          "แพลตฟอร์มติดตามโครงการจัดซื้อจัดจ้างภาครัฐจากระบบ e-GP ของกรมบัญชีกลาง พร้อมจัดเก็บเอกสาร TOR และการวิเคราะห์ข้อมูล",
+        offers,
+      },
+
+      /* ── FAQPage ── */
+      {
+        "@type": "FAQPage",
+        "@id": `${BASE_URL}/#faq`,
+        mainEntity: faqEntries,
+      },
+    ],
+  };
+}
 
 /* ─────────────────────────────────────────────
    Small reusable primitives (inline to keep the
@@ -299,6 +326,9 @@ function ChevronDown() {
    Landing page (Server Component)
 ───────────────────────────────────────────── */
 export default function LandingPage() {
+  const publicSignupEnabled = isPublicSignupEnabled();
+  const jsonLd = buildJsonLd(publicSignupEnabled);
+
   return (
     <>
       {/* JSON-LD */}
@@ -351,16 +381,25 @@ export default function LandingPage() {
             <div className="flex items-center gap-2">
               <Link
                 href="/login"
-                className="hidden rounded-full px-4 py-1.5 text-sm font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--color-primary)] sm:inline-flex"
+                className="rounded-full px-4 py-1.5 text-sm font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--color-primary)]"
               >
                 เข้าสู่ระบบ
               </Link>
-              <Link
-                href="/signup"
-                className="rounded-full bg-[var(--color-primary)] px-4 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-[var(--color-primary-hover)]"
-              >
-                ทดลองใช้ฟรี
-              </Link>
+              {publicSignupEnabled ? (
+                <Link
+                  href="/signup"
+                  className="rounded-full bg-[var(--color-primary)] px-4 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-[var(--color-primary-hover)]"
+                >
+                  ทดลองใช้ฟรี
+                </Link>
+              ) : (
+                <Link
+                  href="/inquiry"
+                  className="rounded-full bg-[var(--color-primary)] px-4 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-[var(--color-primary-hover)]"
+                >
+                  ติดต่อทีมงาน
+                </Link>
+              )}
             </div>
           </div>
         </header>
@@ -403,7 +442,9 @@ export default function LandingPage() {
                     <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-indigo-400 opacity-75" />
                     <span className="relative inline-flex h-2 w-2 rounded-full bg-indigo-300" />
                   </span>
-                  ข้อมูล e-GP อัปเดตแบบเรียลไทม์
+                  {publicSignupEnabled
+                    ? "ติดตามข้อมูลโครงการ e-GP อัตโนมัติ"
+                    : "Private Pilot — สำหรับองค์กรที่ได้รับเชิญ"}
                 </div>
 
                 <h1 className="mb-5 text-4xl font-extrabold leading-tight tracking-tight text-white sm:text-5xl lg:text-[3.5rem]">
@@ -421,17 +462,26 @@ export default function LandingPage() {
                 </h1>
 
                 <p className="mb-8 max-w-lg text-base leading-relaxed text-indigo-200/80">
-                  รับแจ้งเตือนทันทีเมื่อมีโครงการจัดซื้อจัดจ้างใหม่จากระบบ e-GP ของกรมบัญชีกลาง
-                  พร้อมเอกสาร TOR, วิเคราะห์ข้อมูล และ Dashboard ครบครัน
+                  ติดตามโครงการจัดซื้อจัดจ้างจากระบบ e-GP ของกรมบัญชีกลางตามคำค้นที่กำหนด
+                  พร้อมจัดเก็บเอกสาร TOR ที่ตรวจสอบแล้ว และสรุปข้อมูลบน Dashboard
                 </p>
 
                 <div className="mb-12 flex flex-wrap justify-center gap-3 lg:justify-start">
-                  <Link
-                    href="/signup"
-                    className="rounded-full bg-white px-6 py-2.5 text-sm font-bold text-indigo-700 shadow-lg transition-transform hover:scale-105 hover:bg-indigo-50"
-                  >
-                    เริ่มทดลองใช้ฟรี 7 วัน
-                  </Link>
+                  {publicSignupEnabled ? (
+                    <Link
+                      href="/signup"
+                      className="rounded-full bg-white px-6 py-2.5 text-sm font-bold text-indigo-700 shadow-lg transition-transform hover:scale-105 hover:bg-indigo-50"
+                    >
+                      เริ่มทดลองใช้ฟรี 7 วัน
+                    </Link>
+                  ) : (
+                    <Link
+                      href="/login"
+                      className="rounded-full bg-white px-6 py-2.5 text-sm font-bold text-indigo-700 shadow-lg transition-transform hover:scale-105 hover:bg-indigo-50"
+                    >
+                      เข้าสู่ระบบผู้ได้รับเชิญ
+                    </Link>
+                  )}
                   <a
                     href="#features"
                     className="rounded-full border border-indigo-400/40 px-6 py-2.5 text-sm font-semibold text-indigo-200 transition-colors hover:border-indigo-300/60 hover:text-white"
@@ -440,12 +490,12 @@ export default function LandingPage() {
                   </a>
                 </div>
 
-                {/* Stats strip */}
+                {/* Capability strip */}
                 <div className="flex flex-wrap justify-center gap-8 lg:justify-start">
                   {[
-                    { value: "10,000+", label: "โครงการที่ติดตาม" },
-                    { value: "24/7", label: "ทำงานตลอดเวลา" },
-                    { value: "<1 นาที", label: "ความเร็วแจ้งเตือน" },
+                    { value: "e-GP", label: "ดึงข้อมูลตรงจากกรมบัญชีกลาง" },
+                    { value: "TOR", label: "จัดเก็บและตรวจสอบไฟล์เอกสาร" },
+                    { value: "Excel", label: "ส่งออกรายการโครงการพร้อมใช้งาน" },
                   ].map((s) => (
                     <div key={s.value} className="text-center lg:text-left">
                       <div className="text-2xl font-extrabold text-white">{s.value}</div>
@@ -578,7 +628,7 @@ export default function LandingPage() {
                   ค้นหาและติดตามด้วยคำค้นของคุณ
                 </h3>
                 <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
-                  กำหนดคำค้นที่สนใจ ระบบจะสแกนโครงการใหม่ทุกครั้งที่ e-GP อัปเดต และแจ้งเตือนคุณทันที
+                  กำหนดคำค้นที่สนใจ ระบบจะสแกนโครงการใหม่จาก e-GP ตามรอบการตรวจสอบและแจ้งเตือนคุณ
                 </p>
                 <div className="mt-5 flex flex-wrap gap-2">
                   {[
@@ -598,19 +648,19 @@ export default function LandingPage() {
                 </div>
               </div>
 
-              {/* Card 2 — Real-time notifications */}
+              {/* Card 2 — Automated notifications */}
               <div className="flex flex-col rounded-2xl border border-[var(--border-default)] bg-white p-6 shadow-[var(--shadow-soft)]">
                 <Badge color="green">แจ้งเตือน</Badge>
                 <h3 className="mt-3 text-lg font-bold text-[var(--text-primary)]">
-                  แจ้งเตือนเรียลไทม์
+                  แจ้งเตือนตามรอบตรวจสอบ
                 </h3>
                 <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
-                  รับอีเมลทันทีเมื่อมีโครงการใหม่หรือ TOR ที่เปลี่ยนแปลง
+                  รับอีเมลแจ้งเตือนเมื่อตรวจพบโครงการใหม่ที่ตรงกับคำค้นที่ตั้งไว้
                 </p>
                 <div className="mt-4 space-y-2">
                   {[
-                    { text: "โครงการใหม่ตรงคำค้น", time: "เมื่อสักครู่" },
-                    { text: "TOR เวอร์ชันใหม่พร้อมแล้ว", time: "2 นาทีที่แล้ว" },
+                    { text: "โครงการใหม่ตรงคำค้น", time: "อัปเดตตามรอบ" },
+                    { text: "เอกสาร TOR พร้อมดาวน์โหลด", time: "ตรวจสอบไฟล์แล้ว" },
                   ].map((n) => (
                     <div
                       key={n.text}
@@ -626,21 +676,18 @@ export default function LandingPage() {
                 </div>
               </div>
 
-              {/* Card 3 — TOR Diff View */}
+              {/* Card 3 — Verified TOR Archive */}
               <div className="flex flex-col rounded-2xl border border-[var(--border-default)] bg-white p-6 shadow-[var(--shadow-soft)]">
-                <Badge color="purple">TOR Diff</Badge>
+                <Badge color="purple">เอกสาร TOR</Badge>
                 <h3 className="mt-3 text-lg font-bold text-[var(--text-primary)]">
-                  เปรียบเทียบ TOR ทุกเวอร์ชัน
+                  จัดเก็บเอกสาร TOR ที่ตรวจสอบแล้ว
                 </h3>
                 <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
-                  ดูการเปลี่ยนแปลงระหว่างเวอร์ชันของเอกสาร TOR ได้ทันที
+                  ดาวน์โหลดเอกสาร TOR จากระบบ e-GP พร้อมตรวจสอบความถูกต้องของไฟล์ก่อนส่งมอบ
                 </p>
-                <div className="mt-4 space-y-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface-secondary)] p-3 font-mono text-xs">
-                  <p className="text-red-500">− งบประมาณ: 10,000,000 บาท</p>
-                  <p className="text-green-600">+ งบประมาณ: 12,500,000 บาท</p>
-                  <p className="text-[var(--text-muted)]">  ระยะเวลา: 180 วัน</p>
-                  <p className="text-red-500">− เอกสารยื่น: 5 ชุด</p>
-                  <p className="text-green-600">+ เอกสารยื่น: 3 ชุด</p>
+                <div className="mt-4 space-y-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface-secondary)] p-3 text-xs text-[var(--text-secondary)]">
+                  <p className="font-semibold text-[var(--text-primary)]">tor_project_document.pdf</p>
+                  <p>ตรวจสอบความถูกต้องของไฟล์ด้วย SHA-256 checksum ก่อนดาวน์โหลดทุกครั้ง</p>
                 </div>
               </div>
 
@@ -720,15 +767,7 @@ export default function LandingPage() {
                   Export ข้อมูลในรูปแบบที่ต้องการ เพื่อนำไปใช้ต่อได้ทันที
                 </p>
                 <div className="mt-4 flex flex-wrap gap-2">
-                  {[
-                    { fmt: "Excel", color: "green" },
-                    { fmt: "CSV", color: "teal" },
-                    { fmt: "PDF", color: "purple" },
-                  ].map((f) => (
-                    <Badge key={f.fmt} color={f.color as "green" | "teal" | "purple"}>
-                      {f.fmt}
-                    </Badge>
-                  ))}
+                  <Badge color="green">Excel (.xlsx)</Badge>
                 </div>
               </div>
             </div>
@@ -752,19 +791,19 @@ export default function LandingPage() {
                 {
                   step: "01",
                   title: "ตั้งค่าคำค้น",
-                  desc: "กำหนดคีย์เวิร์ดที่คุณสนใจ เช่น 'ก่อสร้าง', 'IT', 'ครุภัณฑ์' ระบบจะจดจำและเริ่มติดตามทันที",
+                  desc: "กำหนดคีย์เวิร์ดที่คุณสนใจ เช่น 'ก่อสร้าง', 'IT', 'ครุภัณฑ์' ระบบจะบันทึกและเริ่มติดตามในรอบถัดไป",
                   icon: "🔍",
                 },
                 {
                   step: "02",
                   title: "ระบบทำงานอัตโนมัติ",
-                  desc: "AI Crawler สแกนระบบ e-GP ตลอด 24/7 ดึงข้อมูลโครงการและเอกสาร TOR ทุกชิ้น",
+                  desc: "ระบบดึงข้อมูลโครงการและเอกสาร TOR จาก e-GP ตามรอบการตรวจสอบที่กำหนด",
                   icon: "⚙️",
                 },
                 {
                   step: "03",
                   title: "รับการแจ้งเตือน",
-                  desc: "รับอีเมลแจ้งเตือนทันทีพร้อมรายละเอียดโครงการ งบประมาณ และลิงก์ดาวน์โหลด TOR",
+                  desc: "รับอีเมลแจ้งเตือนเมื่อพบโครงการใหม่พร้อมรายละเอียด งบประมาณ และลิงก์ดาวน์โหลด TOR",
                   icon: "🔔",
                 },
               ].map((s) => (
@@ -968,7 +1007,7 @@ export default function LandingPage() {
                 ยื่นข้อมูลโครงการเพื่อรับใบเสนอราคา →
               </Link>
               <p className="mt-3 text-xs text-[var(--text-muted)]">
-                ไม่มีค่าใช้จ่ายในการยื่นข้อมูล • ทีมงานจะติดต่อกลับภายใน 1 วันทำการ
+                ไม่มีค่าใช้จ่ายในการยื่นข้อมูล • ทีมงานจะติดต่อกลับหลังตรวจสอบรายละเอียด
               </p>
             </div>
 
@@ -988,31 +1027,35 @@ export default function LandingPage() {
               </p>
             </div>
 
-            <div className="grid gap-6 md:grid-cols-3">
-              {/* Free Trial */}
-              <div className="flex flex-col rounded-2xl border border-[var(--border-default)] bg-white p-8 shadow-[var(--shadow-soft)]">
-                <Badge color="gray">Free Trial</Badge>
-                <p className="mt-4 text-4xl font-extrabold text-[var(--text-primary)]">฿0</p>
-                <p className="mt-1 text-sm text-[var(--text-muted)]">ทดลองใช้ 7 วัน • ยืนยันอีเมลเท่านั้น</p>
-                <ul className="my-6 flex-1 space-y-2.5">
-                  {[
-                    "1 คำค้น",
-                    "ข้อมูล e-GP แบบเรียลไทม์",
-                    "ดูรายการโครงการ",
-                  ].map((f) => (
-                    <li key={f} className="flex items-start gap-2 text-sm text-[var(--text-secondary)]">
-                      <CheckIcon />
-                      {f}
-                    </li>
-                  ))}
-                </ul>
-                <Link
-                  href="/signup"
-                  className="w-full rounded-full border border-[var(--color-primary)] py-2.5 text-center text-sm font-semibold text-[var(--color-primary)] transition-colors hover:bg-[var(--badge-indigo-bg)]"
-                >
-                  เริ่มทดลองใช้ฟรี
-                </Link>
-              </div>
+            <div
+              className={`grid gap-6 ${publicSignupEnabled ? "md:grid-cols-3" : "mx-auto max-w-4xl md:grid-cols-2"}`}
+            >
+              {publicSignupEnabled ? (
+                /* Free Trial */
+                <div className="flex flex-col rounded-2xl border border-[var(--border-default)] bg-white p-8 shadow-[var(--shadow-soft)]">
+                  <Badge color="gray">Free Trial</Badge>
+                  <p className="mt-4 text-4xl font-extrabold text-[var(--text-primary)]">฿0</p>
+                  <p className="mt-1 text-sm text-[var(--text-muted)]">ทดลองใช้ 7 วัน • ยืนยันอีเมลเท่านั้น</p>
+                  <ul className="my-6 flex-1 space-y-2.5">
+                    {[
+                      "1 คำค้น",
+                      "ติดตามข้อมูลโครงการ e-GP อัตโนมัติ",
+                      "ดูรายการโครงการ",
+                    ].map((f) => (
+                      <li key={f} className="flex items-start gap-2 text-sm text-[var(--text-secondary)]">
+                        <CheckIcon />
+                        {f}
+                      </li>
+                    ))}
+                  </ul>
+                  <Link
+                    href="/signup"
+                    className="w-full rounded-full border border-[var(--color-primary)] py-2.5 text-center text-sm font-semibold text-[var(--color-primary)] transition-colors hover:bg-[var(--badge-indigo-bg)]"
+                  >
+                    เริ่มทดลองใช้ฟรี
+                  </Link>
+                </div>
+              ) : null}
 
               {/* One-Time Pack */}
               <div className="flex flex-col rounded-2xl border border-[var(--border-default)] bg-white p-8 shadow-[var(--shadow-soft)]">
@@ -1022,7 +1065,7 @@ export default function LandingPage() {
                 <ul className="my-6 flex-1 space-y-2.5">
                   {[
                     "1 คำค้น",
-                    "ข้อมูล e-GP แบบเรียลไทม์",
+                    "ติดตามข้อมูลโครงการ e-GP อัตโนมัติ",
                     "แจ้งเตือนทางอีเมล",
                     "ดาวน์โหลดเอกสาร TOR",
                     "Export Excel",
@@ -1034,10 +1077,10 @@ export default function LandingPage() {
                   ))}
                 </ul>
                 <Link
-                  href="/login"
+                  href={publicSignupEnabled ? "/login" : "/inquiry"}
                   className="w-full rounded-full border border-[var(--color-primary)] py-2.5 text-center text-sm font-semibold text-[var(--color-primary)] transition-colors hover:bg-[var(--badge-indigo-bg)]"
                 >
-                  ซื้อแพ็กเกจครั้งเดียว
+                  {publicSignupEnabled ? "ซื้อแพ็กเกจครั้งเดียว" : "ติดต่อทีมงาน"}
                 </Link>
                 <p className="mt-3 text-center text-xs text-[var(--text-muted)]">
                   ชำระผ่าน พร้อมเพย์ QR · โอนเงิน
@@ -1060,10 +1103,9 @@ export default function LandingPage() {
                 <ul className="my-6 flex-1 space-y-2.5">
                   {[
                     "5 คำค้น",
-                    "ข้อมูล e-GP แบบเรียลไทม์",
+                    "ติดตามข้อมูลโครงการ e-GP อัตโนมัติ",
                     "แจ้งเตือนทางอีเมล",
-                    "ดาวน์โหลดเอกสาร TOR ทุกเวอร์ชัน",
-                    "TOR Diff View",
+                    "ดาวน์โหลดเอกสาร TOR ที่ตรวจสอบแล้ว",
                     "Analytics Dashboard",
                     "Export Excel",
                     "Project Lifecycle Tracking",
@@ -1088,10 +1130,10 @@ export default function LandingPage() {
                   ))}
                 </ul>
                 <Link
-                  href="/login"
+                  href={publicSignupEnabled ? "/login" : "/inquiry"}
                   className="w-full rounded-full bg-white py-2.5 text-center text-sm font-bold text-indigo-700 transition-colors hover:bg-indigo-50"
                 >
-                  สมัครสมาชิกรายเดือน
+                  {publicSignupEnabled ? "สมัครสมาชิกรายเดือน" : "ติดต่อทีมงาน"}
                 </Link>
                 <p className="mt-3 text-center text-xs text-indigo-300">
                   ชำระผ่าน พร้อมเพย์ QR · โอนเงิน
@@ -1127,24 +1169,33 @@ export default function LandingPage() {
                 },
                 {
                   q: "การแจ้งเตือนทำงานอย่างไร?",
-                  a: "สำหรับแพ็กเกจ One-Time Search Pack และ Monthly Membership ระบบจะส่งอีเมลทันทีเมื่อพบโครงการใหม่ที่ตรงกับคำค้นที่คุณตั้งไว้ ความล่าช้าโดยเฉลี่ยน้อยกว่า 1 นาทีหลังข้อมูลปรากฏบน e-GP",
+                  a: "ระบบจะส่งอีเมลแจ้งเตือนเมื่อตรวจพบโครงการใหม่ที่ตรงกับคำค้นที่คุณตั้งไว้ในแต่ละรอบการตรวจสอบ",
                 },
-                {
-                  q: "ทดลองใช้ฟรีได้นานแค่ไหน?",
-                  a: "แพ็กเกจ Free Trial ใช้งานได้ฟรี 7 วัน รองรับ 1 คำค้น ต้องยืนยันอีเมลเท่านั้น ไม่ต้องชำระเงินใดๆ",
-                },
+                ...(publicSignupEnabled
+                  ? [
+                      {
+                        q: "ทดลองใช้ฟรีได้นานแค่ไหน?",
+                        a: "แพ็กเกจ Free Trial ใช้งานได้ฟรี 7 วัน รองรับ 1 คำค้น ไม่ต้องชำระเงินใดๆ",
+                      },
+                    ]
+                  : [
+                      {
+                        q: "เข้าร่วมใช้งานรอบ Private Pilot ได้อย่างไร?",
+                        a: "ขณะนี้ระบบเปิดให้บริการแบบเชิญเข้าร่วม (Private Pilot) สำหรับองค์กรที่ได้รับการอนุมัติ สามารถติดต่อทีมงานผ่านหน้าติดต่อสอบถามเพื่อขอรับสิทธิ์เข้าใช้งาน",
+                      },
+                    ]),
                 {
                   q: "ความแตกต่างระหว่าง One-Time Pack กับ Monthly Membership?",
                   a: "One-Time Search Pack (฿300) เหมาะสำหรับการค้นหาชั่วคราว 3 วัน 1 คำค้น Monthly Membership (฿1,500/เดือน) เหมาะสำหรับองค์กรที่ต้องการติดตามต่อเนื่อง รองรับ 5 คำค้นพร้อมฟีเจอร์ครบครัน",
                 },
                 {
                   q: "ชำระเงินด้วยวิธีใดได้บ้าง?",
-                  a: "รองรับการชำระเงิน 2 วิธี: พร้อมเพย์ QR (สแกนจ่ายได้ทันที) และการโอนเงินผ่านธนาคาร ไม่รองรับบัตรเครดิต ระบบจะยืนยันและเปิดใช้งานแพ็กเกจภายใน 1 ชั่วโมงหลังได้รับการยืนยันการชำระเงิน",
+                  a: "รองรับการชำระเงินผ่านพร้อมเพย์ QR และการโอนเงินผ่านธนาคาร ไม่รองรับบัตรเครดิต ทีมงานจะยืนยันและเปิดใช้งานแพ็กเกจหลังตรวจสอบการชำระเงินเรียบร้อย",
                 },
                 {
-                   q: "สามารถดูเอกสาร TOR ได้หรือไม่?",
-                   a: "ได้ สำหรับแพ็กเกจ One-Time และ Monthly ระบบจะดาวน์โหลดและจัดเก็บเอกสาร TOR ทุกเวอร์ชัน พร้อม Diff View เพื่อเปรียบเทียบการเปลี่ยนแปลงระหว่างเวอร์ชัน แพ็กเกจ Free Trial จะเห็นข้อมูลเมตาโครงการแต่ไม่รองรับการดาวน์โหลดเอกสาร",
-                 },
+                  q: "สามารถดูเอกสาร TOR ได้หรือไม่?",
+                  a: "ได้ สำหรับแพ็กเกจที่รองรับการดาวน์โหลดเอกสาร ระบบจะจัดเก็บและตรวจสอบความถูกต้องของเอกสาร TOR เพื่อให้ดาวน์โหลดได้อย่างปลอดภัย",
+                },
               ].map((item) => (
                 <details
                   key={item.q}
@@ -1171,18 +1222,31 @@ export default function LandingPage() {
         >
           <div className="mx-auto max-w-3xl px-6 text-center">
             <h2 className="mb-4 text-3xl font-extrabold text-white sm:text-4xl">
-              พร้อมเริ่มติดตามการประกวดราคาได้เลย
+              {publicSignupEnabled
+                ? "พร้อมเริ่มติดตามการประกวดราคาได้เลย"
+                : "เข้าใช้งานสำหรับองค์กรในรอบ Private Pilot"}
             </h2>
             <p className="mb-8 text-base text-indigo-200">
-              ทดลองใช้ฟรี 7 วัน ไม่ต้องใช้บัตรเครดิต ยกเลิกได้ทุกเมื่อ
+              {publicSignupEnabled
+                ? "ทดลองใช้ฟรี 7 วัน ไม่ต้องใช้บัตรเครดิต ยกเลิกได้ทุกเมื่อ"
+                : "บัญชีที่ได้รับเชิญสามารถเข้าสู่ระบบได้ทันที หรือส่งคำขอเข้าร่วม Pilot กับทีมงาน"}
             </p>
             <div className="flex flex-wrap justify-center gap-4">
-              <Link
-                href="/signup"
-                className="rounded-full bg-white px-8 py-3 text-sm font-bold text-indigo-700 shadow-lg transition-transform hover:scale-105 hover:bg-indigo-50"
-              >
-                เริ่มทดลองใช้ฟรี 7 วัน
-              </Link>
+              {publicSignupEnabled ? (
+                <Link
+                  href="/signup"
+                  className="rounded-full bg-white px-8 py-3 text-sm font-bold text-indigo-700 shadow-lg transition-transform hover:scale-105 hover:bg-indigo-50"
+                >
+                  เริ่มทดลองใช้ฟรี 7 วัน
+                </Link>
+              ) : (
+                <Link
+                  href="/inquiry"
+                  className="rounded-full bg-white px-8 py-3 text-sm font-bold text-indigo-700 shadow-lg transition-transform hover:scale-105 hover:bg-indigo-50"
+                >
+                  ส่งข้อมูลติดต่อทีมงาน
+                </Link>
+              )}
               <Link
                 href="/login"
                 className="rounded-full border border-white/40 px-8 py-3 text-sm font-semibold text-white transition-colors hover:border-white/70 hover:bg-white/10"

@@ -14,6 +14,10 @@ from egp_db.repositories.billing_repo import (
     BillingRecordDetail,
     SqlBillingRepository,
 )
+from egp_api.pilot_exposure import (
+    DEFAULT_OFF_PILOT_EXPOSURE_POLICY,
+    PilotExposurePolicy,
+)
 from egp_api.services.payment_provider import PaymentProvider, ProviderPaymentRequest
 from egp_shared_types.billing_plans import (
     BillingPlanDefinition,
@@ -46,17 +50,23 @@ class BillingService:
         *,
         payment_provider: PaymentProvider | None = None,
         subscription_activated_notifier: Callable[..., object] | None = None,
+        pilot_exposure_policy: PilotExposurePolicy | None = None,
     ) -> None:
         self._repository = repository
         self._payment_provider = payment_provider
         self._subscription_activated_notifier = subscription_activated_notifier
+        self._pilot_exposure_policy = pilot_exposure_policy or DEFAULT_OFF_PILOT_EXPOSURE_POLICY
 
     def set_subscription_activated_notifier(self, notifier: Callable[..., object] | None) -> None:
         """Late-bind the activation notifier (avoids a construction-order cycle
         with LineSlipService, which itself depends on this service)."""
         self._subscription_activated_notifier = notifier
 
+    def require_non_pilot_callbacks(self) -> None:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
+
     def list_plans(self) -> list[BillingPlanDefinition]:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         return list_billing_plan_definitions()
 
     @staticmethod
@@ -69,6 +79,7 @@ class BillingService:
         tenant_id: str,
         actor_subject: str | None = None,
     ):
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         return self._repository.activate_free_trial_subscription(
             tenant_id=tenant_id,
             actor_subject=actor_subject,
@@ -84,6 +95,7 @@ class BillingService:
         include_stale_unpaid: bool = False,
         stale_unpaid_only: bool = False,
     ) -> BillingPage:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         return self._repository.list_billing_records(
             tenant_id=tenant_id,
             limit=limit,
@@ -93,6 +105,7 @@ class BillingService:
         )
 
     def has_overdue_records(self, *, tenant_id: str) -> bool:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         return self._repository.has_overdue_billing_records(tenant_id=tenant_id)
 
     def create_record(
@@ -111,6 +124,7 @@ class BillingService:
         notes: str | None = None,
         actor_subject: str | None = None,
     ) -> BillingRecordDetail:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         plan_definition = get_billing_plan_definition(plan_code)
         resolved_end = billing_period_end
         resolved_amount = amount_due
@@ -177,6 +191,7 @@ class BillingService:
         notes: str | None = None,
         actor_subject: str | None = None,
     ) -> BillingRecordDetail:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         normalized_target_plan_code = str(target_plan_code).strip()
         normalized_start = str(billing_period_start).strip()
         target_plan_definition = get_billing_plan_definition(normalized_target_plan_code)
@@ -212,6 +227,7 @@ class BillingService:
         note: str | None = None,
         actor_subject: str | None = None,
     ) -> BillingRecordDetail:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         return self._repository.transition_billing_record_status(
             tenant_id=tenant_id,
             billing_record_id=billing_record_id,
@@ -233,6 +249,7 @@ class BillingService:
         note: str | None = None,
         actor_subject: str | None = None,
     ) -> BillingPaymentRecord:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         if payment_method is not BillingPaymentMethod.BANK_TRANSFER:
             raise ValueError("manual payment endpoint only accepts bank_transfer")
         return self._repository.record_bank_transfer_payment(
@@ -257,6 +274,7 @@ class BillingService:
         expires_in_minutes: int = 30,
         actor_subject: str | None = None,
     ) -> BillingRecordDetail:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         if self._payment_provider is None:
             raise RuntimeError("payment provider is not configured")
         detail = self._repository.require_billing_record_detail(
@@ -408,6 +426,7 @@ class BillingService:
         raw_body: str | None = None,
         actor_subject: str | None = None,
     ) -> BillingRecordDetail:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         if self._payment_provider is None:
             raise RuntimeError("payment provider is not configured")
         payment_request = self._repository.require_payment_request_detail(
@@ -432,6 +451,7 @@ class BillingService:
         raw_body: str | None = None,
         actor_subject: str | None = None,
     ) -> BillingRecordDetail:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         if self._payment_provider is None:
             raise RuntimeError("payment provider is not configured")
         callback = self._payment_provider.parse_callback(
@@ -463,6 +483,7 @@ class BillingService:
         note: str | None = None,
         actor_subject: str | None = None,
     ) -> BillingRecordDetail:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         # Capture the pre-state so we notify ONLY on the real pending->reconciled
         # transition — an idempotent re-reconcile of an already-settled payment
         # must not push a second activation message to the customer.
@@ -547,6 +568,7 @@ class BillingService:
         under-payment (which leaves the record in ``payment_detected``, not
         ``paid``), where a status check alone would re-record.
         """
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         detail = self._repository.require_billing_record_detail(
             tenant_id=tenant_id,
             record_id=billing_record_id,

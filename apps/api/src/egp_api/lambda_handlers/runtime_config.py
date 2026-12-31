@@ -10,6 +10,7 @@ from typing import Any, Mapping
 
 import boto3
 
+from egp_api.config import PilotExposureMode, get_pilot_exposure_mode
 from egp_shared_types.enums import BillingPaymentProvider
 
 
@@ -24,6 +25,7 @@ class LambdaRuntimeConfig:
     opn_secret_key: str
     opn_public_key: str | None
     opn_webhook_secret: str | None
+    pilot_exposure_mode: PilotExposureMode = "off"
 
 
 def _parse_json_bundle(raw_value: str, *, source: str) -> dict[str, str | None]:
@@ -109,6 +111,13 @@ def load_runtime_config(
         ).strip()
         or None
     )
+    raw_pilot_mode = (
+        source_env.get("EGP_PILOT_EXPOSURE_MODE") or bundle.get("pilot_exposure_mode") or "off"
+    )
+    try:
+        pilot_exposure_mode = get_pilot_exposure_mode(str(raw_pilot_mode))
+    except RuntimeError as exc:
+        raise LambdaConfigurationError(str(exc)) from exc
 
     if not database_url:
         raise LambdaConfigurationError("DATABASE_URL is required")
@@ -121,4 +130,5 @@ def load_runtime_config(
         opn_secret_key=opn_secret_key,
         opn_public_key=opn_public_key,
         opn_webhook_secret=opn_webhook_secret,
+        pilot_exposure_mode=pilot_exposure_mode,
     )

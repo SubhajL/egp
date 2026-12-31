@@ -258,6 +258,14 @@ def resolve_request_tenant_id(
     allow_support_override: bool = False,
 ) -> str:
     auth_context = getattr(request.state, "auth_context", None)
+    policy = getattr(request.app.state, "pilot_exposure_policy", None)
+    if policy is not None and policy.is_pilot_mode:
+        policy.require_customer_access_enabled()
+        allow_support_override = False
+        if auth_context is not None:
+            policy.require_allowed_tenant(auth_context.tenant_id)
+        if supplied_tenant_id is not None:
+            policy.require_allowed_tenant(supplied_tenant_id)
     if auth_context is not None:
         if supplied_tenant_id is not None:
             normalized_supplied = normalize_uuid_string(supplied_tenant_id)

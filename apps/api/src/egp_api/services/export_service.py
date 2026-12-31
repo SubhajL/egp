@@ -8,6 +8,10 @@ from typing import TYPE_CHECKING
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
+from egp_api.pilot_exposure import (
+    DEFAULT_OFF_PILOT_EXPOSURE_POLICY,
+    PilotExposurePolicy,
+)
 from egp_api.services.entitlement_service import TenantEntitlementService
 from egp_shared_types.enums import (
     ArtifactBucket,
@@ -155,12 +159,14 @@ class ExportService:
         capture_completion_repository: SqlCaptureCompletionRepository | None = None,
         entitlement_service: TenantEntitlementService | None = None,
         notification_dispatcher: NotificationDispatcher | None = None,
+        pilot_exposure_policy: PilotExposurePolicy | None = None,
     ) -> None:
         self._repository = project_repository
         self._document_repository = document_repository
         self._capture_completion_repository = capture_completion_repository
         self._entitlement_service = entitlement_service
         self._notification_dispatcher = notification_dispatcher
+        self._pilot_exposure_policy = pilot_exposure_policy or DEFAULT_OFF_PILOT_EXPOSURE_POLICY
 
     def export_to_excel(
         self,
@@ -176,7 +182,12 @@ class ExportService:
         updated_after: str | None = None,
         has_changed_tor: bool | None = None,
         has_winner: bool | None = None,
+        actor_email: str | None = None,
     ) -> bytes:
+        self._pilot_exposure_policy.require_customer_read_access(
+            tenant_id=tenant_id,
+            actor_email=actor_email,
+        )
         if self._entitlement_service is not None:
             self._entitlement_service.require_capability(
                 tenant_id=tenant_id,
@@ -256,7 +267,10 @@ class ExportService:
         buffer = BytesIO()
         wb.save(buffer)
         excel_bytes = buffer.getvalue()
-        if self._notification_dispatcher is not None:
+        if (
+            self._notification_dispatcher is not None
+            and not self._pilot_exposure_policy.is_pilot_mode
+        ):
             self._notification_dispatcher.dispatch(
                 tenant_id=tenant_id,
                 notification_type=NotificationType.EXPORT_READY,

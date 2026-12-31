@@ -17,6 +17,10 @@ from egp_db.repositories.billing_repo import SqlBillingRepository
 from egp_db.repositories.line_payment_models import PaymentSlipRecord
 from egp_db.repositories.line_payment_repo import LinePaymentRepository
 
+from egp_api.pilot_exposure import (
+    DEFAULT_OFF_PILOT_EXPOSURE_POLICY,
+    PilotExposurePolicy,
+)
 from egp_api.services.billing_service import BillingService
 from egp_api.services.line_integration import (
     LineMessageEvent,
@@ -72,6 +76,7 @@ class LineSlipService:
         context_ttl_minutes: int = 720,
         slip_key_prefix: str = "line-slips",
         now_fn: Callable[[], datetime] | None = None,
+        pilot_exposure_policy: PilotExposurePolicy | None = None,
     ) -> None:
         self._line_repo = line_repository
         self._billing_repo = billing_repository
@@ -83,9 +88,11 @@ class LineSlipService:
         self._context_ttl_minutes = max(1, int(context_ttl_minutes))
         self._slip_key_prefix = slip_key_prefix.strip("/") or "line-slips"
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
+        self._pilot_exposure_policy = pilot_exposure_policy or DEFAULT_OFF_PILOT_EXPOSURE_POLICY
 
     # ----------------------------------------------------------- webhook flow
     def handle_webhook_events(self, events: list[LineMessageEvent]) -> LineWebhookSummary:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         text_events = image_events = slips_created = slips_matched = 0
         for event in events:
             if not event.line_user_id:
@@ -241,12 +248,15 @@ class LineSlipService:
     def list_slips(
         self, *, status: str | None = None, tenant_id: str | None = None, limit: int = 100
     ) -> list[PaymentSlipRecord]:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         return self._line_repo.list_slips(status=status, tenant_id=tenant_id, limit=limit)
 
     def get_slip(self, slip_id: str) -> PaymentSlipRecord | None:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         return self._line_repo.get_slip(slip_id)
 
     def get_slip_image(self, slip_id: str) -> tuple[bytes, str | None]:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         slip = self._line_repo.get_slip(slip_id)
         if slip is None:
             raise KeyError(slip_id)
@@ -263,6 +273,7 @@ class LineSlipService:
         note: str | None = None,
         amount: str | None = None,
     ) -> PaymentSlipRecord:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         slip = self._line_repo.get_slip(slip_id)
         if slip is None:
             raise KeyError(slip_id)
@@ -354,6 +365,7 @@ class LineSlipService:
     def reject_slip(
         self, *, slip_id: str, admin_user_id: str | None, note: str | None = None
     ) -> PaymentSlipRecord:
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         slip = self._line_repo.get_slip(slip_id)
         if slip is None:
             raise KeyError(slip_id)
@@ -378,6 +390,7 @@ class LineSlipService:
         tenant's payment-slip history. Returns True iff a message was sent; a
         no-op (False) when messaging is unconfigured or no contact is known.
         """
+        self._pilot_exposure_policy.require_non_pilot_callbacks()
         if self._messaging is None:
             return False
         line_user_id = self._line_repo.latest_line_user_id_for_tenant(tenant_id)

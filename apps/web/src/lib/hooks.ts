@@ -5,6 +5,7 @@ import {
   ApiError,
   fetchAuditLog,
   fetchAdminSnapshot,
+  fetchAuthPublicConfig,
   fetchBillingPlans,
   fetchBillingRecords,
   fetchPaymentConfig,
@@ -146,7 +147,7 @@ export async function fetchCurrentSession(): Promise<CurrentSessionResponse> {
     writeStoredCurrentSession(session);
     return session;
   } catch (error) {
-    if (error instanceof ApiError && error.status === 401) {
+    if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
       clearStoredCurrentSession();
     }
     throw error;
@@ -154,10 +155,19 @@ export async function fetchCurrentSession(): Promise<CurrentSessionResponse> {
 }
 
 export function shouldRetryCurrentSession(failureCount: number, error: unknown): boolean {
-  if (error instanceof ApiError && error.status === 401) {
+  if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
     return false;
   }
   return failureCount < 2;
+}
+
+export function useAuthPublicConfig() {
+  return useQuery({
+    queryKey: ["auth-public-config"],
+    queryFn: () => fetchAuthPublicConfig(),
+    retry: false,
+    staleTime: 60_000,
+  });
 }
 
 export function useMe() {

@@ -13,6 +13,7 @@ import threading
 import time
 
 from egp_api.auth import AuthContext
+from egp_api.pilot_exposure import PilotExposureDeniedError
 from egp_api.services.auth_service import AuthService, SessionAuthenticationResult
 from egp_db.repositories.auth_repo import SqlAuthRepository
 
@@ -200,6 +201,8 @@ class SessionAuthenticationRuntime:
         except asyncio.CancelledError:
             if future.cancelled():
                 raise SessionAuthenticationUnavailableError("runtime unavailable") from None
+            raise
+        except PilotExposureDeniedError:
             raise
         except Exception as exc:
             raise SessionAuthenticationUnavailableError("lookup failed") from exc

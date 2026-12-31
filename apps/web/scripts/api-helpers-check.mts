@@ -30,6 +30,19 @@ assert.equal(
   "อีเมลนี้ถูกใช้ในหลาย workspace กรุณาระบุ Workspace slug เพื่อเข้าสู่ระบบ",
 );
 
+for (const code of [
+  "public_registration_disabled",
+  "pilot_customer_access_denied",
+  "pilot_tenant_not_allowlisted",
+  "pilot_user_not_invited",
+  "pilot_route_denied",
+  "pilot_callback_disabled",
+]) {
+  const translated = localizeApiError(new ApiError(403, "denied", code), "fallback");
+  assert.notEqual(translated, "fallback");
+  assert.notEqual(translated, "denied");
+}
+
 assert.equal(
   normalizeSignupApiError(
     new ApiError(

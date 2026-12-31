@@ -20,6 +20,9 @@ from egp_db.repositories.document_models import DocumentRecord
 from egp_db.repositories.document_repo import (
     DocumentContentResult,
     DocumentContentStream,
+    DocumentDiffRecord,
+    DocumentReviewDetail,
+    DocumentReviewPage,
     SqlDocumentRepository,
     StoreDocumentResult,
 )
@@ -61,6 +64,18 @@ def _resolve_verified_serving_enforced(override: bool | None) -> bool:
 class CapabilityEntitlementService(Protocol):
     def require_capability(self, *, tenant_id: str, capability: str) -> None:
         """Raise when the tenant lacks the requested capability."""
+
+
+class DocumentAccessPolicy(Protocol):
+    def require_customer_read_access(
+        self, *, tenant_id: str, actor_email: str | None = None
+    ) -> None:
+        """Raise when customer document reads/downloads are not permitted."""
+
+    def require_customer_write_access(
+        self, *, tenant_id: str, actor_email: str | None = None
+    ) -> None:
+        """Raise when customer document mutations/diffs/reviews are not permitted."""
 
 
 @dataclass(frozen=True)
@@ -119,6 +134,7 @@ class DocumentIngestService:
         notification_dispatcher: NotificationDispatcher | None = None,
         audit_repository: SqlAuditRepository | None = None,
         verified_artifact_serving_enforced: bool | None = None,
+        download_access_policy: DocumentAccessPolicy | None = None,
     ) -> None:
         self._repository = repository
         self._entitlement_service = entitlement_service
@@ -128,6 +144,7 @@ class DocumentIngestService:
         self._notification_dispatcher = notification_dispatcher
         self._audit_repository = audit_repository
         self._verified_artifact_serving_enforced = verified_artifact_serving_enforced
+        self._download_access_policy = download_access_policy
 
     @property
     def verified_artifact_serving_enforced(self) -> bool:
@@ -306,7 +323,13 @@ class DocumentIngestService:
         source_status_text: str,
         source_page_text: str = "",
         actor_subject: str | None = None,
+        actor_email: str | None = None,
     ) -> StoreDocumentResult:
+        if self._download_access_policy is not None:
+            self._download_access_policy.require_customer_write_access(
+                tenant_id=tenant_id,
+                actor_email=actor_email,
+            )
         # Cap raw string length BEFORE whitespace splitting or decoding (handles line-wrapped MIME base64 up to ~5% overhead)
         max_raw_chars = _MAX_BASE64_INPUT_CHARS + (_MAX_BASE64_INPUT_CHARS // 32) + 64
         if len(content_base64) > max_raw_chars:
@@ -332,7 +355,18 @@ class DocumentIngestService:
             actor_subject=actor_subject,
         )
 
-    def list_documents(self, *, tenant_id: str, project_id: str):
+    def list_documents(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        actor_email: str | None = None,
+    ) -> list[DocumentRecord]:
+        if self._download_access_policy is not None:
+            self._download_access_policy.require_customer_read_access(
+                tenant_id=tenant_id,
+                actor_email=actor_email,
+            )
         return self._repository.list_documents(tenant_id, project_id)
 
     def list_documents_with_capture_status(
@@ -340,9 +374,19 @@ class DocumentIngestService:
         *,
         tenant_id: str,
         project_id: str,
+        actor_email: str | None = None,
     ) -> DocumentListResult:
+        if self._download_access_policy is not None:
+            self._download_access_policy.require_customer_read_access(
+                tenant_id=tenant_id,
+                actor_email=actor_email,
+            )
         documents = list(
-            self.list_documents(tenant_id=tenant_id, project_id=project_id)
+            self.list_documents(
+                tenant_id=tenant_id,
+                project_id=project_id,
+                actor_email=actor_email,
+            )
         )
         attempt = (
             self._capture_attempt_repository.get_latest_attempt_for_project(
@@ -357,7 +401,18 @@ class DocumentIngestService:
             capture_status=_capture_status_snapshot(attempt),
         )
 
-    def list_document_diffs(self, *, tenant_id: str, project_id: str):
+    def list_document_diffs(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        actor_email: str | None = None,
+    ) -> list[DocumentDiffRecord]:
+        if self._download_access_policy is not None:
+            self._download_access_policy.require_customer_write_access(
+                tenant_id=tenant_id,
+                actor_email=actor_email,
+            )
         return self._repository.list_document_diffs(
             tenant_id=tenant_id,
             project_id=project_id,
@@ -369,7 +424,13 @@ class DocumentIngestService:
         tenant_id: str,
         document_id: str,
         other_document_id: str,
-    ):
+        actor_email: str | None = None,
+    ) -> DocumentDiffRecord | None:
+        if self._download_access_policy is not None:
+            self._download_access_policy.require_customer_write_access(
+                tenant_id=tenant_id,
+                actor_email=actor_email,
+            )
         return self._repository.get_document_diff(
             tenant_id=tenant_id,
             document_id=document_id,
@@ -384,7 +445,13 @@ class DocumentIngestService:
         status: DocumentReviewStatus | str | None = None,
         limit: int = 50,
         offset: int = 0,
-    ):
+        actor_email: str | None = None,
+    ) -> DocumentReviewPage:
+        if self._download_access_policy is not None:
+            self._download_access_policy.require_customer_write_access(
+                tenant_id=tenant_id,
+                actor_email=actor_email,
+            )
         return self._repository.list_document_reviews(
             tenant_id=tenant_id,
             project_id=project_id,
@@ -401,7 +468,13 @@ class DocumentIngestService:
         action: DocumentReviewAction | str,
         actor_subject: str | None = None,
         note: str | None = None,
-    ):
+        actor_email: str | None = None,
+    ) -> DocumentReviewDetail:
+        if self._download_access_policy is not None:
+            self._download_access_policy.require_customer_write_access(
+                tenant_id=tenant_id,
+                actor_email=actor_email,
+            )
         detail = self._repository.apply_document_review_action(
             tenant_id=tenant_id,
             review_id=review_id,
@@ -450,7 +523,13 @@ class DocumentIngestService:
         tenant_id: str,
         document_id: str,
         expires_in: int = 300,
+        actor_email: str | None = None,
     ) -> str:
+        if self._download_access_policy is not None:
+            self._download_access_policy.require_customer_read_access(
+                tenant_id=tenant_id,
+                actor_email=actor_email,
+            )
         if self._entitlement_service is not None:
             self._entitlement_service.require_capability(
                 tenant_id=tenant_id,
@@ -468,7 +547,13 @@ class DocumentIngestService:
         *,
         tenant_id: str,
         document_id: str,
+        actor_email: str | None = None,
     ) -> DocumentContentResult:
+        if self._download_access_policy is not None:
+            self._download_access_policy.require_customer_read_access(
+                tenant_id=tenant_id,
+                actor_email=actor_email,
+            )
         if self._entitlement_service is not None:
             self._entitlement_service.require_capability(
                 tenant_id=tenant_id,
@@ -491,6 +576,7 @@ class DocumentIngestService:
         tenant_id: str,
         document_id: str,
         chunk_size: int | None = None,
+        actor_email: str | None = None,
     ) -> DocumentContentStream:
         """Streaming variant of :meth:`download_document`.
 
@@ -498,6 +584,11 @@ class DocumentIngestService:
         document bytes plus the metadata needed to set response headers.
         ``chunk_size`` defaults to the artifact store layer's default.
         """
+        if self._download_access_policy is not None:
+            self._download_access_policy.require_customer_read_access(
+                tenant_id=tenant_id,
+                actor_email=actor_email,
+            )
         if self._entitlement_service is not None:
             self._entitlement_service.require_capability(
                 tenant_id=tenant_id,
@@ -537,13 +628,19 @@ class DocumentIngestService:
         *,
         tenant_id: str,
         document_id: str,
-    ):
+        actor_email: str | None = None,
+    ) -> DocumentRecord:
         """Return document metadata after the entitlement check.
 
         Used by the download route to short-circuit ``If-None-Match`` requests
         without ever fetching the artifact bytes when serving enforcement is
         explicitly disabled via rollback.
         """
+        if self._download_access_policy is not None:
+            self._download_access_policy.require_customer_read_access(
+                tenant_id=tenant_id,
+                actor_email=actor_email,
+            )
         if self._entitlement_service is not None:
             self._entitlement_service.require_capability(
                 tenant_id=tenant_id,
@@ -562,6 +659,7 @@ class DocumentIngestService:
         tenant_id: str,
         document_id: str,
         expires_in: int = 300,
+        actor_email: str | None = None,
     ) -> DocumentDownloadLink:
         """Resolve a browser-usable download link for ``document_id``.
 
@@ -570,6 +668,11 @@ class DocumentIngestService:
         (``url=None``) so external direct links cannot bypass verification.
         When rolled back (``false``), restores legacy direct external URLs.
         """
+        if self._download_access_policy is not None:
+            self._download_access_policy.require_customer_read_access(
+                tenant_id=tenant_id,
+                actor_email=actor_email,
+            )
         if self._entitlement_service is not None:
             self._entitlement_service.require_capability(
                 tenant_id=tenant_id,

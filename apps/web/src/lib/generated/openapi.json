@@ -1137,6 +1137,24 @@
         "title": "AuditLogListResponse",
         "type": "object"
       },
+      "AuthPublicConfigResponse": {
+        "properties": {
+          "customer_login_enabled": {
+            "title": "Customer Login Enabled",
+            "type": "boolean"
+          },
+          "public_signup_enabled": {
+            "title": "Public Signup Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "public_signup_enabled",
+          "customer_login_enabled"
+        ],
+        "title": "AuthPublicConfigResponse",
+        "type": "object"
+      },
       "AuthTenantResponse": {
         "properties": {
           "created_at": {
@@ -9113,6 +9131,27 @@
         "summary": "Update User Notification Preferences",
         "tags": [
           "admin"
+        ]
+      }
+    },
+    "/v1/auth/config": {
+      "get": {
+        "operationId": "get_auth_config_v1_auth_config_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthPublicConfigResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Auth Config",
+        "tags": [
+          "auth"
         ]
       }
     },
