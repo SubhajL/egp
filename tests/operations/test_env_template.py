@@ -129,6 +129,9 @@ SOURCE_ONLY_VARS: frozenset[str] = frozenset(
         # the operator passes it once on the command line then never again,
         # so it does NOT belong in the persistent production env file.
         "EGP_FIRST_ADMIN_PASSWORD",
+        # Ephemeral operator-authority token passed to one-shot recovery CLI
+        # (prefer --operator-token-stdin); must never persist in prod env files.
+        "EGP_OPERATOR_TOKEN",
         # Track C (remote-local crawler) vars live ONLY in the Mac-local,
         # gitignored .env.remotecrawl — never in the Lightsail production env
         # file. See scripts/remote_crawl_guard.py and docs/REMOTE_LOCAL_CRAWLER.md.
@@ -458,6 +461,18 @@ def test_pilot_exposure_vars_are_default_deny_and_relayed_to_api() -> None:
         )
         assert (
             env["EGP_PILOT_INVITED_USER_EMAILS"] == "${EGP_PILOT_INVITED_USER_EMAILS:-}"
+        )
+        exec_env = compose["services"]["discovery-executor"]["environment"]
+        assert exec_env["EGP_PILOT_EXPOSURE_MODE"] == "${EGP_PILOT_EXPOSURE_MODE:-off}"
+        assert (
+            exec_env["EGP_PILOT_ALLOWED_TENANT_IDS"]
+            == "${EGP_PILOT_ALLOWED_TENANT_IDS:-}"
+        )
+        inbox_env = compose["services"]["crawler-agent-inbox-executor"]["environment"]
+        assert inbox_env["EGP_PILOT_EXPOSURE_MODE"] == "${EGP_PILOT_EXPOSURE_MODE:-off}"
+        assert (
+            inbox_env["EGP_PILOT_ALLOWED_TENANT_IDS"]
+            == "${EGP_PILOT_ALLOWED_TENANT_IDS:-}"
         )
 
 

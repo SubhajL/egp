@@ -52,6 +52,7 @@ from egp_api.services.discovery_dispatch import DiscoveryDispatcher
 from egp_api.services.export_service import ExportService
 from egp_api.services.line_integration import HttpLineMessagingClient
 from egp_api.services.line_slip_service import LineSlipService
+from egp_api.services.operator_admission_service import OperatorAdmissionService
 from egp_api.services.payment_provider import PaymentProvider, build_payment_provider
 from egp_shared_types.billing_plans import get_billing_plan_definition
 from egp_domain.capture_completion import CaptureCompletionCoordinator
@@ -99,6 +100,7 @@ def configure_services(
 ) -> None:
     resolved_public_signup_enabled = get_public_signup_enabled(public_signup_enabled)
     resolved_verified_artifact_serving_enforced = get_verified_artifact_serving_enforced()
+    resolved_discovery_worker_count = get_discovery_worker_count()
     pilot_exposure_policy = build_pilot_exposure_policy(
         mode=get_pilot_exposure_mode(pilot_exposure_mode),
         allowed_tenant_ids=get_pilot_allowed_tenant_ids(pilot_allowed_tenant_ids),
@@ -107,9 +109,25 @@ def configure_services(
         auth_required=bundle.resolved_auth_required,
         crawler_agent_protocol=crawler_agent_protocol,
         verified_artifact_serving_enforced=resolved_verified_artifact_serving_enforced,
+        discovery_worker_count=resolved_discovery_worker_count,
     )
     app.state.public_signup_enabled = resolved_public_signup_enabled
     app.state.pilot_exposure_policy = pilot_exposure_policy
+    discovery_admission_policy = pilot_exposure_policy.to_discovery_admission_policy()
+    if hasattr(bundle.discovery_job_repository, "set_admission_policy"):
+        bundle.discovery_job_repository.set_admission_policy(discovery_admission_policy)
+    if hasattr(bundle.recrawl_request_repository, "set_admission_policy"):
+        bundle.recrawl_request_repository.set_admission_policy(discovery_admission_policy)
+    if hasattr(bundle.run_repository, "set_admission_policy"):
+        bundle.run_repository.set_admission_policy(discovery_admission_policy)
+    if hasattr(bundle.project_repository, "set_admission_policy"):
+        bundle.project_repository.set_admission_policy(discovery_admission_policy)
+    app.state.operator_authority_repository = bundle.operator_authority_repository
+    app.state.operator_admission_service = OperatorAdmissionService(
+        operator_repository=bundle.operator_authority_repository,
+        discovery_job_repository=bundle.discovery_job_repository,
+        pilot_exposure_policy=pilot_exposure_policy,
+    )
 
     # One construction path, shared with the standalone crawler-agent inbox
     # processor — see egp_api.bootstrap.notifications for why the collaborators
@@ -326,6 +344,7 @@ def configure_services(
         crawler_runtime_repository=bundle.crawler_runtime_repository,
         background_runtime_mode=background_runtime_mode,
         crawler_heartbeat_stale_after_seconds=get_crawler_heartbeat_stale_after_seconds(),
+        pilot_exposure_policy=pilot_exposure_policy,
     )
     app.state.export_service = ExportService(
         bundle.project_repository,
@@ -356,7 +375,7 @@ def configure_services(
     )
     discovery_dispatcher = discovery_dispatcher_factory(app)
     app.state.discovery_dispatcher = discovery_dispatcher
-    app.state.discovery_dispatch_worker_count = get_discovery_worker_count()
+    app.state.discovery_dispatch_worker_count = resolved_discovery_worker_count
     app.state.discovery_dispatch_processor = DiscoveryDispatchProcessor(
         repository=bundle.discovery_job_repository,
         dispatcher=discovery_dispatcher,
@@ -364,4 +383,5 @@ def configure_services(
         lease_seconds=get_discovery_lease_seconds(),
         lease_heartbeat_seconds=get_discovery_lease_heartbeat_seconds(),
         worker_count=app.state.discovery_dispatch_worker_count,
+        target_tenant_id=discovery_admission_policy.sole_allowed_tenant_id,
     )

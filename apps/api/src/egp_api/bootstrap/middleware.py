@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -49,7 +50,12 @@ from egp_api.routes.dashboard import router as dashboard_router
 from egp_api.routes.documents import router as documents_router
 from egp_api.routes.exports import router as exports_router
 from egp_api.routes.line_integration import router as line_integration_router
+from egp_api.routes.pilot_operator import (
+    pilot_admission_http_status,
+    router as pilot_operator_router,
+)
 from egp_api.routes.project_ingest import router as project_ingest_router
+from egp_db.pilot_admission import PilotAdmissionDeniedError
 from egp_api.routes.projects import router as projects_router
 from egp_api.routes.rules import router as rules_router
 from egp_api.routes.runs import router as runs_router
@@ -139,6 +145,12 @@ _PROVIDER_WEBHOOK_PATHS = frozenset(
         # LINE delivers webhooks unauthenticated; the route enforces the
         # mandatory X-Line-Signature HMAC check instead of JWT auth.
         "/v1/integrations/line/webhook",
+    }
+)
+_PILOT_OPERATOR_ROUTE_PAIRS = frozenset(
+    {
+        ("POST", "/v1/operator/pilot/admissions"),
+        ("GET", "/v1/operator/pilot/custody"),
     }
 )
 
@@ -495,9 +507,21 @@ def configure_http_pipeline(
     ) -> JSONResponse:
         return _pilot_denied_response(exc, request=request, policy=origin_policy)
 
+    @app.exception_handler(PilotAdmissionDeniedError)
+    async def pilot_admission_exception_handler(
+        request: Request, exc: PilotAdmissionDeniedError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=pilot_admission_http_status(exc.code),
+            content={"detail": exc.detail, "code": exc.code},
+            headers=origin_policy.cors_headers_for_request(request),
+        )
+
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request, exc: RequestValidationError):
-        content: dict[str, object] = {"detail": exc.errors()}
+        content: dict[str, object] = {
+            "detail": jsonable_encoder(exc.errors(), custom_encoder={Exception: str})
+        }
         code = _validation_error_code(exc, path=request.url.path)
         if code is not None:
             content["code"] = code
@@ -552,6 +576,17 @@ def _register_auth_middleware(
             normalized_path in _PUBLIC_READONLY_PATHS
             or (normalized_path == "/v1/auth/config" and method in {"GET", "HEAD"})
         ):
+            request.state.auth_context = None
+            response = await call_next(request)
+            return _attach_cors_headers(response, request=request, policy=origin_policy)
+
+        if not path_has_unsafe_syntax and (
+            (method, normalized_path) in _PILOT_OPERATOR_ROUTE_PAIRS
+        ):
+            if is_unsafe_method and has_session_cookie:
+                is_trusted, _ = _extract_trusted_request_origin(request, policy=origin_policy)
+                if not is_trusted:
+                    return _untrusted_origin_response()
             request.state.auth_context = None
             response = await call_next(request)
             return _attach_cors_headers(response, request=request, policy=origin_policy)
@@ -819,6 +854,7 @@ def _register_routes(app: FastAPI) -> None:
     app.include_router(documents_router)
     app.include_router(exports_router)
     app.include_router(line_integration_router)
+    app.include_router(pilot_operator_router)
     app.include_router(project_ingest_router)
     app.include_router(projects_router)
     app.include_router(rules_router)

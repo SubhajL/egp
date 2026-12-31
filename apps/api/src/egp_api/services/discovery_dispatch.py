@@ -513,10 +513,23 @@ class DiscoveryDispatchProcessor:
                 None,
             )
             if callable(recover_completed):
-                recovered = recover_completed(
-                    tenant_id=job.tenant_id,
-                    job_id=job.id,
-                )
+                try:
+                    recovered = recover_completed(
+                        tenant_id=job.tenant_id,
+                        job_id=job.id,
+                        claim_token=job.claim_token,
+                    )
+                except TypeError:
+                    recovered = recover_completed(
+                        tenant_id=job.tenant_id,
+                        job_id=job.id,
+                    )
+                except StaleDiscoveryJobClaimError:
+                    return DiscoveryJobDispatchDisposition(
+                        job_id=job.id,
+                        outcome="stale_claim",
+                        failure_code=DiscoveryFailureCode.LEASE_LOST,
+                    )
                 if recovered is not None:
                     return DiscoveryJobDispatchDisposition(
                         job_id=job.id,

@@ -34,6 +34,17 @@ class ProjectLifecycleMixin:
         normalized_run_id = _normalize_run_id(run_id)
 
         with self._engine.begin() as connection:
+            if normalized_run_id is not None:
+                from egp_db.repositories.run_repo import (
+                    verify_active_pilot_run_claim_on_connection,
+                )
+
+                verify_active_pilot_run_claim_on_connection(
+                    connection,
+                    tenant_id=normalized_tenant_id,
+                    run_id=normalized_run_id,
+                    admission_policy=getattr(self, "_admission_policy", None),
+                )
             select_stmt = (
                 select(PROJECTS_TABLE)
                 .where(

@@ -525,32 +525,53 @@ class SqlCandidateAttemptRepository:
 
     # -- read: summary ---------------------------------------------------
 
-    def list_open_candidate_runs(self, *, limit: int = 100) -> list[tuple[str, str]]:
+    def list_open_candidate_runs(
+        self,
+        *,
+        limit: int = 100,
+        tenant_id: str | None = None,
+        require_operator_admitted_job: bool = False,
+    ) -> list[tuple[str, str]]:
         """Return failed/cancelled tenant/run keys with accepted candidates."""
 
+        from egp_db.repositories.discovery_job_repo import DISCOVERY_JOBS_TABLE
         from egp_db.repositories.run_repo import CRAWL_RUNS_TABLE
 
         bounded_limit = max(1, min(int(limit), 1000))
+        scoped_tenant_id = (
+            normalize_uuid_string(tenant_id) if tenant_id is not None else None
+        )
         t = DISCOVERY_CANDIDATE_ATTEMPTS_TABLE
+        join_source = t.join(
+            CRAWL_RUNS_TABLE,
+            and_(
+                t.c.tenant_id == CRAWL_RUNS_TABLE.c.tenant_id,
+                t.c.run_id == CRAWL_RUNS_TABLE.c.id,
+            ),
+        )
+        conditions = [
+            t.c.candidate_status == "accepted",
+            CRAWL_RUNS_TABLE.c.status.in_(["failed", "cancelled"]),
+        ]
+        if scoped_tenant_id is not None:
+            conditions.append(t.c.tenant_id == scoped_tenant_id)
+        if require_operator_admitted_job:
+            join_source = join_source.join(
+                DISCOVERY_JOBS_TABLE,
+                and_(
+                    CRAWL_RUNS_TABLE.c.discovery_job_id == DISCOVERY_JOBS_TABLE.c.id,
+                    CRAWL_RUNS_TABLE.c.tenant_id == DISCOVERY_JOBS_TABLE.c.tenant_id,
+                ),
+            )
+            conditions.append(
+                DISCOVERY_JOBS_TABLE.c.admitted_by_operator_id.is_not(None)
+            )
         with self._engine.connect() as conn:
             rows = (
                 conn.execute(
                     select(t.c.tenant_id, t.c.run_id)
-                    .select_from(
-                        t.join(
-                            CRAWL_RUNS_TABLE,
-                            and_(
-                                t.c.tenant_id == CRAWL_RUNS_TABLE.c.tenant_id,
-                                t.c.run_id == CRAWL_RUNS_TABLE.c.id,
-                            ),
-                        )
-                    )
-                    .where(
-                        and_(
-                            t.c.candidate_status == "accepted",
-                            CRAWL_RUNS_TABLE.c.status.in_(["failed", "cancelled"]),
-                        )
-                    )
+                    .select_from(join_source)
+                    .where(and_(*conditions))
                     .group_by(t.c.tenant_id, t.c.run_id)
                     .order_by(func.min(t.c.updated_at), t.c.tenant_id, t.c.run_id)
                     .limit(bounded_limit)

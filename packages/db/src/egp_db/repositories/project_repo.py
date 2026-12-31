@@ -6,6 +6,11 @@ from sqlalchemy.engine import Engine
 
 from egp_db.connection import create_shared_engine
 from egp_db.db_utils import normalize_database_url
+from egp_db.pilot_admission import (
+    DiscoveryAdmissionPolicy,
+    assert_policy_not_weakened,
+    resolve_discovery_admission_policy_from_env,
+)
 
 from .project_aliases import ProjectAliasMixin
 from .project_dashboard import ProjectDashboardMixin
@@ -71,6 +76,7 @@ class SqlProjectRepository(
         database_url: str | None = None,
         engine: Engine | None = None,
         bootstrap_schema: bool = False,
+        admission_policy: DiscoveryAdmissionPolicy | None = None,
     ) -> None:
         if engine is None and database_url is None:
             raise ValueError("database_url or engine is required")
@@ -78,8 +84,18 @@ class SqlProjectRepository(
             normalize_database_url(database_url) if database_url is not None else None
         )
         self._engine = engine or create_shared_engine(self._database_url or "")
+        self._admission_policy = admission_policy
         if bootstrap_schema:
             self._ensure_schema()
+
+    def _effective_admission_policy(self) -> DiscoveryAdmissionPolicy:
+        if self._admission_policy is not None:
+            return self._admission_policy
+        return resolve_discovery_admission_policy_from_env()
+
+    def set_admission_policy(self, policy: DiscoveryAdmissionPolicy | None) -> None:
+        assert_policy_not_weakened(self._effective_admission_policy(), policy)
+        self._admission_policy = policy
 
 
 def create_project_repository(

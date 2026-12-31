@@ -13,6 +13,11 @@ from egp_crawler_core.discovery_authorization import (
     require_discovery_authorization,
     resolve_effective_discovery_entitlement,
 )
+from egp_db.pilot_admission import (
+    DiscoveryAdmissionPolicy,
+    PilotAdmissionDeniedError,
+    resolve_discovery_admission_policy_from_env,
+)
 from egp_db.repositories.admin_repo import SqlAdminRepository, create_admin_repository
 from egp_db.repositories.billing_repo import SqlBillingRepository, create_billing_repository
 from egp_db.repositories.profile_repo import SqlProfileRepository, create_profile_repository
@@ -66,8 +71,19 @@ def run_scheduled_discovery(
     profile_repository: SqlProfileRepository | None = None,
     run_repository: SqlRunRepository | None = None,
     job_runner: Callable[[dict[str, object]], dict[str, object]] | None = None,
+    admission_policy: DiscoveryAdmissionPolicy | None = None,
     now: datetime | None = None,
 ) -> dict[str, object]:
+    policy = (
+        admission_policy
+        if admission_policy is not None
+        else resolve_discovery_admission_policy_from_env()
+    )
+    if policy.is_pilot_mode:
+        raise PilotAdmissionDeniedError(
+            "scheduled discovery is disabled in pilot mode",
+            code="pilot_producer_disabled",
+        )
     resolved_admin_repository = admin_repository or create_admin_repository(
         database_url=database_url,
         bootstrap_schema=False,

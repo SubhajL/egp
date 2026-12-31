@@ -18,6 +18,11 @@ from egp_shared_types.enums import (
     NotificationType,
 )
 
+from egp_api.pilot_exposure import (
+    DEFAULT_OFF_PILOT_EXPOSURE_POLICY,
+    PilotExposureDeniedError,
+    PilotExposurePolicy,
+)
 from egp_api.services.entitlement_service import (
     EntitlementError,
     TenantEntitlementService,
@@ -143,6 +148,7 @@ class RulesService:
         crawler_runtime_repository: SqlCrawlerRuntimeRepository | None = None,
         background_runtime_mode: str = "embedded",
         crawler_heartbeat_stale_after_seconds: float = 90.0,
+        pilot_exposure_policy: PilotExposurePolicy = DEFAULT_OFF_PILOT_EXPOSURE_POLICY,
     ) -> None:
         self._repository = repository
         self._entitlement_service = entitlement_service
@@ -153,6 +159,14 @@ class RulesService:
         self._crawler_runtime_repository = crawler_runtime_repository
         self._background_runtime_mode = background_runtime_mode
         self._crawler_heartbeat_stale_after_seconds = crawler_heartbeat_stale_after_seconds
+        self._pilot_exposure_policy = pilot_exposure_policy
+
+    def _require_customer_mutations_allowed(self) -> None:
+        if self._pilot_exposure_policy.is_pilot_mode:
+            raise PilotExposureDeniedError(
+                "customer crawl and profile mutations are disabled in pilot mode",
+                code="pilot_producer_disabled",
+            )
 
     def create_profile(
         self,
@@ -166,6 +180,7 @@ class RulesService:
         close_consulting_after_days: int = 30,
         close_stale_after_days: int = 45,
     ) -> RuleProfile:
+        self._require_customer_mutations_allowed()
         normalized_name = name.strip()
         if not normalized_name:
             raise ValueError("profile name is required")
@@ -238,6 +253,7 @@ class RulesService:
         close_consulting_after_days: int | None = None,
         close_stale_after_days: int | None = None,
     ) -> RuleProfile:
+        self._require_customer_mutations_allowed()
         existing = self._repository.get_profile_detail(
             tenant_id=tenant_id,
             profile_id=profile_id,
@@ -401,6 +417,7 @@ class RulesService:
         )
 
     def queue_active_discovery_jobs(self, *, tenant_id: str) -> ManualRecrawlRequest:
+        self._require_customer_mutations_allowed()
         snapshot = None
         if self._entitlement_service is not None:
             snapshot = self._entitlement_service.require_active_subscription(

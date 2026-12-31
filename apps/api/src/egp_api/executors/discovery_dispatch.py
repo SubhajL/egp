@@ -353,6 +353,41 @@ def build_discovery_dispatch_runtime(
     ):
         raise RuntimeError("exact canary target is mutually exclusive with other targets")
 
+    resolved_worker_count = get_discovery_worker_count(worker_count)
+    from egp_api.config import get_crawler_agent_protocol
+    from egp_db.db_utils import normalize_uuid_string
+    from egp_db.pilot_admission import resolve_discovery_admission_policy_from_env
+
+    admission_policy = resolve_discovery_admission_policy_from_env()
+    if admission_policy.is_pilot_mode:
+        if resolved_worker_count != 1:
+            raise RuntimeError(
+                "EGP_DISCOVERY_WORKER_COUNT must be 1 when EGP_PILOT_EXPOSURE_MODE is active"
+            )
+        if get_crawler_agent_protocol() != "off":
+            raise RuntimeError(
+                "EGP_CRAWLER_AGENT_PROTOCOL must be off when EGP_PILOT_EXPOSURE_MODE is active"
+            )
+        sole_tenant = admission_policy.sole_allowed_tenant_id
+        effective_target_tenant = (
+            target_tenant_id
+            if target_tenant_id is not None
+            else (
+                fault_tenant_id
+                if fault_tenant_id is not None
+                else (exact_canary_target.tenant_id if exact_canary_target is not None else None)
+            )
+        )
+        if effective_target_tenant is not None:
+            try:
+                normalized_target_tenant = normalize_uuid_string(effective_target_tenant)
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    "target tenant does not match EGP_PILOT_ALLOWED_TENANT_IDS"
+                ) from exc
+            if normalized_target_tenant != sole_tenant:
+                raise RuntimeError("target tenant does not match EGP_PILOT_ALLOWED_TENANT_IDS")
+
     resolved_artifact_root = get_artifact_root(artifact_root)
     resolved_database_url = get_database_url(
         database_url,
@@ -362,6 +397,7 @@ def build_discovery_dispatch_runtime(
     run_repository = create_run_repository(
         database_url=resolved_database_url,
         engine=shared_engine,
+        admission_policy=admission_policy,
     )
     profile_repository = create_profile_repository(
         database_url=resolved_database_url,
@@ -384,14 +420,23 @@ def build_discovery_dispatch_runtime(
         repository=create_discovery_job_repository(
             database_url=resolved_database_url,
             engine=shared_engine,
+            admission_policy=admission_policy,
         ),
         dispatcher=dispatcher,
         pre_dispatch_preparer=dispatcher,
         lease_seconds=get_discovery_lease_seconds(),
         lease_heartbeat_seconds=get_discovery_lease_heartbeat_seconds(),
-        worker_count=get_discovery_worker_count(worker_count),
+        worker_count=resolved_worker_count,
         target_job_id=target_job_id if target_job_id is not None else fault_job_id,
-        target_tenant_id=(target_tenant_id if target_tenant_id is not None else fault_tenant_id),
+        target_tenant_id=(
+            target_tenant_id
+            if target_tenant_id is not None
+            else (
+                fault_tenant_id
+                if fault_tenant_id is not None
+                else admission_policy.sole_allowed_tenant_id
+            )
+        ),
         target_trigger_type="fault_injection" if fault_mode is not None else None,
         excluded_trigger_types=() if fault_mode is not None else ("fault_injection",),
         require_non_live_target=(

@@ -40,6 +40,10 @@ from sqlalchemy import and_, select, update
 
 from egp_db.connection import create_shared_engine
 from egp_db.db_utils import normalize_uuid_string
+from egp_db.pilot_admission import (
+    PilotAdmissionDeniedError,
+    resolve_discovery_admission_policy_from_env,
+)
 from egp_db.repositories.discovery_job_repo import DISCOVERY_JOBS_TABLE
 from egp_db.repositories.profile_repo import CRAWL_PROFILES_TABLE
 from egp_shared_types.enums import (
@@ -70,6 +74,11 @@ def set_profile_execution_backend(
         raise ValueError(
             "promoting profiles to execution_backend='agent' is disabled until "
             "the V2 promotion policy exists; rollback to 'legacy' remains available"
+        )
+    if resolve_discovery_admission_policy_from_env().is_pilot_mode:
+        raise PilotAdmissionDeniedError(
+            "profile execution backend rerouting is disabled in pilot mode",
+            code="pilot_producer_disabled",
         )
     normalized_tenant_id = normalize_uuid_string(tenant_id)
     normalized_profile_id = normalize_uuid_string(profile_id)
@@ -208,6 +217,9 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             reroute_pending=args.reroute_pending,
         )
+    except PilotAdmissionDeniedError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1

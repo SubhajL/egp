@@ -62,6 +62,9 @@ from egp_db.repositories.document_capture_attempt_repo import (
 from egp_db.repositories.document_repo import create_artifact_store, create_document_repository
 from egp_db.repositories.line_payment_repo import create_line_payment_repository
 from egp_db.repositories.notification_repo import create_notification_repository
+from egp_db.repositories.operator_authority_repo import (
+    create_operator_authority_repository,
+)
 from egp_db.repositories.profile_repo import create_profile_repository
 from egp_db.repositories.project_repo import create_project_repository
 from egp_db.repositories.recrawl_request_repo import create_recrawl_request_repository
@@ -113,6 +116,7 @@ class RepositoryBundle:
     support_repository: object
     line_payment_repository: object
     crawler_runtime_repository: object
+    operator_authority_repository: object
     managed_artifact_store: object
 
 
@@ -342,6 +346,11 @@ def build_repository_bundle(
             bootstrap_schema=bootstrap_schema,
         ),
         crawler_runtime_repository=create_crawler_runtime_repository(
+            database_url=resolved_database_url,
+            engine=shared_engine,
+            bootstrap_schema=bootstrap_schema,
+        ),
+        operator_authority_repository=create_operator_authority_repository(
             database_url=resolved_database_url,
             engine=shared_engine,
             bootstrap_schema=bootstrap_schema,

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+import hmac
 import os
 from uuid import uuid4
 
@@ -25,6 +27,13 @@ from sqlalchemy.engine import Connection, Engine, RowMapping
 
 from egp_db.connection import DB_METADATA, create_shared_engine
 from egp_db.db_utils import UUID_SQL_TYPE, normalize_database_url, normalize_uuid_string
+from egp_db.pilot_admission import (
+    DiscoveryAdmissionPolicy,
+    PilotAdmissionDeniedError,
+    assert_policy_not_weakened,
+    assert_read_committed_isolation,
+    resolve_discovery_admission_policy_from_env,
+)
 from egp_db.repositories.discovery_job_repo import (
     DISCOVERY_JOBS_TABLE,
     StaleDiscoveryJobClaimError,
@@ -388,6 +397,140 @@ def _summary_int(summary_json: dict[str, object] | None, key: str) -> int | None
         return None
 
 
+def _pilot_claim_token_digest(claim_token: str) -> str:
+    return sha256(claim_token.encode("utf-8")).hexdigest()
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def verify_active_pilot_run_claim_on_connection(
+    connection: Connection,
+    *,
+    tenant_id: str,
+    run_id: str,
+    admission_policy: DiscoveryAdmissionPolicy | None = None,
+) -> None:
+    """Verify inside the caller's transaction that ``run_id`` holds a live pilot claim.
+
+    Acquires row locks in canonical order (``discovery_jobs`` -> ``crawl_runs``)
+    on PostgreSQL so concurrent lease expiry, terminalization, or claim
+    replacement cannot slip between check and product mutation.
+    """
+
+    policy = (
+        admission_policy
+        if admission_policy is not None
+        else resolve_discovery_admission_policy_from_env()
+    )
+    if not policy.is_pilot_mode:
+        return
+    assert_read_committed_isolation(
+        connection, operation="pilot worker run verification"
+    )
+    normalized_tenant_id = normalize_uuid_string(tenant_id)
+    if normalized_tenant_id != policy.sole_allowed_tenant_id:
+        raise PilotAdmissionDeniedError(
+            "tenant is not allowlisted for pilot worker ingestion",
+            code="pilot_tenant_not_allowlisted",
+            tenant_id=normalized_tenant_id,
+        )
+    try:
+        normalized_run_id = normalize_uuid_string(run_id)
+    except (TypeError, ValueError) as exc:
+        raise PilotAdmissionDeniedError(
+            "pilot worker ingestion requires a valid active admitted run_id",
+            code="pilot_claim_context_required",
+            tenant_id=normalized_tenant_id,
+        ) from exc
+
+    from egp_db.repositories.operator_authority_repo import _db_clock_now
+
+    # Lock discovery_jobs before crawl_runs (same order as create_run / mark_run_started).
+    bound_job_id = connection.execute(
+        select(CRAWL_RUNS_TABLE.c.discovery_job_id)
+        .where(
+            and_(
+                CRAWL_RUNS_TABLE.c.tenant_id == normalized_tenant_id,
+                CRAWL_RUNS_TABLE.c.id == normalized_run_id,
+            )
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    if bound_job_id is None:
+        raise PilotAdmissionDeniedError(
+            "pilot worker ingestion requires an actively claimed operator-admitted run",
+            code="pilot_claim_context_required",
+            tenant_id=normalized_tenant_id,
+        )
+    job_stmt = select(
+        DISCOVERY_JOBS_TABLE.c.id,
+        DISCOVERY_JOBS_TABLE.c.admitted_by_operator_id,
+        DISCOVERY_JOBS_TABLE.c.execution_backend,
+        DISCOVERY_JOBS_TABLE.c.job_status,
+        DISCOVERY_JOBS_TABLE.c.claim_token,
+        DISCOVERY_JOBS_TABLE.c.lease_expires_at,
+    ).where(
+        and_(
+            DISCOVERY_JOBS_TABLE.c.tenant_id == normalized_tenant_id,
+            DISCOVERY_JOBS_TABLE.c.id == str(bound_job_id),
+        )
+    )
+    run_stmt = select(
+        CRAWL_RUNS_TABLE.c.id,
+        CRAWL_RUNS_TABLE.c.status,
+        CRAWL_RUNS_TABLE.c.discovery_job_id,
+        CRAWL_RUNS_TABLE.c.summary_json,
+    ).where(
+        and_(
+            CRAWL_RUNS_TABLE.c.tenant_id == normalized_tenant_id,
+            CRAWL_RUNS_TABLE.c.id == normalized_run_id,
+        )
+    )
+    if connection.dialect.name != "sqlite":
+        job_stmt = job_stmt.with_for_update()
+        run_stmt = run_stmt.with_for_update()
+    job_row = connection.execute(job_stmt).mappings().first()
+    run_row = connection.execute(run_stmt).mappings().first()
+    clock_now = _db_clock_now(connection)
+
+    lease_exp = job_row["lease_expires_at"] if job_row is not None else None
+    summary = run_row["summary_json"] if run_row is not None else None
+    expected_digest = (
+        summary.get("pilot_claim_token_sha256") if isinstance(summary, dict) else None
+    )
+    current_token = (
+        str(job_row["claim_token"])
+        if job_row is not None and job_row["claim_token"] is not None
+        else None
+    )
+    if (
+        run_row is None
+        or job_row is None
+        or str(run_row["status"]) != CrawlRunStatus.RUNNING.value
+        or str(run_row["discovery_job_id"] or "") != str(job_row["id"])
+        or job_row["admitted_by_operator_id"] is None
+        or str(job_row["execution_backend"]) != "legacy"
+        or str(job_row["job_status"]) != "pending"
+        or current_token is None
+        or not isinstance(expected_digest, str)
+        or not expected_digest
+        or not hmac.compare_digest(
+            _pilot_claim_token_digest(current_token), expected_digest
+        )
+        or not isinstance(lease_exp, datetime)
+        or _as_utc(lease_exp) <= _as_utc(clock_now)
+    ):
+        raise PilotAdmissionDeniedError(
+            "pilot worker ingestion requires an actively claimed operator-admitted run",
+            code="pilot_claim_context_required",
+            tenant_id=normalized_tenant_id,
+        )
+
+
 class SqlRunRepository:
     """Relational crawl run repository."""
 
@@ -397,6 +540,7 @@ class SqlRunRepository:
         database_url: str | None = None,
         engine: Engine | None = None,
         bootstrap_schema: bool = False,
+        admission_policy: DiscoveryAdmissionPolicy | None = None,
     ) -> None:
         if engine is None and database_url is None:
             raise ValueError("database_url or engine is required")
@@ -404,8 +548,18 @@ class SqlRunRepository:
             normalize_database_url(database_url) if database_url is not None else None
         )
         self._engine = engine or create_shared_engine(self._database_url or "")
+        self._admission_policy = admission_policy
         if bootstrap_schema:
             self._ensure_schema()
+
+    def set_admission_policy(self, policy: DiscoveryAdmissionPolicy | None) -> None:
+        assert_policy_not_weakened(self._effective_admission_policy(), policy)
+        self._admission_policy = policy
+
+    def _effective_admission_policy(self) -> DiscoveryAdmissionPolicy:
+        if self._admission_policy is not None:
+            return self._admission_policy
+        return resolve_discovery_admission_policy_from_env()
 
     def _ensure_schema(self) -> None:
         METADATA.create_all(self._engine)
@@ -459,7 +613,104 @@ class SqlRunRepository:
                 ).scalar_one_or_none()
                 if correlated_job_id is None:
                     raise ValueError("discovery_job_id must belong to the run tenant")
-            if normalized_claim_token is not None:
+
+            from egp_db.repositories.operator_authority_repo import _db_clock_now
+
+            pilot_policy = self._effective_admission_policy()
+            persisted_summary_json = (
+                dict(summary_json) if summary_json is not None else None
+            )
+            if pilot_policy.is_pilot_mode:
+                assert_read_committed_isolation(
+                    connection, operation="pilot run reservation"
+                )
+                if normalized_tenant_id != pilot_policy.sole_allowed_tenant_id:
+                    raise PilotAdmissionDeniedError(
+                        "tenant is not allowlisted for pilot execution",
+                        code="pilot_tenant_not_allowlisted",
+                        tenant_id=normalized_tenant_id,
+                    )
+                if (
+                    normalized_discovery_job_id is None
+                    or normalized_claim_token is None
+                ):
+                    raise PilotAdmissionDeniedError(
+                        "pilot run creation requires an actively claimed "
+                        "operator-admitted discovery job and claim token",
+                        code="pilot_claim_context_required",
+                        tenant_id=normalized_tenant_id,
+                    )
+                job_stmt = select(
+                    DISCOVERY_JOBS_TABLE.c.id,
+                    DISCOVERY_JOBS_TABLE.c.profile_id,
+                    DISCOVERY_JOBS_TABLE.c.admitted_by_operator_id,
+                    DISCOVERY_JOBS_TABLE.c.execution_backend,
+                    DISCOVERY_JOBS_TABLE.c.job_status,
+                    DISCOVERY_JOBS_TABLE.c.claim_token,
+                    DISCOVERY_JOBS_TABLE.c.lease_expires_at,
+                ).where(
+                    and_(
+                        DISCOVERY_JOBS_TABLE.c.tenant_id == normalized_tenant_id,
+                        DISCOVERY_JOBS_TABLE.c.id == normalized_discovery_job_id,
+                    )
+                )
+                if connection.dialect.name != "sqlite":
+                    job_stmt = job_stmt.with_for_update()
+                job_row = connection.execute(job_stmt).mappings().first()
+                clock_now = _db_clock_now(connection)
+                lease_exp = job_row["lease_expires_at"] if job_row is not None else None
+                current_token = (
+                    str(job_row["claim_token"])
+                    if job_row is not None and job_row["claim_token"] is not None
+                    else None
+                )
+                if (
+                    job_row is None
+                    or job_row["admitted_by_operator_id"] is None
+                    or str(job_row["execution_backend"]) != "legacy"
+                    or str(job_row["job_status"]) != "pending"
+                    or current_token is None
+                    or not hmac.compare_digest(current_token, normalized_claim_token)
+                    or not isinstance(lease_exp, datetime)
+                    or _as_utc(lease_exp) <= _as_utc(clock_now)
+                    or (
+                        normalized_profile_id is not None
+                        and str(job_row["profile_id"]) != normalized_profile_id
+                    )
+                ):
+                    raise PilotAdmissionDeniedError(
+                        "pilot run creation requires an actively claimed "
+                        "operator-admitted discovery job",
+                        code="pilot_claim_context_required",
+                        tenant_id=normalized_tenant_id,
+                    )
+                active_run_id = connection.execute(
+                    select(CRAWL_RUNS_TABLE.c.id)
+                    .where(
+                        and_(
+                            CRAWL_RUNS_TABLE.c.tenant_id == normalized_tenant_id,
+                            CRAWL_RUNS_TABLE.c.discovery_job_id
+                            == normalized_discovery_job_id,
+                            CRAWL_RUNS_TABLE.c.status.in_(
+                                [
+                                    CrawlRunStatus.QUEUED.value,
+                                    CrawlRunStatus.RUNNING.value,
+                                ]
+                            ),
+                        )
+                    )
+                    .limit(1)
+                ).scalar_one_or_none()
+                if active_run_id is not None:
+                    raise StaleDiscoveryJobClaimError(
+                        "discovery job already has an active reserved run "
+                        f"for job {discovery_job_id}"
+                    )
+                persisted_summary_json = dict(persisted_summary_json or {})
+                persisted_summary_json["pilot_claim_token_sha256"] = (
+                    _pilot_claim_token_digest(normalized_claim_token)
+                )
+            elif normalized_claim_token is not None:
                 claimed_job = (
                     connection.execute(
                         select(
@@ -486,15 +737,10 @@ class SqlRunRepository:
                 lease_expires_at = (
                     claimed_job["lease_expires_at"] if claimed_job is not None else None
                 )
-                if isinstance(lease_expires_at, datetime):
-                    if lease_expires_at.tzinfo is None:
-                        lease_expires_at = lease_expires_at.replace(tzinfo=UTC)
-                    else:
-                        lease_expires_at = lease_expires_at.astimezone(UTC)
                 if (
                     claimed_job is None
                     or not isinstance(lease_expires_at, datetime)
-                    or lease_expires_at <= _now()
+                    or _as_utc(lease_expires_at) <= _now()
                 ):
                     raise StaleDiscoveryJobClaimError(
                         "discovery job claim is stale before run reservation "
@@ -534,7 +780,7 @@ class SqlRunRepository:
                     started_at=None,
                     finished_at=None,
                     last_activity_at=now,
-                    summary_json=summary_json,
+                    summary_json=persisted_summary_json,
                     error_count=0,
                     created_at=now,
                 )
@@ -554,6 +800,104 @@ class SqlRunRepository:
         now = _now()
         normalized_run_id = normalize_uuid_string(run_id)
         with self._engine.begin() as connection:
+            from egp_db.repositories.operator_authority_repo import _db_clock_now
+
+            pilot_policy = self._effective_admission_policy()
+            if pilot_policy.is_pilot_mode:
+                assert_read_committed_isolation(connection, operation="pilot run start")
+                peek_run = (
+                    connection.execute(
+                        select(
+                            CRAWL_RUNS_TABLE.c.tenant_id,
+                            CRAWL_RUNS_TABLE.c.discovery_job_id,
+                        )
+                        .where(CRAWL_RUNS_TABLE.c.id == normalized_run_id)
+                        .limit(1)
+                    )
+                    .mappings()
+                    .first()
+                )
+                if peek_run is None or (
+                    str(peek_run["tenant_id"]) != pilot_policy.sole_allowed_tenant_id
+                ):
+                    raise PilotAdmissionDeniedError(
+                        "run is not authorized for pilot execution",
+                        code="pilot_claim_context_required",
+                    )
+                bound_job_id = peek_run["discovery_job_id"]
+                if bound_job_id is None:
+                    raise PilotAdmissionDeniedError(
+                        "pilot run start requires an actively claimed "
+                        "operator-admitted discovery job",
+                        code="pilot_claim_context_required",
+                        tenant_id=str(peek_run["tenant_id"]),
+                    )
+                # Lock discovery_jobs before crawl_runs (canonical order).
+                job_stmt = select(
+                    DISCOVERY_JOBS_TABLE.c.id,
+                    DISCOVERY_JOBS_TABLE.c.admitted_by_operator_id,
+                    DISCOVERY_JOBS_TABLE.c.execution_backend,
+                    DISCOVERY_JOBS_TABLE.c.job_status,
+                    DISCOVERY_JOBS_TABLE.c.claim_token,
+                    DISCOVERY_JOBS_TABLE.c.lease_expires_at,
+                ).where(
+                    and_(
+                        DISCOVERY_JOBS_TABLE.c.tenant_id == str(peek_run["tenant_id"]),
+                        DISCOVERY_JOBS_TABLE.c.id == str(bound_job_id),
+                    )
+                )
+                run_stmt = select(
+                    CRAWL_RUNS_TABLE.c.id,
+                    CRAWL_RUNS_TABLE.c.tenant_id,
+                    CRAWL_RUNS_TABLE.c.status,
+                    CRAWL_RUNS_TABLE.c.discovery_job_id,
+                    CRAWL_RUNS_TABLE.c.summary_json,
+                ).where(CRAWL_RUNS_TABLE.c.id == normalized_run_id)
+                if connection.dialect.name != "sqlite":
+                    job_stmt = job_stmt.with_for_update()
+                    run_stmt = run_stmt.with_for_update()
+                job_row = connection.execute(job_stmt).mappings().first()
+                existing_run = connection.execute(run_stmt).mappings().first()
+                clock_now = _db_clock_now(connection)
+                lease_exp = job_row["lease_expires_at"] if job_row is not None else None
+                summary = (
+                    existing_run["summary_json"] if existing_run is not None else None
+                )
+                expected_digest = (
+                    summary.get("pilot_claim_token_sha256")
+                    if isinstance(summary, dict)
+                    else None
+                )
+                current_token = (
+                    str(job_row["claim_token"])
+                    if job_row is not None and job_row["claim_token"] is not None
+                    else None
+                )
+                if (
+                    existing_run is None
+                    or job_row is None
+                    or str(existing_run["tenant_id"])
+                    != pilot_policy.sole_allowed_tenant_id
+                    or str(existing_run["discovery_job_id"] or "") != str(job_row["id"])
+                    or str(existing_run["status"]) != CrawlRunStatus.QUEUED.value
+                    or job_row["admitted_by_operator_id"] is None
+                    or str(job_row["execution_backend"]) != "legacy"
+                    or str(job_row["job_status"]) != "pending"
+                    or current_token is None
+                    or not isinstance(expected_digest, str)
+                    or not expected_digest
+                    or not hmac.compare_digest(
+                        _pilot_claim_token_digest(current_token), expected_digest
+                    )
+                    or not isinstance(lease_exp, datetime)
+                    or _as_utc(lease_exp) <= _as_utc(clock_now)
+                ):
+                    raise PilotAdmissionDeniedError(
+                        "pilot run start requires an actively claimed "
+                        "operator-admitted discovery job",
+                        code="pilot_claim_context_required",
+                        tenant_id=str(peek_run["tenant_id"]),
+                    )
             connection.execute(
                 update(CRAWL_RUNS_TABLE)
                 .where(
@@ -809,9 +1153,39 @@ class SqlRunRepository:
             )
         return _run_from_mapping(failed_row)
 
-    def fail_runs_with_missing_workers(self, *, owner_pid: int) -> list[CrawlRunRecord]:
+    def fail_runs_with_missing_workers(
+        self,
+        *,
+        owner_pid: int,
+        tenant_id: str | None = None,
+    ) -> list[CrawlRunRecord]:
         now = _now()
+        pilot_policy = self._effective_admission_policy()
+        scoped_tenant_id = (
+            normalize_uuid_string(tenant_id) if tenant_id is not None else None
+        )
+        if pilot_policy.is_pilot_mode:
+            if (
+                scoped_tenant_id is not None
+                and scoped_tenant_id != pilot_policy.sole_allowed_tenant_id
+            ):
+                return []
+            scoped_tenant_id = pilot_policy.sole_allowed_tenant_id
         failed_rows = []
+        where_conditions = [
+            CRAWL_RUNS_TABLE.c.status.in_(
+                [
+                    CrawlRunStatus.QUEUED.value,
+                    CrawlRunStatus.RUNNING.value,
+                ]
+            )
+        ]
+        if scoped_tenant_id is not None:
+            where_conditions.append(CRAWL_RUNS_TABLE.c.tenant_id == scoped_tenant_id)
+        if pilot_policy.is_pilot_mode:
+            where_conditions.append(
+                DISCOVERY_JOBS_TABLE.c.admitted_by_operator_id.is_not(None)
+            )
         with self._engine.begin() as connection:
             rows = (
                 connection.execute(
@@ -847,14 +1221,7 @@ class SqlRunRepository:
                             ),
                         )
                     )
-                    .where(
-                        CRAWL_RUNS_TABLE.c.status.in_(
-                            [
-                                CrawlRunStatus.QUEUED.value,
-                                CrawlRunStatus.RUNNING.value,
-                            ]
-                        )
-                    )
+                    .where(and_(*where_conditions))
                 )
                 .mappings()
                 .all()
@@ -1421,7 +1788,11 @@ def create_run_repository(
     database_url: str | None = None,
     engine: Engine | None = None,
     bootstrap_schema: bool = False,
+    admission_policy: DiscoveryAdmissionPolicy | None = None,
 ) -> SqlRunRepository:
     return SqlRunRepository(
-        database_url=database_url, engine=engine, bootstrap_schema=bootstrap_schema
+        database_url=database_url,
+        engine=engine,
+        bootstrap_schema=bootstrap_schema,
+        admission_policy=admission_policy,
     )

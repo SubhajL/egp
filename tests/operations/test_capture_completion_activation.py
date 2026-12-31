@@ -119,20 +119,20 @@ def test_t20_capture_completion_capability_passes_live_and_dynamic_future_migrat
     cap = verify_capture_completion_capability(live_manifest, repo_root=REPO_ROOT)
     assert cap["completion_protocol_version"] == "c1-v1"
     assert cap["required_migration"] == "041_capture_completion_receipts.sql"
-    assert cap["latest_migration"] == "042_serialize_current_document_versions.sql"
+    assert cap["latest_migration"] == "043_operator_authority_and_pilot_admission.sql"
     assert (
         cap["migrations_manifest_sha256"]
         == live_manifest["migrations"]["manifest_sha256"]
     )
 
-    # Dynamic future migration 043+
-    repo_043 = _clone_minimal_repo(tmp_path / "repo-043")
-    mig_dir = repo_043 / "packages/db/src/migrations"
-    (mig_dir / "043_future_additive.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    # Dynamic future migration 044+
+    repo_044 = _clone_minimal_repo(tmp_path / "repo-044")
+    mig_dir = repo_044 / "packages/db/src/migrations"
+    (mig_dir / "044_future_additive.sql").write_text("SELECT 1;\n", encoding="utf-8")
     (mig_dir / "manifest.sha256").write_text(render_manifest(mig_dir), encoding="utf-8")
-    future_manifest = _generate_manifest_for_repo(repo_043, tmp_path / "bundle-043")
-    cap_043 = verify_capture_completion_capability(future_manifest, repo_root=repo_043)
-    assert cap_043["latest_migration"] == "043_future_additive.sql"
+    future_manifest = _generate_manifest_for_repo(repo_044, tmp_path / "bundle-044")
+    cap_044 = verify_capture_completion_capability(future_manifest, repo_root=repo_044)
+    assert cap_044["latest_migration"] == "044_future_additive.sql"
 
 
 def test_t20_capture_completion_capability_fails_closed_on_tampering(
@@ -235,10 +235,12 @@ def test_t21_compatible_backout_admissions_off_and_c1_compatible_release(
             backout_manifest=copy.deepcopy(current_manifest),
         )
 
-    # 5. B15: 041-only release FAILS CLOSED against 042-applied DB!
+    # 5. B15: 041-only release FAILS CLOSED against 042+-applied DB!
     repo_041_only = _clone_minimal_repo(tmp_path / "repo-041-only")
     mig_dir_041 = repo_041_only / "packages/db/src/migrations"
-    (mig_dir_041 / "042_serialize_current_document_versions.sql").unlink()
+    for extra in sorted(mig_dir_041.glob("*.sql")):
+        if extra.name > "041_capture_completion_receipts.sql":
+            extra.unlink()
     (mig_dir_041 / "manifest.sha256").write_text(
         render_manifest(mig_dir_041), encoding="utf-8"
     )
