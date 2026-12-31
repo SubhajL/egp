@@ -361,11 +361,24 @@ The API image contains only the control-plane runtime. `discovery-executor` uses
 which also contains the API executor package plus the Playwright browser payload it dispatches.
 Both images run as UID/GID `10001:10001`.
 
-A typical launch command on the VM uses the release wrapper so the image revision is derived from
-the clean checked-out commit rather than accepted from a persistent env file:
+A typical launch command on the VM uses the release wrapper in promoted digest-pinned mode
+(default fail-closed behavior) with the verified `release-manifest.json`, `promotion-receipt.json`,
+and authenticated `promotion-authority.json` bundle:
 
 ```bash
-./scripts/release_compose.sh --env-file /etc/egp/egp.env up -d --build
+./scripts/release_compose.sh \
+  --release-manifest /path/to/release-manifest.json \
+  --promotion-receipt /path/to/promotion-receipt.json \
+  --promotion-authority /path/to/promotion-authority.json \
+  --env-file /etc/egp/egp.env \
+  up -d
+```
+
+For an explicitly segregated legacy source-build fallback (mutually exclusive with promoted
+artifacts), pass `--allow-legacy-source-build`:
+
+```bash
+./scripts/release_compose.sh --allow-legacy-source-build --env-file /etc/egp/egp.env up -d --build
 ```
 
 ### Important runtime behavior from the codebase
@@ -411,8 +424,14 @@ docker compose --env-file /etc/egp/egp.env stop \
 
 ```bash
 git worktree add --detach ../egp-rollback <previous-c1-compatible-release-sha>
-./scripts/release_compose.sh --source-root ../egp-rollback --project-name egp --env-file /etc/egp/egp.env up -d --build \
-    api webhook-executor crawler-agent-inbox-executor discovery-executor
+./scripts/release_compose.sh \
+  --source-root ../egp-rollback \
+  --release-manifest /path/to/rollback-release-manifest.json \
+  --promotion-receipt /path/to/rollback-promotion-receipt.json \
+  --promotion-authority /path/to/rollback-promotion-authority.json \
+  --project-name egp \
+  --env-file /etc/egp/egp.env \
+  up -d api webhook-executor crawler-agent-inbox-executor discovery-executor
 curl -fsS https://api.yourdomain.com/ready
 git worktree remove ../egp-rollback
 ```
@@ -589,6 +608,7 @@ EGP_DISCOVERY_WORKER_COUNT=1 \
     --profile supervised-legacy \
     --profile-mode persistent \
     --expected-release-sha <40-hex-release-sha> \
+    --release-manifest /var/lib/egp/release-manifest.json \
     --runtime-evidence /var/lib/egp/runtime-evidence.json \
     --gc-c1-receipt /var/lib/egp/gc-c1-receipt.json \
     --target-deployment prod-lightsail-bkk \

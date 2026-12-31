@@ -129,8 +129,11 @@ const validateUrl = (name, raw) => { \
             if (!decoded || decoded === label || decoded.startsWith("xn--")) throw new Error(`${name} has invalid punycode label`); \
             if (u.domainToASCII(decoded) !== label) throw new Error(`${name} has non-canonical punycode label`); \
             if (decoded.normalize("NFC") !== decoded) throw new Error(`${name} has non-NFC punycode label`); \
+            if (decoded.normalize("NFKC") !== decoded) throw new Error(`${name} has non-NFKC punycode label`); \
             if (decoded.toLowerCase() !== decoded) throw new Error(`${name} has non-lowercase punycode label`); \
-            if (/^\p{M}/u.test(decoded) || /[\p{C}\p{Z}./\\@:%?#]/u.test(decoded)) throw new Error(`${name} has disallowed punycode char`); \
+            const decodedChars = Array.from(decoded); \
+            if (decodedChars[0] === "-" || decodedChars[decodedChars.length - 1] === "-" || (decodedChars[2] === "-" && decodedChars[3] === "-")) throw new Error(`${name} has invalid punycode hyphen placement`); \
+            if (/^\p{M}/u.test(decoded) || !/^[\p{L}\p{M}\p{N}-]+$/u.test(decoded)) throw new Error(`${name} has disallowed punycode char`); \
           } \
         } \
         const tld = labels[labels.length - 1]; \

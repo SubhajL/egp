@@ -1,0 +1,47 @@
+# Promoted digest-pinned release overlay (PR-4C-2).
+# Use exclusively via ./scripts/release_compose.sh --release-manifest ... --promotion-receipt ... --promotion-authority ...
+# Strips inherited build: sections (`build: !reset null`) and enforces immutable @sha256:... images.
+
+services:
+  migrate:
+    build: !reset null
+    image: ${EGP_PROMOTED_API_IMAGE:?use scripts/release_compose.sh with promoted artifacts}
+    pull_policy: always
+    environment:
+      EGP_RELEASE_SHA: ${EGP_RELEASE_SHA:?use scripts/release_compose.sh with promoted artifacts}
+
+  api:
+    build: !reset null
+    image: ${EGP_PROMOTED_API_IMAGE:?use scripts/release_compose.sh with promoted artifacts}
+    pull_policy: always
+    environment:
+      EGP_RELEASE_SHA: ${EGP_RELEASE_SHA:?use scripts/release_compose.sh with promoted artifacts}
+
+  webhook-executor:
+    build: !reset null
+    image: ${EGP_PROMOTED_API_IMAGE:?use scripts/release_compose.sh with promoted artifacts}
+    pull_policy: always
+    environment:
+      EGP_RELEASE_SHA: ${EGP_RELEASE_SHA:?use scripts/release_compose.sh with promoted artifacts}
+
+  crawler-agent-inbox-executor:
+    build: !reset null
+    image: ${EGP_PROMOTED_API_IMAGE:?use scripts/release_compose.sh with promoted artifacts}
+    pull_policy: always
+    environment:
+      EGP_RELEASE_SHA: ${EGP_RELEASE_SHA:?use scripts/release_compose.sh with promoted artifacts}
+
+  discovery-executor:
+    build: !reset null
+    image: ${EGP_PROMOTED_WORKER_IMAGE:?use scripts/release_compose.sh with promoted artifacts}
+    pull_policy: always
+    environment:
+      EGP_RELEASE_SHA: ${EGP_RELEASE_SHA:?use scripts/release_compose.sh with promoted artifacts}
+
+  web:
+    profiles: ["single-host"]
+    build: !reset null
+    image: ${EGP_PROMOTED_WEB_IMAGE:?use scripts/release_compose.sh with promoted artifacts}
+    pull_policy: always
+    environment:
+      EGP_RELEASE_SHA: ${EGP_RELEASE_SHA:?use scripts/release_compose.sh with promoted artifacts}

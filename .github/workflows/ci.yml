@@ -415,6 +415,17 @@ jobs:
             --web-site-url "${WEB_SITE_URL}" \
             --output dist/release-candidates/release-manifest.json
 
+      - name: Verify release candidate bundle
+        run: |
+          python3 -I -B scripts/release_manifest.py verify \
+            --purpose candidate \
+            --manifest dist/release-candidates/release-manifest.json \
+            --bundle-dir dist/release-candidates \
+            --repo-root . \
+            --expected-git-sha "${GITHUB_SHA}" \
+            --promotion-target rehearsal \
+            --allow-placeholder-web-domains
+
       - name: Upload release candidate bundle
         uses: actions/upload-artifact@v4
         with:
