@@ -16,8 +16,11 @@ from egp_db.repositories.run_repo import CrawlRunDetail, SqlRunRepository, creat
 from egp_shared_types.enums import ProjectState
 from egp_shared_types.project_events import CloseCheckProjectEvent, ProjectStatusUpdateEvent
 from egp_worker.browser_downloads import ingest_downloaded_documents
+from egp_worker.workflows.document_ingest import (
+    reconstruct_collection_for_ingest,
+    sanitize_task_payload,
+)
 from egp_worker.browser_close_check import crawl_live_close_check
-from egp_worker.json_safety import make_json_safe
 from egp_worker.project_event_sink import (
     ProjectEventSink,
     create_project_event_sink,
@@ -47,10 +50,7 @@ REVISITABLE_PROJECT_STATES = [
 
 
 def _task_safe_payload(observation: dict[str, object]) -> dict[str, object]:
-    safe_payload = make_json_safe(observation)
-    if isinstance(safe_payload, dict):
-        return safe_payload
-    return {"value": safe_payload}
+    return sanitize_task_payload(observation)
 
 
 def run_close_check_workflow(
@@ -152,12 +152,7 @@ def run_close_check_workflow(
                     payload=safe_observation,
                 )
                 run_repository.mark_task_started(task.id)
-                raw_downloaded = observation.get("downloaded_documents")
-                downloaded_documents = (
-                    raw_downloaded
-                    if isinstance(raw_downloaded, DocumentCollectionResult)
-                    else list(raw_downloaded or [])
-                )
+                downloaded_documents = reconstruct_collection_for_ingest(observation)
                 capture_execution_sink: list[object] = []
                 should_ingest_docs = bool(downloaded_documents) or (
                     isinstance(downloaded_documents, DocumentCollectionResult)

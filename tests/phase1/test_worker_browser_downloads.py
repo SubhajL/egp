@@ -36,7 +36,17 @@ def _strip_validation_fields(documents) -> list[dict[str, object]]:
         {
             k: v
             for k, v in doc.items()
-            if k not in {"sha256", "size_bytes", "format"}
+            if k
+            not in {
+                "sha256",
+                "size_bytes",
+                "format",
+                "parent_section_label",
+                "source_target_key",
+                "original_file_name",
+                "observed_phase_context",
+                "acquisition_outcome",
+            }
             and not (k == "project_state" and v is None)
         }
         for doc in documents

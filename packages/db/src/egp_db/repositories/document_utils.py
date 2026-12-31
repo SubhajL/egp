@@ -181,6 +181,10 @@ def build_document_record(
     managed_backup_storage_key: str | None = None,
     source_page_text: str = "",
     project_state: str | None = None,
+    parent_section_label: str = "",
+    source_target_key: str = "",
+    observed_phase_context: str | None = None,
+    original_file_name: str = "",
     document_id: str | None = None,
     is_current: bool = True,
     supersedes_document_id: str | None = None,
@@ -192,17 +196,40 @@ def build_document_record(
     artifact_verified_format: str | None = None,
     artifact_verified_at: str | None = None,
 ) -> DocumentRecord:
-    resolved_document_type, resolved_document_phase = (
-        (document_type, document_phase)
-        if document_type is not None and document_phase is not None
-        else _document_repo_facade().classify_document(
-            label=source_label,
-            source_status_text=source_status_text,
-            source_page_text=source_page_text,
-            project_state=project_state,
-            file_name=file_name,
+    if document_type is not None and document_phase is not None:
+        resolved_document_type, resolved_document_phase = (
+            document_type,
+            document_phase,
         )
-    )
+    elif (
+        parent_section_label
+        or source_target_key
+        or original_file_name
+        or (observed_phase_context is not None and observed_phase_context != "")
+    ):
+        resolved_document_type, resolved_document_phase = (
+            _document_repo_facade().classify_document(
+                label=source_label,
+                source_status_text=source_status_text,
+                source_page_text=source_page_text,
+                project_state=project_state,
+                file_name=file_name,
+                parent_section_label=parent_section_label,
+                source_target_key=source_target_key,
+                observed_phase_context=observed_phase_context,
+                original_file_name=original_file_name,
+            )
+        )
+    else:
+        resolved_document_type, resolved_document_phase = (
+            _document_repo_facade().classify_document(
+                label=source_label,
+                source_status_text=source_status_text,
+                source_page_text=source_page_text,
+                project_state=project_state,
+                file_name=file_name,
+            )
+        )
     return DocumentRecord(
         id=document_id or str(uuid4()),
         project_id=project_id,

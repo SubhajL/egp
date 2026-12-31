@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
+import inspect
 import json
 import logging
 from typing import TYPE_CHECKING
@@ -14,6 +15,8 @@ from uuid import uuid4
 from egp_crawler_core.document_collection import (
     CapturedArtifact,
     DocumentCollectionResult,
+    sanitize_failure_reason,
+    sanitize_provenance_text,
 )
 from egp_db.repositories.audit_repo import SqlAuditRepository
 from egp_db.repositories.capture_completion_repo import (
@@ -29,7 +32,12 @@ from egp_db.repositories.document_models import (
     StoreDocumentResult,
 )
 from egp_db.repositories.document_repo import SqlDocumentRepository
-from egp_document_classifier import classify_document, derive_artifact_bucket
+from egp_document_classifier import (
+    classify_document,
+    derive_artifact_bucket,
+    normalize_acquisition_outcome,
+    normalize_observed_phase_context,
+)
 from egp_document_classifier.artifact_validation import (
     ArtifactValidationError,
     validate_artifact,
@@ -63,6 +71,10 @@ class _PreparedArtifact:
     project_state: str | None
     document_type: DocumentType
     document_phase: DocumentPhase
+    parent_section_label: str = ""
+    source_target_key: str = ""
+    observed_phase_context: str = "unknown"
+    original_file_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +208,16 @@ def _prepare_artifact_obligation(
         source_status_text = artifact.source_status_text or default_source_status_text
         source_page_text = artifact.source_page_text or default_source_page_text
         project_state = artifact.project_state or default_project_state
+        parent_section_label = sanitize_provenance_text(
+            artifact.parent_section_label, maximum=256
+        )
+        source_target_key = sanitize_provenance_text(
+            artifact.source_target_key or target_key, maximum=128
+        )
+        original_file_name = sanitize_provenance_text(
+            artifact.original_file_name, maximum=256
+        )
+        observed_phase_context = artifact.observed_phase_context or "unknown"
     else:
         raw_name = artifact.get("file_name")
         raw_bytes = artifact.get("file_bytes")
@@ -214,6 +236,29 @@ def _prepare_artifact_obligation(
         project_state = (
             str(raw_state) if raw_state is not None else default_project_state
         )
+        try:
+            if "acquisition_outcome" in artifact:
+                normalize_acquisition_outcome(
+                    artifact["acquisition_outcome"], allow_none=False
+                )
+            observed_phase_context = (
+                normalize_observed_phase_context(
+                    artifact["observed_phase_context"], allow_none=False
+                )
+                if "observed_phase_context" in artifact
+                else "unknown"
+            )
+        except ValueError as exc:
+            raise ArtifactValidationError("invalid_input") from exc
+        parent_section_label = sanitize_provenance_text(
+            artifact.get("parent_section_label"), maximum=256
+        )
+        source_target_key = sanitize_provenance_text(
+            artifact.get("source_target_key") or target_key, maximum=128
+        )
+        original_file_name = sanitize_provenance_text(
+            artifact.get("original_file_name"), maximum=256
+        )
 
     validated = validate_artifact(file_bytes, file_name=file_name)
     document_type, document_phase = classify_document(
@@ -222,6 +267,10 @@ def _prepare_artifact_obligation(
         source_page_text=source_page_text,
         project_state=project_state,
         file_name=file_name,
+        parent_section_label=parent_section_label,
+        source_target_key=source_target_key,
+        observed_phase_context=observed_phase_context,
+        original_file_name=original_file_name,
     )
     obligation = CaptureObligationInput(
         obligation_key=obligation_key,
@@ -245,6 +294,10 @@ def _prepare_artifact_obligation(
         project_state=project_state,
         document_type=document_type,
         document_phase=document_phase,
+        parent_section_label=parent_section_label,
+        source_target_key=source_target_key,
+        observed_phase_context=observed_phase_context,
+        original_file_name=original_file_name,
     )
 
 
@@ -306,7 +359,8 @@ class CaptureCompletionCoordinator:
             collection_complete = downloaded_documents.is_complete
             if not collection_complete:
                 first_failure_reason = (
-                    downloaded_documents.reason or "incomplete_collection"
+                    sanitize_failure_reason(downloaded_documents.reason, maximum=256)
+                    or "incomplete_collection"
                 )
             if downloaded_documents.target_outcomes:
                 for outcome in downloaded_documents.target_outcomes:
@@ -325,28 +379,42 @@ class CaptureCompletionCoordinator:
                                 default_project_state=project_state,
                             )
                         except ArtifactValidationError as exc:
+                            safe_exc_reason = (
+                                sanitize_failure_reason(exc.reason, maximum=256)
+                                or "invalid_input"
+                            )
                             collection_complete = False
-                            first_failure_reason = first_failure_reason or exc.reason
+                            first_failure_reason = (
+                                first_failure_reason or safe_exc_reason
+                            )
                             obligations.append(
                                 CaptureObligationInput(
                                     obligation_key=outcome.obligation_key,
                                     target_key=outcome.resolved_target_key,
                                     required=outcome.required,
                                     target_status="invalid",
-                                    failure_reason=exc.reason,
+                                    failure_reason=safe_exc_reason,
                                 )
                             )
                         else:
                             obligations.append(prepared.obligation)
                             prepared_by_key[outcome.obligation_key] = prepared
                     else:
+                        safe_outcome_reason = (
+                            (
+                                sanitize_failure_reason(outcome.reason, maximum=256)
+                                or None
+                            )
+                            if outcome.reason is not None
+                            else None
+                        )
                         obligations.append(
                             CaptureObligationInput(
                                 obligation_key=outcome.obligation_key,
                                 target_key=outcome.resolved_target_key,
                                 required=outcome.required,
                                 target_status=outcome.status,
-                                failure_reason=outcome.reason,
+                                failure_reason=safe_outcome_reason,
                             )
                         )
             else:
@@ -363,15 +431,19 @@ class CaptureCompletionCoordinator:
                             default_project_state=project_state,
                         )
                     except ArtifactValidationError as exc:
+                        safe_exc_reason = (
+                            sanitize_failure_reason(exc.reason, maximum=256)
+                            or "invalid_input"
+                        )
                         collection_complete = False
-                        first_failure_reason = first_failure_reason or exc.reason
+                        first_failure_reason = first_failure_reason or safe_exc_reason
                         obligations.append(
                             CaptureObligationInput(
                                 obligation_key=obligation_key,
                                 target_key=obligation_key,
                                 required=True,
                                 target_status="invalid",
-                                failure_reason=exc.reason,
+                                failure_reason=safe_exc_reason,
                             )
                         )
                     else:
@@ -379,15 +451,19 @@ class CaptureCompletionCoordinator:
                         prepared_by_key[obligation_key] = prepared
                 if downloaded_documents.invalid_reasons:
                     for idx, reason in enumerate(downloaded_documents.invalid_reasons):
+                        safe_reason = (
+                            sanitize_failure_reason(reason, maximum=256)
+                            or "invalid_input"
+                        )
                         collection_complete = False
-                        first_failure_reason = first_failure_reason or reason
+                        first_failure_reason = first_failure_reason or safe_reason
                         obligations.append(
                             CaptureObligationInput(
                                 obligation_key=f"invalid:{idx}",
                                 target_key="invalid",
                                 required=True,
                                 target_status="invalid",
-                                failure_reason=reason,
+                                failure_reason=safe_reason,
                             )
                         )
             return (
@@ -402,7 +478,7 @@ class CaptureCompletionCoordinator:
             first_failure_reason = "document_collection_empty"
         for index, raw_item in enumerate(downloaded_documents):
             obligation_key = f"item:{index}"
-            if not isinstance(raw_item, Mapping):
+            if not isinstance(raw_item, (Mapping, CapturedArtifact)):
                 if raise_on_invalid_raw:
                     raise ArtifactValidationError("invalid_input")
                 collection_complete = False
@@ -417,7 +493,14 @@ class CaptureCompletionCoordinator:
                     )
                 )
                 continue
-            target_key = str(raw_item.get("source_label") or obligation_key)[:128]
+            if isinstance(raw_item, CapturedArtifact):
+                target_key = str(
+                    raw_item.source_target_key
+                    or raw_item.source_label
+                    or obligation_key
+                )[:128]
+            else:
+                target_key = str(raw_item.get("source_label") or obligation_key)[:128]
             try:
                 prepared = _prepare_artifact_obligation(
                     obligation_key=obligation_key,
@@ -431,15 +514,18 @@ class CaptureCompletionCoordinator:
             except ArtifactValidationError as exc:
                 if raise_on_invalid_raw:
                     raise
+                safe_exc_reason = (
+                    sanitize_failure_reason(exc.reason, maximum=256) or "invalid_input"
+                )
                 collection_complete = False
-                first_failure_reason = first_failure_reason or exc.reason
+                first_failure_reason = first_failure_reason or safe_exc_reason
                 obligations.append(
                     CaptureObligationInput(
                         obligation_key=obligation_key,
                         target_key=target_key,
                         required=True,
                         target_status="invalid",
-                        failure_reason=exc.reason,
+                        failure_reason=safe_exc_reason,
                     )
                 )
             else:
@@ -457,7 +543,6 @@ class CaptureCompletionCoordinator:
         if not allow_promotion or not collection_complete or not prepared_by_key:
             return False
         bucket = derive_artifact_bucket(
-            labels=[item.source_label for item in prepared_by_key.values()],
             documents=[
                 {
                     "document_type": item.document_type.value,
@@ -594,17 +679,35 @@ class CaptureCompletionCoordinator:
                 now=now,
             )
 
-        return self._document_repository.store_document(
-            tenant_id=operation.tenant_id,
-            project_id=operation.project_id,
-            file_name=prepared.file_name,
-            file_bytes=prepared.file_bytes,
-            source_label=prepared.source_label,
-            source_status_text=prepared.source_status_text,
-            source_page_text=prepared.source_page_text,
-            project_state=prepared.project_state,
-            on_persisted_in_connection=_on_persisted,
-        )
+        store_kwargs: dict[str, object] = {
+            "tenant_id": operation.tenant_id,
+            "project_id": operation.project_id,
+            "file_name": prepared.file_name,
+            "file_bytes": prepared.file_bytes,
+            "source_label": prepared.source_label,
+            "source_status_text": prepared.source_status_text,
+            "source_page_text": prepared.source_page_text,
+            "project_state": prepared.project_state,
+            "on_persisted_in_connection": _on_persisted,
+        }
+        try:
+            sig = inspect.signature(self._document_repository.store_document)
+            accepts_provenance = "parent_section_label" in sig.parameters or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD
+                for param in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_provenance = True
+        if accepts_provenance:
+            store_kwargs.update(
+                {
+                    "parent_section_label": prepared.parent_section_label,
+                    "source_target_key": prepared.source_target_key,
+                    "observed_phase_context": prepared.observed_phase_context,
+                    "original_file_name": prepared.original_file_name,
+                }
+            )
+        return self._document_repository.store_document(**store_kwargs)  # type: ignore[arg-type]
 
     def execute_capture(
         self,
@@ -800,7 +903,10 @@ class CaptureCompletionCoordinator:
                 operation_id=operation.id,
                 claim_token=active_claim_token,
                 fence_version=active_fence_version,
-                failure_reason=first_failure_reason or "incomplete_collection",
+                failure_reason=(
+                    sanitize_failure_reason(first_failure_reason, maximum=256)
+                    or "incomplete_collection"
+                ),
                 now=now,
             )
             return CaptureExecutionResult(
@@ -937,7 +1043,10 @@ class CaptureCompletionCoordinator:
                 ValueError,
             ) as exc:
                 reason = (
-                    getattr(exc, "reason", None) or str(exc) or "verification_failed"
+                    sanitize_failure_reason(
+                        getattr(exc, "reason", None) or str(exc), maximum=200
+                    )
+                    or "verification_failed"
                 )
                 try:
                     self._capture_completion_repository.fail_operation(
@@ -945,7 +1054,7 @@ class CaptureCompletionCoordinator:
                         operation_id=claimed.id,
                         claim_token=claim_token,
                         fence_version=fence_version,
-                        failure_reason=str(reason)[:200],
+                        failure_reason=reason,
                         now=now,
                     )
                     failed += 1
@@ -996,7 +1105,10 @@ class CaptureCompletionCoordinator:
                         operation_id=claimed.id,
                         claim_token=claim_token,
                         fence_version=fence_version,
-                        failure_reason=str(exc)[:200],
+                        failure_reason=(
+                            sanitize_failure_reason(str(exc), maximum=200)
+                            or "finalize_failed"
+                        ),
                         now=now,
                     )
                     failed += 1

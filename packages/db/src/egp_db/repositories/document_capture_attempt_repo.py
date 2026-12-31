@@ -32,6 +32,7 @@ from egp_shared_types.enums import (
     ArtifactVerificationStatus,
     DocumentCaptureAttemptStatus,
     DocumentCaptureReason,
+    DocumentPhase,
     DocumentType,
     ProjectState,
 )
@@ -533,8 +534,14 @@ class SqlDocumentCaptureAttemptRepository:
             )
             .where(
                 and_(
-                    DOCUMENTS_TABLE.c.document_type.in_(
-                        [DocumentType.INVITATION.value, DocumentType.TOR.value]
+                    or_(
+                        DOCUMENTS_TABLE.c.document_type
+                        == DocumentType.INVITATION.value,
+                        and_(
+                            DOCUMENTS_TABLE.c.document_type == DocumentType.TOR.value,
+                            DOCUMENTS_TABLE.c.document_phase
+                            != DocumentPhase.UNKNOWN.value,
+                        ),
                     ),
                     DOCUMENTS_TABLE.c.is_current.is_(True),
                     DOCUMENTS_TABLE.c.artifact_verification_status

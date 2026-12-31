@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 from dataclasses import dataclass
+import inspect
 import logging
 import os
 from typing import TYPE_CHECKING, Protocol
@@ -182,6 +183,10 @@ class DocumentIngestService:
         source_status_text: str,
         source_page_text: str = "",
         project_state: str | None = None,
+        parent_section_label: str = "",
+        source_target_key: str = "",
+        observed_phase_context: str = "unknown",
+        original_file_name: str = "",
         actor_subject: str | None = None,
     ) -> StoreDocumentResult:
         resolved_actor_subject = actor_subject or "system:api"
@@ -238,6 +243,10 @@ class DocumentIngestService:
                         "source_status_text": resolved_status_text,
                         "source_page_text": source_page_text,
                         "project_state": resolved_project_state,
+                        "parent_section_label": parent_section_label,
+                        "source_target_key": source_target_key,
+                        "observed_phase_context": observed_phase_context,
+                        "original_file_name": original_file_name,
                     }
                 ],
                 source_status_text=resolved_status_text,
@@ -278,21 +287,39 @@ class DocumentIngestService:
                         },
                     )
 
-            result = self._repository.store_document(
-                tenant_id=tenant_id,
-                project_id=project_id,
-                file_name=file_name,
-                file_bytes=file_bytes,
-                source_label=source_label,
-                source_status_text=resolved_status_text,
-                source_page_text=source_page_text,
-                project_state=resolved_project_state,
-                on_persisted_in_connection=(
+            store_kwargs: dict[str, object] = {
+                "tenant_id": tenant_id,
+                "project_id": project_id,
+                "file_name": file_name,
+                "file_bytes": file_bytes,
+                "source_label": source_label,
+                "source_status_text": resolved_status_text,
+                "source_page_text": source_page_text,
+                "project_state": resolved_project_state,
+                "on_persisted_in_connection": (
                     _record_audit_in_connection
                     if self._audit_repository is not None
                     else None
                 ),
-            )
+            }
+            try:
+                sig = inspect.signature(self._repository.store_document)
+                accepts_provenance = "parent_section_label" in sig.parameters or any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD
+                    for param in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_provenance = True
+            if accepts_provenance:
+                store_kwargs.update(
+                    {
+                        "parent_section_label": parent_section_label,
+                        "source_target_key": source_target_key,
+                        "observed_phase_context": observed_phase_context,
+                        "original_file_name": original_file_name,
+                    }
+                )
+            result = self._repository.store_document(**store_kwargs)  # type: ignore[arg-type]
         logger.info(
             "Canonical document ingest succeeded for %s",
             file_name,
@@ -322,6 +349,10 @@ class DocumentIngestService:
         source_label: str,
         source_status_text: str,
         source_page_text: str = "",
+        parent_section_label: str = "",
+        source_target_key: str = "",
+        observed_phase_context: str = "unknown",
+        original_file_name: str = "",
         actor_subject: str | None = None,
         actor_email: str | None = None,
     ) -> StoreDocumentResult:
@@ -352,6 +383,10 @@ class DocumentIngestService:
             source_label=source_label,
             source_status_text=source_status_text,
             source_page_text=source_page_text,
+            parent_section_label=parent_section_label,
+            source_target_key=source_target_key,
+            observed_phase_context=observed_phase_context,
+            original_file_name=original_file_name,
             actor_subject=actor_subject,
         )
 

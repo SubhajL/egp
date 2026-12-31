@@ -10,8 +10,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from egp_crawler_core.document_collection import CapturedArtifact
+from egp_crawler_core.document_collection import (
+    CapturedArtifact,
+    _SANITIZE_BEARER_RE,
+    _SANITIZE_DIGEST_RE,
+    _SANITIZE_SCHEME_RE,
+    _SANITIZE_USERINFO_RE,
+    _UNSAFE_EVIDENCE_VALUE_RE,
+    _redact_secret_assignments,
+    _safe_truncate_at_token_boundary,
+    sanitize_failure_reason,
+    sanitize_provenance_text,
+)
 from egp_crawler_core.rate_limiter import CircuitOpenError
+from egp_document_classifier import (
+    has_draft_tor_markers,
+    has_invitation_markers,
+    has_mid_price_markers,
+    has_public_hearing_markers,
+    has_tor_markers,
+)
 from egp_document_classifier.artifact_validation import (
     FORMAT_REASONS,
     ArtifactValidationError,
@@ -132,7 +150,14 @@ _ALLOWED_EVIDENCE_KEYS = frozenset(
     }
 )
 
-_URL_SCHEME_RE = re.compile(r"https?://\S+", flags=re.IGNORECASE)
+_URL_SCHEME_RE = _SANITIZE_SCHEME_RE
+_PROTO_REL_URL_RE = re.compile(r"(?:^|(?<=[\s(\[\"'=:,]))//[^\s)\]}\"']*")
+_AUTH_HEADER_RE = re.compile(
+    r"\b(?:authorization|cookie|set-cookie)\s*:.*$", flags=re.IGNORECASE
+)
+_BEARER_TOKEN_RE = _SANITIZE_BEARER_RE
+_DIGEST_AUTH_RE = _SANITIZE_DIGEST_RE
+_USERINFO_RE = _SANITIZE_USERINFO_RE
 _QUERY_OR_PARAM_RE = re.compile(r"(?:;[^/\s?#]*|[?#]\S*)")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _GENERIC_STEMS = frozenset(
@@ -163,13 +188,21 @@ class DownloadAcquisitionError(ArtifactValidationError):
 
 
 def sanitize_evidence_text(value: object, *, maximum: int = 128) -> str:
-    """Return bounded, control-character-free text with URLs and query strings stripped."""
+    """Return bounded, control-character-free text with URLs, auth, cookies, and query strings stripped."""
     if value is None:
         return ""
     raw = str(value)
     cleaned = _CONTROL_CHAR_RE.sub(" ", raw)
+    cleaned = _AUTH_HEADER_RE.sub("<redacted>", cleaned)
     cleaned = _URL_SCHEME_RE.sub("<url_redacted>", cleaned)
+    cleaned = _PROTO_REL_URL_RE.sub("<url_redacted>", cleaned)
+    cleaned = _USERINFO_RE.sub("<redacted>", cleaned)
+    cleaned = _redact_secret_assignments(cleaned, replacement="<redacted>")
+    cleaned = _DIGEST_AUTH_RE.sub("<redacted>", cleaned)
+    cleaned = _BEARER_TOKEN_RE.sub("<redacted>", cleaned)
     cleaned = _QUERY_OR_PARAM_RE.sub("", cleaned)
+    if _UNSAFE_EVIDENCE_VALUE_RE.search(cleaned):
+        cleaned = _UNSAFE_EVIDENCE_VALUE_RE.sub("<redacted>", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(cleaned) > maximum:
         return cleaned[:maximum].rstrip()
@@ -212,7 +245,7 @@ def sanitize_url_for_log(url: str | None, *, maximum: int = 160) -> str:
 def typed_failure_reason(exc: BaseException) -> str:
     """Map an exception to a bounded, non-sensitive typed failure reason code."""
     if isinstance(exc, ArtifactValidationError):
-        return sanitize_evidence_text(exc.reason, maximum=64) or "invalid_input"
+        return sanitize_failure_reason(exc.reason, maximum=64) or "invalid_input"
     if isinstance(exc, AcquisitionCancelledError):
         return "lease_lost"
     if isinstance(exc, AcquisitionDeadlineExceededError):
@@ -246,11 +279,13 @@ def _sanitized_basename(name: str | None) -> str | None:
     return base or None
 
 
-def freeze_evidence_value(value: object) -> object:
+def freeze_evidence_value(value: object, *, field_key: str | None = None) -> object:
     """Recursively validate and convert allowlisted evidence into deeply immutable tuples."""
     if value is None or isinstance(value, bool | int):
         return value
     if isinstance(value, str):
+        if field_key == "failure_reason":
+            return sanitize_failure_reason(value, maximum=64)
         return sanitize_evidence_text(value, maximum=128)
     if isinstance(value, Mapping):
         items: list[tuple[str, object]] = []
@@ -258,10 +293,13 @@ def freeze_evidence_value(value: object) -> object:
             key = str(raw_key)
             if key not in _ALLOWED_EVIDENCE_KEYS:
                 raise ValueError(f"disallowed_evidence_field:{key}")
-            items.append((key, freeze_evidence_value(value[raw_key])))
+            items.append((key, freeze_evidence_value(value[raw_key], field_key=key)))
         return ("__map__", tuple(items))
     if isinstance(value, list | tuple):
-        return ("__seq__", tuple(freeze_evidence_value(item) for item in value))
+        return (
+            "__seq__",
+            tuple(freeze_evidence_value(item, field_key=field_key) for item in value),
+        )
     raise ValueError("invalid_evidence_value_type")
 
 
@@ -404,6 +442,7 @@ class ChannelObservation:
                 raise ValueError("observation_digest_mismatch")
 
     def sort_key(self) -> tuple[object, ...]:
+        art = self.artifact
         return (
             _CHANNEL_PRECEDENCE.get(self.channel, 99),
             self.attribution,
@@ -412,6 +451,19 @@ class ChannelObservation:
             (self.sha256 or "").casefold(),
             self.size_bytes if self.size_bytes is not None else -1,
             _sanitized_basename(self.file_name) or "",
+            (art.file_name if art is not None else ""),
+            (art.original_file_name if art is not None else ""),
+            (art.parent_section_label if art is not None else ""),
+            (art.source_target_key if art is not None else ""),
+            (art.source_label if art is not None else ""),
+            (art.observed_phase_context if art is not None else ""),
+            (art.source_status_text if art is not None else ""),
+            (art.source_page_text if art is not None else ""),
+            (
+                str(art.project_state)
+                if art is not None and art.project_state is not None
+                else ""
+            ),
             self.failure_reason or "",
             self.obligation_key,
             self.attempt_id,
@@ -433,7 +485,7 @@ class ChannelObservation:
                 else None
             ),
             "failure_reason": (
-                sanitize_evidence_text(self.failure_reason, maximum=64)
+                sanitize_failure_reason(self.failure_reason, maximum=64)
                 if self.failure_reason is not None
                 else None
             ),
@@ -462,7 +514,7 @@ class AttemptEvidence:
             "attempt_number": self.attempt_number,
             "status": self.status,
             "failure_reason": (
-                sanitize_evidence_text(self.failure_reason, maximum=64)
+                sanitize_failure_reason(self.failure_reason, maximum=64)
                 if self.failure_reason is not None
                 else None
             ),
@@ -516,9 +568,417 @@ def _select_deterministic_winner(
             _CHANNEL_PRECEDENCE.get(obs.channel, 99),
             0 if _is_explicit_filename(obs.file_name) else 1,
             _sanitized_basename(obs.file_name) or "",
+            (obs.artifact.file_name if obs.artifact is not None else ""),
+            (obs.artifact.original_file_name if obs.artifact is not None else ""),
+            (obs.artifact.parent_section_label if obs.artifact is not None else ""),
+            (obs.artifact.source_target_key if obs.artifact is not None else ""),
+            (obs.artifact.source_label if obs.artifact is not None else ""),
+            (obs.artifact.observed_phase_context if obs.artifact is not None else ""),
+            (obs.artifact.source_status_text if obs.artifact is not None else ""),
+            (obs.artifact.source_page_text if obs.artifact is not None else ""),
+            (
+                str(obs.artifact.project_state)
+                if obs.artifact is not None and obs.artifact.project_state is not None
+                else ""
+            ),
             (obs.sha256 or "").casefold(),
             obs.size_bytes if obs.size_bytes is not None else -1,
+            obs.obligation_key,
+            obs.attempt_id,
         ),
+    )
+
+
+_CANONICAL_TYPE_MARKERS: tuple[tuple[str, str], ...] = (
+    ("tor", "เอกสารประกวดราคา"),
+    ("mid_price", "ประกาศราคากลาง"),
+    ("invitation", "ประกาศเชิญชวน"),
+)
+_PAGE_HEARING_MARKERS: tuple[str, ...] = (
+    "ประชาพิจารณ์",
+    "รับฟังคำวิจารณ์",
+    "รับฟังความคิดเห็น",
+    "hearing",
+)
+
+
+def _has_page_hearing_or_draft_signal(text: str) -> bool:
+    lowered = str(text or "").casefold()
+    if not lowered:
+        return False
+    if has_draft_tor_markers(text):
+        return True
+    return any(marker in lowered for marker in _PAGE_HEARING_MARKERS)
+
+
+def _semantic_type_signature(text: str) -> frozenset[str]:
+    found: set[str] = set()
+    if has_tor_markers(text):
+        found.add("tor")
+    if has_mid_price_markers(text):
+        found.add("mid_price")
+    if has_invitation_markers(text):
+        found.add("invitation")
+    return frozenset(found)
+
+
+def _missing_semantic_markers(
+    text: str,
+    *,
+    required_types: frozenset[str],
+    require_draft_signal: bool,
+) -> list[str]:
+    present_types = _semantic_type_signature(text)
+    present_draft = has_draft_tor_markers(text) or has_public_hearing_markers(text)
+    missing_tokens: list[str] = []
+    for type_key, marker in _CANONICAL_TYPE_MARKERS:
+        if type_key in required_types and type_key not in present_types:
+            if type_key == "tor" and require_draft_signal and not present_draft:
+                missing_tokens.append("ร่างเอกสารประกวดราคา")
+                present_draft = True
+            else:
+                missing_tokens.append(marker)
+    if require_draft_signal and not present_draft:
+        missing_tokens.append("รับฟังความคิดเห็น")
+    return missing_tokens
+
+
+def _preserve_semantic_markers_within_limit(
+    base: str,
+    *,
+    required_types: frozenset[str],
+    require_draft_signal: bool,
+    maximum: int,
+) -> str:
+    candidate = _safe_truncate_at_token_boundary(base, maximum)
+    missing_tokens = _missing_semantic_markers(
+        candidate,
+        required_types=required_types,
+        require_draft_signal=require_draft_signal,
+    )
+    if not missing_tokens and _semantic_type_signature(candidate) <= required_types:
+        return candidate
+    for _ in range(3):
+        suffix = " / ".join(missing_tokens)
+        if len(suffix) >= maximum:
+            return _safe_truncate_at_token_boundary(suffix, maximum)
+        prefix_budget = maximum - len(suffix) - (3 if suffix else 0)
+        if prefix_budget <= 0:
+            return suffix
+        prefix = _safe_truncate_at_token_boundary(candidate, prefix_budget).rstrip(" /")
+        assembled = (
+            f"{prefix} / {suffix}" if (prefix and suffix) else (suffix or prefix)
+        )
+        still_missing = _missing_semantic_markers(
+            assembled,
+            required_types=required_types,
+            require_draft_signal=require_draft_signal,
+        )
+        if not still_missing and _semantic_type_signature(assembled) <= required_types:
+            return assembled[:maximum]
+        if not still_missing:
+            # Drop manufactured prefix token if slicing accidentally created an unintended marker
+            return suffix[:maximum] if suffix else ""
+        missing_tokens = list(dict.fromkeys((*missing_tokens, *still_missing)))
+    all_markers = _missing_semantic_markers(
+        "",
+        required_types=required_types,
+        require_draft_signal=require_draft_signal,
+    )
+    suffix = " / ".join(all_markers)
+    prefix_budget = maximum - len(suffix) - (3 if suffix else 0)
+    if prefix_budget <= 0:
+        return _safe_truncate_at_token_boundary(suffix, maximum)
+    prefix = _safe_truncate_at_token_boundary(candidate, prefix_budget).rstrip(" /")
+    if prefix and not (_semantic_type_signature(prefix) <= required_types):
+        prefix = ""
+    return (f"{prefix} / {suffix}" if (prefix and suffix) else (suffix or prefix))[
+        :maximum
+    ]
+
+
+_SYNTHETIC_TARGET_KEYS = frozenset({"detail_page", "invalid", "collection", "document"})
+_SYNTHETIC_TARGET_PREFIXES = (
+    "fallback:",
+    "artifact:",
+    "item:",
+    "target:",
+    "view:",
+    "direct:",
+    "modal:",
+    "subpage:",
+    "invitation:",
+    "followup:",
+    "replay:",
+)
+
+
+def _is_synthetic_target_key_value(value: str) -> bool:
+    normalized = str(value or "").strip().casefold()
+    if not normalized:
+        return True
+    if normalized in _SYNTHETIC_TARGET_KEYS:
+        return True
+    return any(normalized.startswith(prefix) for prefix in _SYNTHETIC_TARGET_PREFIXES)
+
+
+def _combine_scoped_labels(values: Sequence[str], *, maximum: int) -> str:
+    unique: list[str] = []
+    seen_casefold: set[str] = set()
+    for raw in values:
+        cleaned = sanitize_provenance_text(raw, maximum=None)
+        if not cleaned:
+            continue
+        folded = cleaned.casefold()
+        if folded not in seen_casefold:
+            seen_casefold.add(folded)
+            unique.append(cleaned)
+    if not unique:
+        return ""
+    primary = unique[0]
+    required_types = set(_semantic_type_signature(primary))
+    require_draft = has_draft_tor_markers(primary) or has_public_hearing_markers(
+        primary
+    )
+    combined = (
+        primary
+        if len(primary) <= maximum
+        else _preserve_semantic_markers_within_limit(
+            primary,
+            required_types=frozenset(required_types),
+            require_draft_signal=require_draft,
+            maximum=maximum,
+        )
+    )
+    for extra in unique[1:]:
+        extra_types = _semantic_type_signature(extra)
+        extra_draft = has_draft_tor_markers(extra) or has_public_hearing_markers(extra)
+        if (extra_types and extra_types != required_types) or (
+            extra_draft and not require_draft
+        ):
+            required_types |= extra_types
+            require_draft = require_draft or extra_draft
+            candidate = f"{combined} / {extra}"
+            if len(candidate) <= maximum:
+                combined = candidate
+            else:
+                half = max(16, (maximum - 3) // 2)
+                truncated = (
+                    f"{_safe_truncate_at_token_boundary(combined, half).rstrip(' /')} / "
+                    f"{_safe_truncate_at_token_boundary(extra, half).rstrip(' /')}"
+                )
+                combined = _preserve_semantic_markers_within_limit(
+                    truncated,
+                    required_types=frozenset(required_types),
+                    require_draft_signal=require_draft,
+                    maximum=maximum,
+                )
+    return combined
+
+
+def _combine_context_texts(values: Sequence[str], *, maximum: int) -> str:
+    unique: list[str] = []
+    seen_casefold: set[str] = set()
+    for raw in values:
+        cleaned = str(raw or "").strip()
+        if not cleaned:
+            continue
+        folded = cleaned.casefold()
+        if folded not in seen_casefold:
+            seen_casefold.add(folded)
+            unique.append(cleaned)
+    if not unique:
+        return ""
+    # Place any hearing/draft-TOR bearing context first deterministically so bounded
+    # concatenation never drops a hearing signal regardless of observation arrival order.
+    ordered = sorted(
+        unique,
+        key=lambda text: (0 if _has_page_hearing_or_draft_signal(text) else 1, text),
+    )
+    combined = ordered[0]
+    for extra in ordered[1:]:
+        candidate = f"{combined} | {extra}"
+        if len(candidate) <= maximum:
+            combined = candidate
+        elif _has_page_hearing_or_draft_signal(
+            extra
+        ) and not _has_page_hearing_or_draft_signal(combined):
+            combined = extra[:maximum].rstrip()
+    return combined[:maximum].rstrip()
+
+
+def _merge_same_digest_artifact(
+    winner: ChannelObservation,
+    valid_obs: Sequence[ChannelObservation],
+) -> CapturedArtifact:
+    assert winner.artifact is not None
+    ordered_arts = [
+        obs.artifact
+        for obs in sorted(
+            valid_obs,
+            key=lambda obs: (
+                _CHANNEL_PRECEDENCE.get(obs.channel, 99),
+                obs.sort_key(),
+            ),
+        )
+        if obs.artifact is not None
+    ]
+    parent_section = _combine_scoped_labels(
+        [
+            winner.artifact.parent_section_label,
+            *(art.parent_section_label for art in ordered_arts),
+        ],
+        maximum=256,
+    )
+    raw_target_keys = [
+        winner.artifact.source_target_key,
+        *(art.source_target_key for art in ordered_arts),
+    ]
+    semantic_target_segments: list[str] = []
+    for raw_key in raw_target_keys:
+        for raw_part in str(raw_key or "").split("/"):
+            part = sanitize_provenance_text(raw_part, maximum=128)
+            if part and not _is_synthetic_target_key_value(part):
+                semantic_target_segments.append(part)
+    source_target_key = _combine_scoped_labels(
+        semantic_target_segments if semantic_target_segments else raw_target_keys,
+        maximum=128,
+    )
+    original_file_name = _combine_scoped_labels(
+        [
+            winner.artifact.original_file_name,
+            *(art.original_file_name for art in ordered_arts),
+        ],
+        maximum=256,
+    )
+    winner_name_types = _semantic_type_signature(
+        f"{winner.artifact.file_name} {original_file_name}"
+    )
+    winner_name_draft = (
+        has_draft_tor_markers(winner.artifact.file_name)
+        or has_public_hearing_markers(winner.artifact.file_name)
+        or has_draft_tor_markers(original_file_name)
+        or has_public_hearing_markers(original_file_name)
+    )
+    has_competing_filename_signal = any(
+        (
+            (art_types := _semantic_type_signature(art.file_name))
+            and not art_types.issubset(winner_name_types)
+        )
+        or (
+            (
+                has_draft_tor_markers(art.file_name)
+                or has_public_hearing_markers(art.file_name)
+            )
+            and not winner_name_draft
+        )
+        for art in ordered_arts
+    )
+    if has_competing_filename_signal:
+        original_file_name = _combine_scoped_labels(
+            [
+                original_file_name or winner.artifact.file_name,
+                *(art.file_name for art in ordered_arts),
+            ],
+            maximum=256,
+        )
+    source_label = _combine_scoped_labels(
+        [
+            winner.artifact.source_label,
+            *(art.source_label for art in ordered_arts),
+        ],
+        maximum=256,
+    )
+    source_status_text = _combine_context_texts(
+        [
+            winner.artifact.source_status_text,
+            *(art.source_status_text for art in ordered_arts),
+        ],
+        maximum=256,
+    )
+    source_page_text = _combine_context_texts(
+        [
+            winner.artifact.source_page_text,
+            *(art.source_page_text for art in ordered_arts),
+        ],
+        maximum=4096,
+    )
+    distinct_states = sorted(
+        {
+            str(art.project_state).strip()
+            for art in ordered_arts
+            if art.project_state is not None and str(art.project_state).strip()
+        }
+    )
+    if any(state.casefold() == "open_public_hearing" for state in distinct_states):
+        project_state: str | None = "open_public_hearing"
+    elif distinct_states:
+        project_state = (
+            winner.artifact.project_state
+            if winner.artifact.project_state
+            else distinct_states[0]
+        )
+    else:
+        project_state = winner.artifact.project_state
+
+    phases: set[str] = set()
+    for art in ordered_arts:
+        if art.observed_phase_context and art.observed_phase_context != "unknown":
+            phases.add(art.observed_phase_context)
+        if (
+            art.project_state is not None
+            and str(art.project_state).strip().casefold() == "open_public_hearing"
+        ):
+            phases.add("draft")
+        for text_candidate in (
+            art.original_file_name,
+            art.file_name,
+            art.source_label,
+            art.parent_section_label,
+            art.source_target_key,
+        ):
+            if has_draft_tor_markers(text_candidate) or has_public_hearing_markers(
+                text_candidate
+            ):
+                phases.add("draft")
+        for page_candidate in (art.source_status_text, art.source_page_text):
+            if _has_page_hearing_or_draft_signal(page_candidate):
+                phases.add("draft")
+    if "conflicting" in phases or ({"draft", "final"} <= phases):
+        observed_phase = "conflicting"
+    elif "draft" in phases:
+        observed_phase = "draft"
+    elif "final" in phases:
+        observed_phase = "final"
+    else:
+        observed_phase = winner.artifact.observed_phase_context or "unknown"
+
+    if (
+        parent_section == winner.artifact.parent_section_label
+        and source_target_key == winner.artifact.source_target_key
+        and original_file_name == winner.artifact.original_file_name
+        and source_label == winner.artifact.source_label
+        and source_status_text == winner.artifact.source_status_text
+        and source_page_text == winner.artifact.source_page_text
+        and project_state == winner.artifact.project_state
+        and observed_phase == winner.artifact.observed_phase_context
+    ):
+        return winner.artifact
+    return CapturedArtifact(
+        file_name=winner.artifact.file_name,
+        file_bytes=winner.artifact.file_bytes,
+        source_label=source_label,
+        source_status_text=source_status_text,
+        source_page_text=source_page_text,
+        project_state=project_state,
+        sha256=winner.artifact.sha256,
+        size_bytes=winner.artifact.size_bytes,
+        verified_format=winner.artifact.verified_format,
+        parent_section_label=parent_section,
+        source_target_key=source_target_key,
+        original_file_name=original_file_name,
+        observed_phase_context=observed_phase,
+        acquisition_outcome=winner.artifact.acquisition_outcome,
     )
 
 
@@ -566,12 +1026,13 @@ def _resolve_bucket(
             )
         if len(distinct_digests) == 1:
             winner = _select_deterministic_winner(valid_obs)
+            merged_artifact = _merge_same_digest_artifact(winner, valid_obs)
             return ResolvedChildOutcome(
                 obligation_key=obligation_key,
                 status="valid",
                 reason=None,
                 retryable=False,
-                artifact=winner.artifact,
+                artifact=merged_artifact,
                 channels=ordered_obs,
                 quarantined_digests=(),
             )
@@ -588,7 +1049,7 @@ def _resolve_bucket(
     if invalid_obs:
         reasons = sorted(
             {
-                sanitize_evidence_text(
+                sanitize_failure_reason(
                     obs.failure_reason or "document_target_failed", maximum=64
                 )
                 or "document_target_failed"
@@ -689,7 +1150,7 @@ def resolve_attempt_observations(
             {obs.sha256.casefold() for obs in unmapped if obs.valid and obs.sha256}
         )
         unmapped_invalid_reasons = [
-            sanitize_evidence_text(
+            sanitize_failure_reason(
                 obs.failure_reason or "document_target_failed", maximum=64
             )
             or "document_target_failed"
