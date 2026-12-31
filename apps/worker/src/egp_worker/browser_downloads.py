@@ -19,6 +19,8 @@ from egp_crawler_core.document_collection import (
     CapturedArtifact,
     DocumentCollectionResult,
     DocumentTargetOutcome,
+    _safe_truncate_at_token_boundary,
+    sanitize_provenance_text,
 )
 from egp_crawler_core.download_observation import (
     MAX_ACQUISITION_ATTEMPTS,
@@ -41,7 +43,14 @@ from egp_crawler_core.rate_limiter import (
     exponential_backoff_delay,
     get_default_rate_limiter,
 )
-from egp_document_classifier import classify_document
+from egp_document_classifier import (
+    classify_document,
+    has_draft_tor_markers,
+    has_invitation_markers,
+    has_mid_price_markers,
+    has_public_hearing_markers,
+    has_tor_markers,
+)
 from egp_document_classifier.artifact_validation import (
     DEFAULT_POLICY,
     ArtifactValidationError,
@@ -50,7 +59,7 @@ from egp_document_classifier.artifact_validation import (
 )
 from egp_db.google_drive import GoogleDriveOAuthConfig
 from egp_db.onedrive import OneDriveOAuthConfig
-from egp_shared_types.enums import DocumentPhase, DocumentType, ProjectState
+from egp_shared_types.enums import DocumentType, ProjectState
 
 try:
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
@@ -225,6 +234,238 @@ def _effective_validation_policy(
     )
 
 
+def _semantic_type_markers_for_scope(text: str) -> frozenset[str]:
+    types: set[str] = set()
+    if has_tor_markers(text):
+        types.add("tor")
+    if has_mid_price_markers(text):
+        types.add("mid_price")
+    if has_invitation_markers(text):
+        types.add("invitation")
+    return frozenset(types)
+
+
+_CANONICAL_SCOPE_MARKERS: tuple[tuple[str, str], ...] = (
+    ("tor", "เอกสารประกวดราคา"),
+    ("mid_price", "ประกาศราคากลาง"),
+    ("invitation", "ประกาศเชิญชวน"),
+)
+
+
+def _missing_scope_markers(
+    text: str,
+    *,
+    required_types: frozenset[str],
+    require_draft_signal: bool,
+) -> list[str]:
+    present_types = _semantic_type_markers_for_scope(text)
+    present_draft = has_draft_tor_markers(text) or has_public_hearing_markers(text)
+    missing_tokens: list[str] = []
+    for type_key, marker in _CANONICAL_SCOPE_MARKERS:
+        if type_key in required_types and type_key not in present_types:
+            if type_key == "tor" and require_draft_signal and not present_draft:
+                missing_tokens.append("ร่างเอกสารประกวดราคา")
+                present_draft = True
+            else:
+                missing_tokens.append(marker)
+    if require_draft_signal and not present_draft:
+        missing_tokens.append("รับฟังความคิดเห็น")
+    return missing_tokens
+
+
+def _preserve_scope_markers_within_limit(
+    base: str,
+    *,
+    required_types: frozenset[str],
+    require_draft_signal: bool,
+    maximum: int,
+) -> str:
+    candidate = _safe_truncate_at_token_boundary(base, maximum)
+    missing_tokens = _missing_scope_markers(
+        candidate,
+        required_types=required_types,
+        require_draft_signal=require_draft_signal,
+    )
+    if not missing_tokens and _semantic_type_markers_for_scope(candidate) <= required_types:
+        return candidate
+    for _ in range(3):
+        suffix = " / ".join(missing_tokens)
+        if len(suffix) >= maximum:
+            return _safe_truncate_at_token_boundary(suffix, maximum)
+        prefix_budget = maximum - len(suffix) - (3 if suffix else 0)
+        if prefix_budget <= 0:
+            return suffix
+        prefix = _safe_truncate_at_token_boundary(candidate, prefix_budget).rstrip(" /")
+        assembled = f"{prefix} / {suffix}" if (prefix and suffix) else (suffix or prefix)
+        still_missing = _missing_scope_markers(
+            assembled,
+            required_types=required_types,
+            require_draft_signal=require_draft_signal,
+        )
+        if not still_missing and _semantic_type_markers_for_scope(assembled) <= required_types:
+            return assembled[:maximum]
+        if not still_missing:
+            return suffix[:maximum] if suffix else ""
+        missing_tokens = list(dict.fromkeys((*missing_tokens, *still_missing)))
+    all_markers = _missing_scope_markers(
+        "",
+        required_types=required_types,
+        require_draft_signal=require_draft_signal,
+    )
+    suffix = " / ".join(all_markers)
+    prefix_budget = maximum - len(suffix) - (3 if suffix else 0)
+    if prefix_budget <= 0:
+        return _safe_truncate_at_token_boundary(suffix, maximum)
+    prefix = _safe_truncate_at_token_boundary(candidate, prefix_budget).rstrip(" /")
+    if prefix and not (_semantic_type_markers_for_scope(prefix) <= required_types):
+        prefix = ""
+    return (f"{prefix} / {suffix}" if (prefix and suffix) else (suffix or prefix))[:maximum]
+
+
+def _merge_parent_section_label(existing: str, candidate: str, *, maximum: int = 256) -> str:
+    full_existing = sanitize_provenance_text(existing, maximum=None)
+    full_candidate = sanitize_provenance_text(candidate, maximum=None)
+    if not full_existing and not full_candidate:
+        return ""
+    existing_types = _semantic_type_markers_for_scope(full_existing)
+    candidate_types = _semantic_type_markers_for_scope(full_candidate)
+    existing_draft = has_draft_tor_markers(full_existing) or has_public_hearing_markers(
+        full_existing
+    )
+    candidate_draft = has_draft_tor_markers(full_candidate) or has_public_hearing_markers(
+        full_candidate
+    )
+    cleaned_existing = (
+        full_existing
+        if len(full_existing) <= maximum
+        else _preserve_scope_markers_within_limit(
+            full_existing,
+            required_types=existing_types,
+            require_draft_signal=existing_draft,
+            maximum=maximum,
+        )
+    )
+    cleaned_candidate = (
+        full_candidate
+        if len(full_candidate) <= maximum
+        else _preserve_scope_markers_within_limit(
+            full_candidate,
+            required_types=candidate_types,
+            require_draft_signal=candidate_draft,
+            maximum=maximum,
+        )
+    )
+    if not cleaned_existing:
+        return cleaned_candidate
+    if not cleaned_candidate:
+        return cleaned_existing
+    if cleaned_candidate.casefold() in cleaned_existing.casefold() and (
+        candidate_types.issubset(existing_types) and (not candidate_draft or existing_draft)
+    ):
+        return cleaned_existing
+    if not existing_types and candidate_types and not existing_draft:
+        return cleaned_candidate
+    if (candidate_types and candidate_types != existing_types) or (
+        candidate_draft and not existing_draft
+    ):
+        combined = f"{cleaned_existing} / {cleaned_candidate}"
+        if len(combined) <= maximum:
+            return combined
+        half = max(16, (maximum - 3) // 2)
+        truncated = (
+            f"{_safe_truncate_at_token_boundary(cleaned_existing, half).rstrip(' /')} / "
+            f"{_safe_truncate_at_token_boundary(cleaned_candidate, half).rstrip(' /')}"
+        )
+        return _preserve_scope_markers_within_limit(
+            truncated,
+            required_types=existing_types | candidate_types,
+            require_draft_signal=existing_draft or candidate_draft,
+            maximum=maximum,
+        )
+    return cleaned_existing
+
+
+def _derive_observed_phase_context(text: str | None, *, inherited: str = "unknown") -> str:
+    base = str(inherited or "unknown").strip().casefold()
+    if base not in {"draft", "final", "unknown", "conflicting"}:
+        base = "unknown"
+    if base == "conflicting":
+        return "conflicting"
+    candidate = str(text or "").strip()
+    if not candidate:
+        return base
+    if has_draft_tor_markers(candidate) or has_public_hearing_markers(candidate):
+        local = "draft"
+    elif has_tor_markers(candidate):
+        local = "final"
+    else:
+        local = "unknown"
+    if local == "unknown":
+        return base
+    if base == "unknown":
+        return local
+    if base != local:
+        return "conflicting"
+    return base
+
+
+def _with_scoped_provenance(
+    document_context: dict[str, object] | None,
+    *,
+    parent_section_label: str | None = None,
+    source_target_key: str | None = None,
+    observed_phase_context: str | None = None,
+    original_file_name: str | None = None,
+) -> dict[str, object]:
+    scoped = dict(document_context or {})
+    if parent_section_label is not None:
+        cleaned_parent = sanitize_provenance_text(parent_section_label, maximum=256)
+        if cleaned_parent:
+            scoped["parent_section_label"] = cleaned_parent
+    if source_target_key is not None:
+        cleaned_target = sanitize_provenance_text(source_target_key, maximum=128)
+        if cleaned_target:
+            scoped["source_target_key"] = cleaned_target
+    if observed_phase_context is not None:
+        normalized_phase = str(observed_phase_context).strip().casefold()
+        if normalized_phase in {"draft", "final", "unknown", "conflicting"}:
+            existing_phase = (
+                str(scoped.get("observed_phase_context") or "unknown").strip().casefold()
+            )
+            if existing_phase == "conflicting" or normalized_phase == "conflicting":
+                scoped["observed_phase_context"] = "conflicting"
+            elif (
+                existing_phase in {"draft", "final"}
+                and normalized_phase in {"draft", "final"}
+                and existing_phase != normalized_phase
+            ):
+                scoped["observed_phase_context"] = "conflicting"
+            elif normalized_phase != "unknown" or "observed_phase_context" not in scoped:
+                scoped["observed_phase_context"] = normalized_phase
+    if original_file_name is not None:
+        cleaned_orig = sanitize_provenance_text(original_file_name, maximum=256)
+        if cleaned_orig:
+            scoped["original_file_name"] = cleaned_orig
+    return scoped
+
+
+def _read_modal_title(modal: object | None) -> str:
+    if modal is None:
+        return ""
+    query_fn = getattr(modal, "query_selector", None)
+    if callable(query_fn):
+        for selector in (".modal-title", ".modal-header h4", ".modal-header h5", "h4", "h5"):
+            try:
+                title_el = query_fn(selector)
+            except Exception:
+                title_el = None
+            if title_el is not None:
+                text = _normalize_modal_text(_read_element_text(title_el))
+                if text:
+                    return text
+    return ""
+
+
 def _validate_downloaded_document(
     document: object,
     document_context: dict[str, object],
@@ -249,8 +490,12 @@ def _validate_downloaded_document(
     except (TypeError, ValueError):
         return None, "invalid_input"
     raw_project_state = resolved_document.get("project_state")
-    return (
-        CapturedArtifact(
+    raw_phase = str(resolved_document.get("observed_phase_context") or "unknown").strip().casefold()
+    observed_phase = (
+        raw_phase if raw_phase in {"draft", "final", "unknown", "conflicting"} else "unknown"
+    )
+    try:
+        captured = CapturedArtifact(
             file_name=file_name,
             file_bytes=file_bytes,
             source_label=str(resolved_document.get("source_label") or ""),
@@ -260,9 +505,21 @@ def _validate_downloaded_document(
             sha256=validated.sha256,
             size_bytes=validated.size_bytes,
             verified_format=validated.format,
-        ),
-        None,
-    )
+            parent_section_label=sanitize_provenance_text(
+                resolved_document.get("parent_section_label"), maximum=256
+            ),
+            source_target_key=sanitize_provenance_text(
+                resolved_document.get("source_target_key"), maximum=128
+            ),
+            original_file_name=sanitize_provenance_text(
+                resolved_document.get("original_file_name"), maximum=256
+            ),
+            observed_phase_context=observed_phase,
+            acquisition_outcome="valid",
+        )
+    except (TypeError, ValueError):
+        return None, "invalid_input"
+    return captured, None
 
 
 def _trace_document_progress(stage: str, **fields: object) -> None:
@@ -1573,12 +1830,16 @@ def _extract_and_validate_native_download(
 
     suggested = str(getattr(download, "suggested_filename", "") or "").strip()
     resolved_file_name = str(file_name or suggested or build_safe_filename(source_label, ".pdf"))
+    native_context = _with_scoped_provenance(
+        document_context,
+        original_file_name=suggested or None,
+    )
     try:
         document = _download_to_document(
             download,
             source_label=source_label,
             file_name=resolved_file_name,
-            document_context=document_context,
+            document_context=native_context,
             budget=budget,
             delete_after_read=True,
         )
@@ -1614,24 +1875,43 @@ def _extract_and_validate_native_download(
         and isinstance(document.get("format"), str)
         and document.get("size_bytes") == len(document["file_bytes"])
     ):
-        resolved_doc = _apply_document_context(dict(document), document_context)
+        resolved_doc = _apply_document_context(dict(document), native_context)
         raw_project_state = resolved_doc.get("project_state")
-        captured: CapturedArtifact | None = CapturedArtifact(
-            file_name=str(resolved_doc["file_name"]),
-            file_bytes=resolved_doc["file_bytes"],  # type: ignore[arg-type]
-            source_label=str(resolved_doc.get("source_label") or ""),
-            source_status_text=str(resolved_doc.get("source_status_text") or ""),
-            source_page_text=str(resolved_doc.get("source_page_text") or ""),
-            project_state=(str(raw_project_state) if raw_project_state is not None else None),
-            sha256=str(resolved_doc["sha256"]),
-            size_bytes=int(resolved_doc["size_bytes"]),  # type: ignore[arg-type]
-            verified_format=str(resolved_doc["format"]),
+        raw_phase = str(resolved_doc.get("observed_phase_context") or "unknown").strip().casefold()
+        observed_phase = (
+            raw_phase if raw_phase in {"draft", "final", "unknown", "conflicting"} else "unknown"
         )
-        invalid_reason: str | None = None
+        try:
+            captured: CapturedArtifact | None = CapturedArtifact(
+                file_name=str(resolved_doc["file_name"]),
+                file_bytes=resolved_doc["file_bytes"],  # type: ignore[arg-type]
+                source_label=str(resolved_doc.get("source_label") or ""),
+                source_status_text=str(resolved_doc.get("source_status_text") or ""),
+                source_page_text=str(resolved_doc.get("source_page_text") or ""),
+                project_state=(str(raw_project_state) if raw_project_state is not None else None),
+                sha256=str(resolved_doc["sha256"]),
+                size_bytes=int(resolved_doc["size_bytes"]),  # type: ignore[arg-type]
+                verified_format=str(resolved_doc["format"]),
+                parent_section_label=sanitize_provenance_text(
+                    resolved_doc.get("parent_section_label"), maximum=256
+                ),
+                source_target_key=sanitize_provenance_text(
+                    resolved_doc.get("source_target_key"), maximum=128
+                ),
+                original_file_name=sanitize_provenance_text(
+                    resolved_doc.get("original_file_name") or suggested, maximum=256
+                ),
+                observed_phase_context=observed_phase,
+                acquisition_outcome="valid",
+            )
+            invalid_reason: str | None = None
+        except (TypeError, ValueError):
+            captured = None
+            invalid_reason = "invalid_input"
     else:
         captured, invalid_reason = _validate_downloaded_document(
             document,
-            document_context or {},
+            native_context,
             budget=budget,
         )
     if captured is None:
@@ -1780,6 +2060,10 @@ def _extract_and_validate_response(
         sniffed_ext=sniffed_ext,
         fallback_ext=ext,
     )
+    response_context = _with_scoped_provenance(
+        document_context,
+        original_file_name=guessed or None,
+    )
     document = _apply_document_context(
         {
             "file_name": filename,
@@ -1787,12 +2071,17 @@ def _extract_and_validate_response(
             "source_label": file_label,
             "source_status_text": "",
             "source_page_text": "",
+            **(
+                {"original_file_name": sanitize_provenance_text(guessed, maximum=256)}
+                if guessed
+                else {}
+            ),
         },
-        document_context,
+        response_context,
     )
     captured, invalid_reason = _validate_downloaded_document(
         document,
-        document_context or {},
+        response_context,
         budget=budget,
     )
     if captured is None:
@@ -2703,7 +2992,7 @@ def _collect_downloaded_documents_in_session(
     page = session.page
     budget = session.budget
     downloaded_documents: list[CapturedArtifact] = []
-    seen_files: dict[tuple[str, str, str], int] = {}
+    seen_files: dict[tuple[str, str, str, str, str, str], int] = {}
     seen_obligation_keys: set[str] = set()
     target_outcomes: list[DocumentTargetOutcome] = []
     target_collection_failed = False
@@ -2862,6 +3151,9 @@ def _collect_downloaded_documents_in_session(
                 continue
             valid_child_count += 1
             dedupe_key = (
+                captured.parent_section_label.casefold(),
+                captured.source_target_key.casefold(),
+                captured.observed_phase_context.casefold(),
                 captured.source_label.casefold(),
                 captured.file_name.casefold(),
                 captured.sha256.casefold(),
@@ -3045,6 +3337,9 @@ def _collect_downloaded_documents_in_session(
             )
             continue
         dedupe_key = (
+            captured.parent_section_label.casefold(),
+            captured.source_target_key.casefold(),
+            captured.observed_phase_context.casefold(),
             captured.source_label.casefold(),
             captured.file_name.casefold(),
             captured.sha256.casefold(),
@@ -3213,6 +3508,10 @@ def ingest_downloaded_documents(
                 source_status_text=source_status_text,
                 source_page_text=source_page_text,
                 project_state=project_state,
+                parent_section_label=str(document.get("parent_section_label") or ""),
+                source_target_key=str(document.get("source_target_key") or ""),
+                observed_phase_context=str(document.get("observed_phase_context") or "unknown"),
+                original_file_name=str(document.get("original_file_name") or ""),
             )
         except Exception:
             logger.exception(
@@ -3291,6 +3590,12 @@ def _download_one_document(
         _trace_document_progress("row_matched", target_doc=target_doc, doc_name=doc_name)
         clickable = _row_download_clickable(row, cells) or cells[-1]
         _trace_document_progress("clickable_selected", target_doc=target_doc, doc_name=doc_name)
+        scoped_context = _with_scoped_provenance(
+            document_context,
+            parent_section_label=doc_name,
+            source_target_key=target_doc,
+            observed_phase_context=_derive_observed_phase_context(doc_name),
+        )
         if is_draft_tor_doc_label(doc_name):
             dismiss_modal(page)
             if _callable_accepts_kwarg(_handle_subpage_download, "parent_obligation_key"):
@@ -3299,7 +3604,7 @@ def _download_one_document(
                     clickable,
                     include_label=lambda label: is_tor_file(label),
                     source_doc_label=doc_name,
-                    document_context=document_context,
+                    document_context=scoped_context,
                     parent_obligation_key=parent_obligation_key,
                 )
             else:
@@ -3308,7 +3613,7 @@ def _download_one_document(
                     clickable,
                     include_label=lambda label: is_tor_file(label),
                     source_doc_label=doc_name,
-                    document_context=document_context,
+                    document_context=scoped_context,
                 )
             return _target_download_result(
                 subpage_docs,
@@ -3320,7 +3625,7 @@ def _download_one_document(
                 page,
                 clickable,
                 doc_name,
-                document_context=document_context,
+                document_context=scoped_context,
                 parent_obligation_key=parent_obligation_key,
             )
         else:
@@ -3328,7 +3633,7 @@ def _download_one_document(
                 page,
                 clickable,
                 doc_name,
-                document_context=document_context,
+                document_context=scoped_context,
             )
         if downloaded is not None:
             if is_final_tor_target:
@@ -3359,11 +3664,9 @@ def _download_one_document(
             return _target_download_result(
                 _call_download_documents_from_current_view(
                     page,
-                    include_label=lambda label: (
-                        "ประกาศเชิญชวน" in label or is_final_tor_doc_label(label)
-                    ),
+                    include_label=lambda label: "ประกาศเชิญชวน" in label,
                     source_doc_label=doc_name,
-                    document_context=document_context,
+                    document_context=scoped_context,
                     parent_obligation_key=parent_obligation_key,
                 ),
                 target_present=True,
@@ -3372,9 +3675,11 @@ def _download_one_document(
             return _target_download_result(
                 _call_download_documents_from_current_view(
                     page,
-                    include_label=is_final_tor_doc_label,
+                    include_label=lambda label: (
+                        is_tor_file(label) and not is_draft_tor_doc_label(label)
+                    ),
                     source_doc_label=doc_name,
-                    document_context=document_context,
+                    document_context=scoped_context,
                     parent_obligation_key=parent_obligation_key,
                 ),
                 target_present=True,
@@ -3453,12 +3758,19 @@ def _downloaded_document_matches_target(
 ) -> bool:
     if target_doc != "เอกสารประกวดราคา":
         return True
-    candidates = (
+    parent_section = str(document.get("parent_section_label") or "")
+    # Retain validated children acquired under an explicit final-TOR parent so downstream
+    # canonical classification can surface draft/type conflicts instead of dropping evidence.
+    if is_final_tor_doc_label(parent_section) or is_final_tor_doc_label(fallback_label):
+        return True
+    child_candidates = (
         str(document.get("source_label") or ""),
         str(document.get("file_name") or ""),
-        fallback_label,
+        str(document.get("original_file_name") or ""),
     )
-    return any(is_final_tor_doc_label(candidate) for candidate in candidates)
+    if any(has_draft_tor_markers(candidate) for candidate in child_candidates):
+        return False
+    return any(is_final_tor_doc_label(candidate) for candidate in child_candidates)
 
 
 def _should_probe_invitation_modal(
@@ -3490,6 +3802,15 @@ def _handle_invitation_modal_download(
     session, owns_session = _get_or_create_session(page)
 
     def _run() -> list[dict[str, object]]:
+        scoped_context = _with_scoped_provenance(
+            document_context,
+            parent_section_label=doc_name or None,
+            source_target_key=doc_name or None,
+            observed_phase_context=_derive_observed_phase_context(
+                doc_name,
+                inherited=str((document_context or {}).get("observed_phase_context") or "unknown"),
+            ),
+        )
         _trace_document_progress("invitation_modal_click_start", source_label=doc_name)
         observed, status, reason = _execute_obligation_with_retries(
             session,
@@ -3499,9 +3820,9 @@ def _handle_invitation_modal_download(
             click_context="invitation_modal_probe",
             source_doc_label=doc_name,
             resolve_control=lambda: btn,
-            document_context=document_context,
+            document_context=scoped_context,
             observe_timeout_s=_followup_timeout_for_document(
-                doc_name, click_meta, document_context=document_context
+                doc_name, click_meta, document_context=scoped_context
             ),
             allow_modal_discovery=True,
             visited_modal_signatures=set(),
@@ -3517,7 +3838,7 @@ def _handle_invitation_modal_download(
                 page,
                 include_label=lambda label: True,
                 source_doc_label=doc_name,
-                document_context=document_context,
+                document_context=scoped_context,
                 current_modal_signature=observed.modal_signature,
                 parent_obligation_key="invitation",
             )
@@ -3578,13 +3899,19 @@ def _collect_detail_page_link_documents(
         candidate_count += 1
         label_slug = sanitize_evidence_text(label, maximum=48) or f"doc_{candidate_idx}"
         cand_key = f"fallback:candidate:{candidate_idx}:{label_slug}"
+        cand_context = _with_scoped_provenance(
+            document_context,
+            parent_section_label=label or None,
+            source_target_key="detail_page",
+            observed_phase_context=_derive_observed_phase_context(label),
+        )
         try:
             if _callable_accepts_kwarg(_handle_direct_or_page_download, "parent_obligation_key"):
                 downloaded = _handle_direct_or_page_download(
                     page,
                     download_button,
                     label,
-                    document_context=document_context,
+                    document_context=cand_context,
                     parent_obligation_key=cand_key,
                 )
             else:
@@ -3592,7 +3919,7 @@ def _collect_detail_page_link_documents(
                     page,
                     download_button,
                     label,
-                    document_context=document_context,
+                    document_context=cand_context,
                 )
         except DownloadAcquisitionError as exc:
             child_failures.append(("failed", exc.reason))
@@ -3877,6 +4204,19 @@ def _handle_direct_or_page_download(
     session, owns_session = _get_or_create_session(page)
 
     def _run() -> list[dict[str, object]] | None:
+        scoped_context = _with_scoped_provenance(
+            document_context,
+            parent_section_label=(
+                str((document_context or {}).get("parent_section_label") or "") or doc_name or None
+            ),
+            source_target_key=(
+                str((document_context or {}).get("source_target_key") or "") or doc_name or None
+            ),
+            observed_phase_context=_derive_observed_phase_context(
+                doc_name,
+                inherited=str((document_context or {}).get("observed_phase_context") or "unknown"),
+            ),
+        )
         obligation_key = (
             sanitize_evidence_text(parent_obligation_key, maximum=80)
             if parent_obligation_key
@@ -3900,7 +4240,7 @@ def _handle_direct_or_page_download(
             click_context="top_level_modal_button" if is_modal_action else "top_level_document_row",
             source_doc_label=doc_name,
             resolve_control=lambda: btn,
-            document_context=document_context,
+            document_context=scoped_context,
             observe_timeout_s=observe_timeout_s,
             allow_modal_discovery=True,
             visited_modal_signatures=set(),
@@ -3912,11 +4252,16 @@ def _handle_direct_or_page_download(
         )
         if observed is not None and observed.kind in {"modal", "subpage_table"}:
             _trace_document_progress("direct_handler_modal_opened", source_label=doc_name)
+            view_include_label = (
+                has_invitation_markers
+                if observed.kind == "subpage_table" and has_invitation_markers(doc_name)
+                else (lambda label: True)
+            )
             return _call_download_documents_from_current_view(
                 page,
-                include_label=lambda label: True,
+                include_label=view_include_label,
                 source_doc_label=doc_name,
-                document_context=document_context,
+                document_context=scoped_context,
                 current_modal_signature=observed.modal_signature,
                 parent_obligation_key=obligation_key,
             )
@@ -4071,7 +4416,7 @@ def _handle_direct_or_page_download(
                             scope,
                             doc_name=doc_name,
                             use_suggested_filename=False,
-                            document_context=document_context,
+                            document_context=scoped_context,
                         )
                         session.record_attempt_evidence(res)
                         if res.status == "valid":
@@ -4119,7 +4464,7 @@ def _handle_direct_or_page_download(
                                 scope,
                                 doc_name=doc_name,
                                 use_suggested_filename=False,
-                                document_context=document_context,
+                                document_context=scoped_context,
                             )
                             session.record_attempt_evidence(res)
                             fail_status = (
@@ -4151,7 +4496,7 @@ def _handle_direct_or_page_download(
                         helper_page,
                         doc_name,
                         fallback_url=inferred,
-                        document_context=document_context,
+                        document_context=scoped_context,
                     )
                     if tab_docs:
                         ok_keys = [
@@ -4169,7 +4514,7 @@ def _handle_direct_or_page_download(
                             scope,
                             doc_name=doc_name,
                             use_suggested_filename=False,
-                            document_context=document_context,
+                            document_context=scoped_context,
                         )
                         session.record_attempt_evidence(res)
                         fail_status = (
@@ -4558,23 +4903,32 @@ def _handle_subpage_download(
     session, owns_session = _get_or_create_session(page)
 
     def _run() -> list[dict[str, object]]:
-        doc_label = source_doc_label or "TOR"
+        doc_label = source_doc_label
+        scoped_context = _with_scoped_provenance(
+            document_context,
+            parent_section_label=doc_label or None,
+            source_target_key=doc_label or None,
+            observed_phase_context=_derive_observed_phase_context(
+                doc_label,
+                inherited=str((document_context or {}).get("observed_phase_context") or "unknown"),
+            ),
+        )
         obligation_key = (
             sanitize_evidence_text(parent_obligation_key, maximum=80)
             if parent_obligation_key
-            else f"subpage:{sanitize_evidence_text(doc_label, maximum=80) or 'tor'}"
+            else f"subpage:{sanitize_evidence_text(doc_label, maximum=80) or 'document'}"
         )
         url_before = _safe_page_url(page)
         observe_timeout_s = 2.0 if _page_is_real_playwright(page) else 0.25
         observed, status, reason = _execute_obligation_with_retries(
             session,
             obligation_key=obligation_key,
-            target_key=doc_label,
+            target_key=doc_label or "document",
             doc_name=doc_label,
             click_context="subpage_entry_button",
             source_doc_label=doc_label,
             resolve_control=lambda: btn,
-            document_context=document_context,
+            document_context=scoped_context,
             observe_timeout_s=observe_timeout_s,
             allow_modal_discovery=True,
             visited_modal_signatures=set(),
@@ -4634,7 +4988,7 @@ def _handle_subpage_download(
             page,
             include_label=include_label,
             source_doc_label=source_doc_label,
-            document_context=document_context,
+            document_context=scoped_context,
             current_modal_signature=modal_sig,
             parent_obligation_key=obligation_key,
         )
@@ -4715,9 +5069,9 @@ def _resolve_child_row_control(
     if attempt_idx == 0 and _is_control_connected(page, initial_button):
         return initial_button
     _, current_rows = _query_current_view_rows(page)
-    exact_match = None
-    label_match = None
-    index_match = None
+    exact_matches: list[object] = []
+    label_matches: list[object] = []
+    index_match: object | None = None
     for idx, row in enumerate(current_rows):
         try:
             cells = row.query_selector_all("td")
@@ -4726,21 +5080,28 @@ def _resolve_child_row_control(
         if len(cells) < 2:
             continue
         cell_texts = [str(cell.inner_text() or "").strip() for cell in cells]
-        current_label = extract_file_label_from_cell_texts(cell_texts) or "TOR"
+        current_label = extract_file_label_from_cell_texts(cell_texts)
         current_sig = " | ".join(part for part in cell_texts if part)
         button = _select_row_download_control(row, cells)
         if button is None:
             continue
-        if current_sig == row_signature and current_label == file_label and exact_match is None:
-            exact_match = button
-        if current_label == file_label and label_match is None:
-            label_match = button
-        if idx == row_index and index_match is None:
+        if current_sig == row_signature and current_label == file_label:
+            exact_matches.append(button)
+        if file_label and current_label == file_label:
+            label_matches.append(button)
+        if idx == row_index and (
+            (row_signature and current_sig == row_signature)
+            or (file_label and current_label == file_label)
+        ):
             index_match = button
-    if exact_match is not None:
-        return exact_match
-    if label_match is not None:
-        return label_match
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if len(exact_matches) > 1:
+        return None
+    if len(label_matches) == 1:
+        return label_matches[0]
+    if len(label_matches) > 1:
+        return None
     if index_match is not None:
         return index_match
     if _is_control_connected(page, initial_button):
@@ -4847,6 +5208,24 @@ def _download_documents_from_current_view(
             else page.query_selector_all("table tbody tr")
         )
 
+        modal_title = _read_modal_title(modal)
+        inherited_phase = str((document_context or {}).get("observed_phase_context") or "unknown")
+        view_phase = _derive_observed_phase_context(source_doc_label, inherited=inherited_phase)
+        if modal_title:
+            view_phase = _derive_observed_phase_context(modal_title, inherited=view_phase)
+        existing_parent = str((document_context or {}).get("parent_section_label") or "")
+        view_parent_section = _merge_parent_section_label(existing_parent, source_doc_label)
+        if modal_title:
+            view_parent_section = _merge_parent_section_label(view_parent_section, modal_title)
+        existing_target_key = str((document_context or {}).get("source_target_key") or "")
+        view_target_key = existing_target_key or source_doc_label
+        view_context = _with_scoped_provenance(
+            document_context,
+            parent_section_label=view_parent_section or None,
+            source_target_key=view_target_key or None,
+            observed_phase_context=view_phase,
+        )
+
         # Freeze the pre-dispatch child row inventory before clicking any row so missing
         # controls or DOM replacements never shift sibling obligation keys.
         prefix = (
@@ -4858,7 +5237,7 @@ def _download_documents_from_current_view(
             if len(cells) < 2:
                 continue
             cell_texts = [str(cell.inner_text() or "").strip() for cell in cells]
-            file_label = extract_file_label_from_cell_texts(cell_texts) or "TOR"
+            file_label = extract_file_label_from_cell_texts(cell_texts)
             if not include_label(file_label):
                 continue
             row_signature = " | ".join(part for part in cell_texts if part)
@@ -4897,7 +5276,7 @@ def _download_documents_from_current_view(
             observed, status, reason = _execute_obligation_with_retries(
                 session,
                 obligation_key=child_key,
-                target_key=source_doc_label or file_label,
+                target_key=source_doc_label or file_label or f"file_{row_index}",
                 doc_name=file_label,
                 click_context="nested_file_row",
                 source_doc_label=source_doc_label,
@@ -4911,7 +5290,7 @@ def _download_documents_from_current_view(
                         attempt_state=_st,
                     )
                 ),
-                document_context=document_context,
+                document_context=view_context,
                 observe_timeout_s=row_observe_timeout_s,
                 allow_modal_discovery=True,
                 visited_modal_signatures=active_visited,
@@ -4934,11 +5313,27 @@ def _download_documents_from_current_view(
                         ),
                     )
                 )
+                child_modal_phase = _derive_observed_phase_context(file_label, inherited=view_phase)
+                child_modal_title = _read_modal_title(observed.modal)
+                if child_modal_title:
+                    child_modal_phase = _derive_observed_phase_context(
+                        child_modal_title, inherited=child_modal_phase
+                    )
+                child_parent_section = _merge_parent_section_label(view_parent_section, file_label)
+                if child_modal_title:
+                    child_parent_section = _merge_parent_section_label(
+                        child_parent_section, child_modal_title
+                    )
+                child_modal_context = _with_scoped_provenance(
+                    view_context,
+                    parent_section_label=child_parent_section or None,
+                    observed_phase_context=child_modal_phase,
+                )
                 follow_up_documents = _download_documents_from_current_view(
                     page,
                     include_label=lambda label: True,
                     source_doc_label=source_doc_label or file_label,
-                    document_context=document_context,
+                    document_context=child_modal_context,
                     current_modal_signature=observed.modal_signature,
                     parent_obligation_key=child_key,
                     visited_modal_signatures=next_visited,
@@ -5089,6 +5484,11 @@ def _document_from_response(
             "source_label": file_label,
             "source_status_text": "",
             "source_page_text": "",
+            **(
+                {"original_file_name": sanitize_provenance_text(guessed, maximum=256)}
+                if guessed
+                else {}
+            ),
         },
         document_context,
     )
@@ -5223,6 +5623,11 @@ def _document_from_browser_fetch(
             "source_label": file_label,
             "source_status_text": "",
             "source_page_text": "",
+            **(
+                {"original_file_name": sanitize_provenance_text(guessed, maximum=256)}
+                if guessed
+                else {}
+            ),
         },
         document_context,
     )
@@ -5604,11 +6009,36 @@ def _capture_followup_after_click(
                     *((followup_modal_signature,) if followup_modal_signature is not None else ()),
                 )
             )
+            inherited_phase = str(
+                (document_context or {}).get("observed_phase_context") or "unknown"
+            )
+            followup_phase = _derive_observed_phase_context(file_label, inherited=inherited_phase)
+            followup_title = _read_modal_title(modal)
+            if followup_title:
+                followup_phase = _derive_observed_phase_context(
+                    followup_title, inherited=followup_phase
+                )
+            followup_parent = _merge_parent_section_label(
+                str((document_context or {}).get("parent_section_label") or "") or source_doc_label,
+                file_label,
+            )
+            if followup_title:
+                followup_parent = _merge_parent_section_label(followup_parent, followup_title)
+            followup_context = _with_scoped_provenance(
+                document_context,
+                parent_section_label=followup_parent or None,
+                source_target_key=(
+                    str((document_context or {}).get("source_target_key") or "")
+                    or source_doc_label
+                    or None
+                ),
+                observed_phase_context=followup_phase,
+            )
             return _call_download_documents_from_current_view(
                 page,
                 include_label=lambda label: True,
                 source_doc_label=source_doc_label or file_label,
-                document_context=document_context,
+                document_context=followup_context,
                 current_modal_signature=followup_modal_signature,
                 visited_modal_signatures=next_visited,
                 modal_depth=modal_depth + 1,
@@ -6394,7 +6824,8 @@ def _download_to_document(
     budget: AcquisitionBudget | None = None,
     delete_after_read: bool = False,
 ) -> dict[str, object]:
-    resolved_file_name = str(file_name or download.suggested_filename)
+    suggested = str(getattr(download, "suggested_filename", "") or "").strip()
+    resolved_file_name = str(file_name or suggested)
     file_bytes = _read_download_bytes(
         download,
         resolved_file_name,
@@ -6405,19 +6836,19 @@ def _download_to_document(
         file_name=resolved_file_name,
         policy=_effective_validation_policy(budget),
     )
-    return _apply_document_context(
-        {
-            "file_name": resolved_file_name,
-            "file_bytes": file_bytes,
-            "source_label": source_label,
-            "source_status_text": "",
-            "source_page_text": "",
-            "sha256": validated.sha256,
-            "size_bytes": validated.size_bytes,
-            "format": validated.format,
-        },
-        document_context,
-    )
+    payload: dict[str, object] = {
+        "file_name": resolved_file_name,
+        "file_bytes": file_bytes,
+        "source_label": source_label,
+        "source_status_text": "",
+        "source_page_text": "",
+        "sha256": validated.sha256,
+        "size_bytes": validated.size_bytes,
+        "format": validated.format,
+    }
+    if suggested:
+        payload["original_file_name"] = sanitize_provenance_text(suggested, maximum=256)
+    return _apply_document_context(payload, document_context)
 
 
 def _read_bounded_download_file(path: Path) -> bytes:
@@ -6531,6 +6962,24 @@ def _apply_document_context(
         resolved["source_page_text"] = str(document_context.get("source_page_text") or "")
     if resolved.get("project_state") is None and document_context.get("project_state") is not None:
         resolved["project_state"] = str(document_context["project_state"])
+    for key, max_len in (
+        ("parent_section_label", 256),
+        ("source_target_key", 128),
+        ("original_file_name", 256),
+    ):
+        if not resolved.get(key) and document_context.get(key):
+            cleaned = sanitize_provenance_text(document_context.get(key), maximum=max_len)
+            if cleaned:
+                resolved[key] = cleaned
+    ctx_phase = str(document_context.get("observed_phase_context") or "").strip().casefold()
+    doc_phase = str(resolved.get("observed_phase_context") or "").strip().casefold()
+    if ctx_phase in {"draft", "final", "unknown", "conflicting"}:
+        if not doc_phase or doc_phase == "unknown":
+            resolved["observed_phase_context"] = ctx_phase
+        elif doc_phase == "conflicting" or ctx_phase == "conflicting":
+            resolved["observed_phase_context"] = "conflicting"
+        elif doc_phase != ctx_phase and ctx_phase in {"draft", "final"}:
+            resolved["observed_phase_context"] = "conflicting"
     return resolved
 
 
@@ -6644,6 +7093,11 @@ def _save_via_request(
             "source_label": doc_name,
             "source_status_text": "",
             "source_page_text": "",
+            **(
+                {"original_file_name": sanitize_provenance_text(guessed, maximum=256)}
+                if guessed
+                else {}
+            ),
         },
         document_context,
     )
@@ -6814,18 +7268,15 @@ def is_tor_file(filename: str) -> bool:
 
 
 def is_tor_doc_label(label: str) -> bool:
-    document_type, _ = classify_document(label=label)
-    return document_type is DocumentType.TOR
+    return has_tor_markers(label)
 
 
 def is_draft_tor_doc_label(label: str) -> bool:
-    document_type, document_phase = classify_document(label=label)
-    return document_type is DocumentType.TOR and document_phase is DocumentPhase.PUBLIC_HEARING
+    return has_draft_tor_markers(label)
 
 
 def is_final_tor_doc_label(label: str) -> bool:
-    document_type, document_phase = classify_document(label=label)
-    return document_type is DocumentType.TOR and document_phase is DocumentPhase.FINAL
+    return has_tor_markers(label) and not has_draft_tor_markers(label)
 
 
 def extract_file_label_from_cell_texts(texts: list[str]) -> str:

@@ -104,6 +104,7 @@ class ArtifactBucket(StrEnum):
     INVITATION_PLUS_PRICING = "invitation_plus_pricing"
     DRAFT_PLUS_PRICING = "draft_plus_pricing"
     FINAL_TOR_DOWNLOADED = "final_tor_downloaded"
+    SAVED_UNCLASSIFIED = "saved_unclassified"
     NO_ARTIFACT_EVIDENCE = "no_artifact_evidence"
 
 

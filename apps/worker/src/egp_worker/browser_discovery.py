@@ -17,7 +17,11 @@ from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import date
 from pathlib import Path
 
-from egp_crawler_core.document_collection import DocumentCollectionResult
+from egp_crawler_core.document_collection import (
+    DocumentCollectionResult,
+    sanitize_failure_reason,
+    sanitize_provenance_text,
+)
 from egp_crawler_core.rate_limiter import (
     CircuitOpenError,
     exponential_backoff_delay,
@@ -27,7 +31,7 @@ from egp_crawler_core.invitation_rules import (
     is_discoverable_stage_status,
     is_preliminary_pricing_status,
 )
-from egp_document_classifier import derive_artifact_bucket
+from egp_document_classifier import summarize_artifact_evidence
 from egp_document_classifier.artifact_validation import (
     ArtifactValidationError,
     validate_artifact,
@@ -48,7 +52,6 @@ except (
 
 
 from egp_shared_types.enums import (
-    ArtifactBucket,
     CandidateTerminalReason,
     CrawlOutcomeReason,
     DiscoveryFailureCode,
@@ -61,6 +64,7 @@ from egp_shared_types.enums import (
 from .browser_diagnostics import capture_detail_diagnostic, capture_keyword_diagnostic
 from .browser_downloads import collect_downloaded_documents
 from .browser_site_state import clear_site_error_toast, has_site_error_toast
+from .workflows.document_ingest import sanitize_verification_metadata
 from .profiles import resolve_profile_keywords
 
 _logger = logging.getLogger("egp_worker.browser_discovery")
@@ -1568,21 +1572,32 @@ def open_and_extract_project(
     source_page_text = _build_source_page_text(page)
     if include_documents:
         _log_live_progress("project_documents_start", keyword=keyword, row_marker=project_marker)
-    downloaded_documents = (
-        collect_downloaded_documents(
-            page,
-            source_status_text=source_status_text,
-            source_page_text=source_page_text,
-            project_state=project_state,
-        )
-        if include_documents
-        else []
-    )
-    document_collection_status, document_collection_reason = (
-        _resolve_document_collection_outcome(downloaded_documents)
-        if include_documents
-        else (None, None)
-    )
+    collection_error: str | None = None
+    if include_documents:
+        try:
+            downloaded_documents: Sequence[dict[str, object]] = collect_downloaded_documents(
+                page,
+                source_status_text=source_status_text,
+                source_page_text=source_page_text,
+                project_state=project_state,
+            )
+        except TimeoutError as exc:
+            downloaded_documents = []
+            document_collection_status: str | None = DOCUMENT_COLLECTION_TIMEOUT
+            document_collection_reason: str | None = DOCUMENT_COLLECTION_TIMEOUT_REASON
+            collection_error = sanitize_failure_reason(str(exc), maximum=256)
+        except Exception as exc:
+            downloaded_documents = []
+            document_collection_status = DOCUMENT_COLLECTION_FAILED
+            document_collection_reason = DOCUMENT_COLLECTION_FAILED_REASON
+            collection_error = sanitize_failure_reason(str(exc), maximum=256)
+        else:
+            document_collection_status, document_collection_reason = (
+                _resolve_document_collection_outcome(downloaded_documents)
+            )
+    else:
+        downloaded_documents = []
+        document_collection_status, document_collection_reason = (None, None)
     if include_documents:
         _log_live_progress(
             "project_documents_finished",
@@ -1598,13 +1613,13 @@ def open_and_extract_project(
                 ),
             },
         )
-    artifact_bucket = derive_artifact_bucket(
-        labels=[str(document.get("source_label") or "") for document in downloaded_documents]
-    )
-    if artifact_bucket is ArtifactBucket.DRAFT_PLUS_PRICING:
-        project_state = ProjectState.OPEN_PUBLIC_HEARING.value
     resolved_search_name = str(search_name or "").strip() or project_name
-    payload = {
+    procurement_type = _infer_procurement_type(
+        project_name=project_name,
+        organization_name=organization_name,
+        procurement_method_text=procurement_method_text,
+    )
+    payload: dict[str, object] = {
         "keyword": keyword,
         "project_name": project_name,
         "organization_name": organization_name,
@@ -1613,13 +1628,8 @@ def open_and_extract_project(
         "detail_name": project_name,
         "proposal_submission_date": proposal_submission_date,
         "budget_amount": budget_amount,
-        "procurement_type": _infer_procurement_type(
-            project_name=project_name,
-            organization_name=organization_name,
-            procurement_method_text=procurement_method_text,
-        ),
+        "procurement_type": procurement_type,
         "project_state": project_state,
-        "artifact_bucket": artifact_bucket.value,
         "downloaded_documents": downloaded_documents,
         "source_status_text": source_status_text,
         "raw_snapshot": {
@@ -1631,30 +1641,20 @@ def open_and_extract_project(
             "project_number": detail.get("project_number") or None,
             "proposal_submission_date": proposal_submission_date,
             "budget_amount": budget_amount,
-            "procurement_type": _infer_procurement_type(
-                project_name=project_name,
-                organization_name=organization_name,
-                procurement_method_text=procurement_method_text,
-            ),
+            "procurement_type": procurement_type,
             "project_state": project_state,
             "procurement_method": procurement_method_text,
-            "artifact_bucket": artifact_bucket.value,
-            "downloaded_documents": _document_snapshot_list(downloaded_documents),
             "source_status_text": source_status_text,
         },
     }
-    if include_documents and document_collection_status is not None:
-        payload = _mark_document_collection_status(
-            payload,
-            status=document_collection_status,
-            reason=document_collection_reason,
-            target_outcomes=(
-                [outcome.to_summary_dict() for outcome in downloaded_documents.target_outcomes]
-                if isinstance(downloaded_documents, DocumentCollectionResult)
-                else None
-            ),
-        )
-    return payload
+    return _project_downloaded_documents_to_payload(
+        payload,
+        downloaded_documents,
+        include_collection_status=include_documents,
+        status_override=document_collection_status if include_documents else None,
+        reason_override=document_collection_reason if include_documents else None,
+        error_override=collection_error if include_documents else None,
+    )
 
 
 def _document_snapshot_list(
@@ -1662,16 +1662,46 @@ def _document_snapshot_list(
 ) -> list[dict[str, object]]:
     snapshots: list[dict[str, object]] = []
     for document in downloaded_documents:
+        if not isinstance(document, Mapping):
+            continue
         entry: dict[str, object] = {
-            "file_name": document.get("file_name"),
-            "source_label": document.get("source_label"),
-            "source_status_text": document.get("source_status_text"),
-            "source_page_text": document.get("source_page_text"),
-            "project_state": document.get("project_state"),
+            "file_name": (
+                sanitize_provenance_text(document.get("file_name"), maximum=256)
+                if document.get("file_name") is not None
+                else None
+            ),
+            "source_label": (
+                sanitize_provenance_text(document.get("source_label"), maximum=256)
+                if document.get("source_label") is not None
+                else None
+            ),
+            "source_status_text": (
+                sanitize_provenance_text(document.get("source_status_text"), maximum=256)
+                if document.get("source_status_text") is not None
+                else None
+            ),
+            "source_page_text": (
+                sanitize_provenance_text(document.get("source_page_text"), maximum=4096)
+                if document.get("source_page_text") is not None
+                else None
+            ),
+            "project_state": (
+                sanitize_provenance_text(document.get("project_state"), maximum=64)
+                if document.get("project_state") is not None
+                else None
+            ),
         }
-        for extra_key in ("sha256", "size_bytes", "format"):
-            if document.get(extra_key) is not None:
-                entry[extra_key] = document[extra_key]
+        entry.update(sanitize_verification_metadata(document))
+        for prov_key, max_len in (
+            ("parent_section_label", 256),
+            ("source_target_key", 128),
+            ("original_file_name", 256),
+        ):
+            if prov_key in document and document.get(prov_key) is not None:
+                entry[prov_key] = sanitize_provenance_text(document.get(prov_key), maximum=max_len)
+        for enum_key in ("observed_phase_context", "acquisition_outcome"):
+            if enum_key in document and document.get(enum_key) is not None:
+                entry[enum_key] = sanitize_provenance_text(document.get(enum_key), maximum=32)
         snapshots.append(entry)
     return snapshots
 
@@ -1724,26 +1754,28 @@ def _mark_document_collection_status(
     error: str | None = None,
     target_outcomes: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
+    safe_reason = sanitize_failure_reason(reason, maximum=256) if reason else None
+    safe_error = sanitize_failure_reason(error, maximum=256) if error else None
     updated = dict(payload)
     updated["document_collection_status"] = status
-    if reason:
-        updated["document_collection_reason"] = reason
+    if safe_reason:
+        updated["document_collection_reason"] = safe_reason
     elif "document_collection_reason" in updated:
         updated.pop("document_collection_reason", None)
-    if error:
-        updated["document_collection_error"] = error
+    if safe_error:
+        updated["document_collection_error"] = safe_error
     elif "document_collection_error" in updated:
         updated.pop("document_collection_error", None)
     if target_outcomes is not None:
         updated["document_collection_targets"] = target_outcomes
     raw_snapshot = dict(updated.get("raw_snapshot") or {})
     raw_snapshot["document_collection_status"] = status
-    if reason:
-        raw_snapshot["document_collection_reason"] = reason
+    if safe_reason:
+        raw_snapshot["document_collection_reason"] = safe_reason
     else:
         raw_snapshot.pop("document_collection_reason", None)
-    if error:
-        raw_snapshot["document_collection_error"] = error
+    if safe_error:
+        raw_snapshot["document_collection_error"] = safe_error
     else:
         raw_snapshot.pop("document_collection_error", None)
     if target_outcomes is not None:
@@ -1752,27 +1784,117 @@ def _mark_document_collection_status(
     return updated
 
 
+def _project_downloaded_documents_to_payload(
+    payload: dict[str, object],
+    downloaded_documents: Sequence[dict[str, object]],
+    *,
+    include_collection_status: bool = True,
+    status_override: str | None = None,
+    reason_override: str | None = None,
+    error_override: str | None = None,
+) -> dict[str, object]:
+    updated = dict(payload)
+    updated["downloaded_documents"] = downloaded_documents
+
+    if status_override is not None:
+        collection_status: str | None = status_override
+        collection_reason: str | None = reason_override
+    elif include_collection_status or isinstance(downloaded_documents, DocumentCollectionResult):
+        collection_status, collection_reason = _resolve_document_collection_outcome(
+            downloaded_documents
+        )
+    else:
+        collection_status, collection_reason = (None, None)
+
+    target_outcomes = (
+        [
+            {
+                **summary_item,
+                "reason": (
+                    sanitize_failure_reason(summary_item["reason"], maximum=256) or None
+                    if summary_item.get("reason") is not None
+                    else None
+                ),
+            }
+            for outcome in downloaded_documents.target_outcomes
+            for summary_item in (outcome.to_summary_dict(),)
+        ]
+        if isinstance(downloaded_documents, DocumentCollectionResult)
+        else None
+    )
+
+    raw_snapshot = dict(updated.get("raw_snapshot") or {})
+    has_top_project_state = "project_state" in updated and updated.get("project_state") is not None
+    top_project_state = str(updated.get("project_state") or "") if has_top_project_state else ""
+    snapshot_project_state = (
+        str(raw_snapshot.get("project_state") or "")
+        if raw_snapshot.get("project_state") is not None
+        else ""
+    )
+    effective_project_state = top_project_state or snapshot_project_state
+
+    summary = summarize_artifact_evidence(
+        documents=downloaded_documents,
+        trust_classified_fields=False,
+        default_source_status_text=str(updated.get("source_status_text") or ""),
+        default_project_state=effective_project_state or None,
+        collection_status=collection_status,
+        target_outcomes=target_outcomes or (),
+    )
+    pre_tor_states = {
+        "",
+        ProjectState.DISCOVERED.value,
+        ProjectState.OPEN_INVITATION.value,
+        ProjectState.OPEN_CONSULTING.value,
+        ProjectState.OPEN_PUBLIC_HEARING.value,
+    }
+    inferred_public_hearing = (
+        summary.has_draft_tor
+        and not summary.has_final_tor
+        and effective_project_state in pre_tor_states
+        and ("project_state" in updated or bool(effective_project_state))
+    )
+    if inferred_public_hearing:
+        top_project_state = ProjectState.OPEN_PUBLIC_HEARING.value
+        effective_project_state = ProjectState.OPEN_PUBLIC_HEARING.value
+
+    evidence_dict = summary.to_dict()
+    if inferred_public_hearing:
+        updated["project_state"] = top_project_state
+    elif top_project_state:
+        updated["project_state"] = top_project_state
+    updated["artifact_bucket"] = summary.artifact_bucket.value
+    updated["artifact_evidence"] = evidence_dict
+
+    if inferred_public_hearing:
+        raw_snapshot["project_state"] = effective_project_state
+    elif top_project_state:
+        raw_snapshot["project_state"] = top_project_state
+    raw_snapshot["artifact_bucket"] = summary.artifact_bucket.value
+    raw_snapshot["artifact_evidence"] = dict(evidence_dict)
+    raw_snapshot["downloaded_documents"] = _document_snapshot_list(downloaded_documents)
+    updated["raw_snapshot"] = raw_snapshot
+
+    if include_collection_status and collection_status is not None:
+        updated = _mark_document_collection_status(
+            updated,
+            status=collection_status,
+            reason=collection_reason,
+            error=error_override,
+            target_outcomes=target_outcomes,
+        )
+    return updated
+
+
 def _apply_downloaded_documents_to_payload(
     payload: dict[str, object],
     downloaded_documents: Sequence[dict[str, object]],
 ) -> dict[str, object]:
-    updated = dict(payload)
-    updated["downloaded_documents"] = downloaded_documents
-    artifact_bucket = derive_artifact_bucket(
-        labels=[str(document.get("source_label") or "") for document in downloaded_documents]
+    return _project_downloaded_documents_to_payload(
+        payload,
+        downloaded_documents,
+        include_collection_status=False,
     )
-    updated["artifact_bucket"] = artifact_bucket.value
-    project_state = str(updated.get("project_state") or "")
-    if artifact_bucket is ArtifactBucket.DRAFT_PLUS_PRICING:
-        project_state = ProjectState.OPEN_PUBLIC_HEARING.value
-    updated["project_state"] = project_state
-
-    raw_snapshot = dict(updated.get("raw_snapshot") or {})
-    raw_snapshot["project_state"] = project_state
-    raw_snapshot["artifact_bucket"] = artifact_bucket.value
-    raw_snapshot["downloaded_documents"] = _document_snapshot_list(downloaded_documents)
-    updated["raw_snapshot"] = raw_snapshot
-    return updated
 
 
 def _collect_documents_for_payload(
@@ -1811,11 +1933,13 @@ def _collect_documents_for_payload(
                 "error": str(exc),
             },
         )
-        return _mark_document_collection_status(
+        return _project_downloaded_documents_to_payload(
             payload,
-            status=DOCUMENT_COLLECTION_TIMEOUT,
-            reason=DOCUMENT_COLLECTION_TIMEOUT_REASON,
-            error=str(exc),
+            [],
+            include_collection_status=True,
+            status_override=DOCUMENT_COLLECTION_TIMEOUT,
+            reason_override=DOCUMENT_COLLECTION_TIMEOUT_REASON,
+            error_override=str(exc),
         )
     except Exception as exc:
         elapsed_ms = int((time.monotonic() - started_at) * 1000)
@@ -1828,27 +1952,26 @@ def _collect_documents_for_payload(
                 "error": str(exc),
             },
         )
-        return _mark_document_collection_status(
+        return _project_downloaded_documents_to_payload(
             payload,
-            status=DOCUMENT_COLLECTION_FAILED,
-            reason=DOCUMENT_COLLECTION_FAILED_REASON,
-            error=str(exc),
+            [],
+            include_collection_status=True,
+            status_override=DOCUMENT_COLLECTION_FAILED,
+            reason_override=DOCUMENT_COLLECTION_FAILED_REASON,
+            error_override=str(exc),
         )
 
     elapsed_ms = int((time.monotonic() - started_at) * 1000)
-    updated_payload = _apply_downloaded_documents_to_payload(payload, downloaded_documents)
-    document_collection_status, document_collection_reason = _resolve_document_collection_outcome(
-        downloaded_documents
+    updated_payload = _project_downloaded_documents_to_payload(
+        payload,
+        downloaded_documents,
+        include_collection_status=True,
     )
-    updated_payload = _mark_document_collection_status(
-        updated_payload,
-        status=document_collection_status,
-        reason=document_collection_reason,
-        target_outcomes=(
-            [outcome.to_summary_dict() for outcome in downloaded_documents.target_outcomes]
-            if isinstance(downloaded_documents, DocumentCollectionResult)
-            else None
-        ),
+    document_collection_status = str(updated_payload.get("document_collection_status") or "")
+    document_collection_reason = (
+        str(updated_payload["document_collection_reason"])
+        if updated_payload.get("document_collection_reason") is not None
+        else None
     )
     _log_live_progress(
         "project_documents_finished",

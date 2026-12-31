@@ -323,6 +323,10 @@ def run_worker_job(payload: dict[str, object]) -> dict[str, object]:
             project_state=(
                 str(payload["project_state"]) if payload.get("project_state") is not None else None
             ),
+            parent_section_label=str(payload.get("parent_section_label") or ""),
+            source_target_key=str(payload.get("source_target_key") or ""),
+            observed_phase_context=str(payload.get("observed_phase_context") or "unknown"),
+            original_file_name=str(payload.get("original_file_name") or ""),
         )
         return {
             "command": command,

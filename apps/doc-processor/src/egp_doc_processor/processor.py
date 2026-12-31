@@ -22,6 +22,10 @@ class DocumentProcessor:
         source_status_text: str = "",
         source_page_text: str = "",
         project_state: ProjectState | str | None = None,
+        parent_section_label: str = "",
+        source_target_key: str = "",
+        observed_phase_context: str | None = None,
+        original_file_name: str = "",
     ) -> DocumentClassification:
         return classify_artifact(
             file_name=file_name,
@@ -29,6 +33,10 @@ class DocumentProcessor:
             source_status_text=source_status_text,
             source_page_text=source_page_text,
             project_state=project_state,
+            parent_section_label=parent_section_label,
+            source_target_key=source_target_key,
+            observed_phase_context=observed_phase_context,
+            original_file_name=original_file_name,
         )
 
     def process_artifact(
@@ -40,6 +48,10 @@ class DocumentProcessor:
         source_status_text: str = "",
         source_page_text: str = "",
         project_state: ProjectState | str | None = None,
+        parent_section_label: str = "",
+        source_target_key: str = "",
+        observed_phase_context: str | None = None,
+        original_file_name: str = "",
         old_file_name: str | None = None,
         old_file_bytes: bytes | None = None,
         old_sha256: str | None = None,
@@ -53,6 +65,10 @@ class DocumentProcessor:
             source_status_text=source_status_text,
             source_page_text=source_page_text,
             project_state=project_state,
+            parent_section_label=parent_section_label,
+            source_target_key=source_target_key,
+            observed_phase_context=observed_phase_context,
+            original_file_name=original_file_name,
         )
         artifact_sha256 = hash_file(file_bytes)
         result: dict[str, object] = {
@@ -61,6 +77,9 @@ class DocumentProcessor:
                 "document_type": classification.document_type.value,
                 "document_phase": classification.document_phase.value,
                 "matched_markers": list(classification.matched_markers),
+                "provenance_scope": classification.provenance_scope,
+                "unknown_reason": classification.unknown_reason,
+                "conflict_reasons": list(classification.conflict_reasons),
             },
         }
         if (

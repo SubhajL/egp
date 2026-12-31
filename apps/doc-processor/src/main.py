@@ -37,6 +37,14 @@ def main(stdin_text: str | None = None) -> None:
         source_status_text=str(payload.get("source_status_text") or ""),
         source_page_text=str(payload.get("source_page_text") or ""),
         project_state=payload.get("project_state"),
+        parent_section_label=str(payload.get("parent_section_label") or ""),
+        source_target_key=str(payload.get("source_target_key") or ""),
+        observed_phase_context=(
+            str(payload["observed_phase_context"])
+            if payload.get("observed_phase_context") is not None
+            else None
+        ),
+        original_file_name=str(payload.get("original_file_name") or ""),
         old_file_name=(
             str(payload["old_file_name"])
             if payload.get("old_file_name") is not None

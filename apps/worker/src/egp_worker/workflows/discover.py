@@ -57,6 +57,10 @@ from egp_shared_types.enums import (
 )
 from egp_shared_types.exact_canary import ExactIngestionCanaryTarget
 from egp_worker.browser_downloads import ingest_downloaded_documents
+from egp_worker.workflows.document_ingest import (
+    reconstruct_collection_for_ingest,
+    sanitize_task_payload,
+)
 from egp_worker.browser_discovery import (
     BrowserStartError,
     BrowserDiscoverySettings,
@@ -65,7 +69,6 @@ from egp_worker.browser_discovery import (
     SearchPageStateError,
     crawl_live_discovery,
 )
-from egp_worker.json_safety import make_json_safe
 from egp_worker.project_event_sink import (
     ProjectEventSink,
     create_project_event_sink,
@@ -333,26 +336,7 @@ def _authorize_discovery_request(
 
 
 def _task_safe_payload(discovered: dict[str, object]) -> dict[str, object]:
-    safe_payload = make_json_safe(discovered)
-    if not isinstance(safe_payload, dict):
-        return {"value": safe_payload}
-    downloaded_documents = list(discovered.get("downloaded_documents") or [])
-    if downloaded_documents:
-        safe_payload["downloaded_documents"] = [
-            {
-                "file_name": str(document.get("file_name") or ""),
-                "source_label": str(document.get("source_label") or ""),
-                "source_status_text": str(document.get("source_status_text") or ""),
-                "source_page_text": str(document.get("source_page_text") or ""),
-                "project_state": (
-                    str(document["project_state"])
-                    if document.get("project_state") is not None
-                    else None
-                ),
-            }
-            for document in downloaded_documents
-        ]
-    return safe_payload
+    return sanitize_task_payload(discovered)
 
 
 def _mark_live_document_collection_deferred(
@@ -1093,12 +1077,7 @@ def run_discover_workflow(
                 raw_snapshot=safe_discovered,
             )
             project = project_event_sink.record_discovery(event)
-            raw_downloaded = discovered.get("downloaded_documents")
-            downloaded_documents = (
-                raw_downloaded
-                if isinstance(raw_downloaded, DocumentCollectionResult)
-                else list(raw_downloaded or [])
-            )
+            downloaded_documents = reconstruct_collection_for_ingest(discovered)
             capture_execution_sink: list[object] = []
             capture_operation_id: str | None = None
             capture_operation_failed = False

@@ -12,18 +12,19 @@ except (
         raise ModuleNotFoundError("playwright is required for live browser close checks")
 
 
-from egp_crawler_core.document_collection import DocumentCollectionResult
-
 from .browser_discovery import (
+    DOCUMENT_COLLECTION_FAILED,
+    DOCUMENT_COLLECTION_FAILED_REASON,
+    DOCUMENT_COLLECTION_TIMEOUT,
+    DOCUMENT_COLLECTION_TIMEOUT_REASON,
     MAIN_PAGE_URL,
     NEXT_PAGE_SELECTOR,
     SEARCH_URL,
     BrowserDiscoverySettings,
     _build_source_page_text,
     _logged_sleep,
-    _mark_document_collection_status,
     _open_project_from_results_cell,
-    _resolve_document_collection_outcome,
+    _project_downloaded_documents_to_payload,
     click_search_button,
     clear_search,
     connect_playwright_to_chrome,
@@ -263,28 +264,47 @@ def _collect_documents_for_observation(
         or len(cells) <= view_index
         or not _open_project_from_results_cell(page, cells[view_index])
     ):
-        return {**observation, "downloaded_documents": []}
+        return _project_downloaded_documents_to_payload(
+            observation,
+            [],
+            include_collection_status=True,
+            status_override=DOCUMENT_COLLECTION_FAILED,
+            reason_override="project_detail_open_failed",
+        )
     try:
-        downloaded_documents = collect_downloaded_documents(
-            page,
-            source_status_text=str(observation.get("source_status_text") or ""),
-            source_page_text=_build_source_page_text(page),
-            project_state=(
-                str(project["project_state"]) if project.get("project_state") is not None else None
-            ),
-        )
-        collection_status, collection_reason = _resolve_document_collection_outcome(
-            downloaded_documents
-        )
-        updated = _mark_document_collection_status(
-            {**observation, "downloaded_documents": downloaded_documents},
-            status=collection_status,
-            reason=collection_reason,
-            target_outcomes=(
-                [outcome.to_summary_dict() for outcome in downloaded_documents.target_outcomes]
-                if isinstance(downloaded_documents, DocumentCollectionResult)
-                else None
-            ),
+        try:
+            downloaded_documents = collect_downloaded_documents(
+                page,
+                source_status_text=str(observation.get("source_status_text") or ""),
+                source_page_text=_build_source_page_text(page),
+                project_state=(
+                    str(project["project_state"])
+                    if project.get("project_state") is not None
+                    else None
+                ),
+            )
+        except TimeoutError as exc:
+            return _project_downloaded_documents_to_payload(
+                observation,
+                [],
+                include_collection_status=True,
+                status_override=DOCUMENT_COLLECTION_TIMEOUT,
+                reason_override=DOCUMENT_COLLECTION_TIMEOUT_REASON,
+                error_override=str(exc),
+            )
+        except Exception as exc:
+            return _project_downloaded_documents_to_payload(
+                observation,
+                [],
+                include_collection_status=True,
+                status_override=DOCUMENT_COLLECTION_FAILED,
+                reason_override=DOCUMENT_COLLECTION_FAILED_REASON,
+                error_override=str(exc),
+            )
+        updated = _project_downloaded_documents_to_payload(
+            observation,
+            downloaded_documents,
+            include_collection_status=True,
         )
         return updated
     finally:
