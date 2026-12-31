@@ -26,15 +26,14 @@ from egp_crawler_core.profile_lock import (
     release_profile_lock,
 )
 
+from . import browser_discovery as _browser_discovery
 from .browser_discovery import (
     MAIN_PAGE_URL,
     SEARCH_URL,
     BrowserDiscoverySettings,
-    _wait_for_search_controls_ready,
     connect_playwright_to_chrome,
     launch_real_chrome,
     safe_shutdown,
-    wait_for_cloudflare_or_operator,
 )
 
 
@@ -139,19 +138,25 @@ def warm_page(
     page,
     settings: BrowserDiscoverySettings,
     *,
-    wait=wait_for_cloudflare_or_operator,
-    controls_ready=_wait_for_search_controls_ready,
+    wait=None,
+    controls_ready=None,
 ) -> None:
     """Navigate e-GP and REQUIRE Cloudflare clearance at each step.
 
     Raises ``RuntimeError`` if the search controls never become ready, so an
     unwarmed profile is never reported as warmed.
     """
+    wait_fn = _browser_discovery.wait_for_cloudflare_or_operator if wait is None else wait
+    controls_ready_fn = (
+        _browser_discovery._wait_for_search_controls_ready
+        if controls_ready is None
+        else controls_ready
+    )
     for url in (MAIN_PAGE_URL, SEARCH_URL):
         page.goto(url, timeout=settings.nav_timeout_ms, wait_until="domcontentloaded")
-        if not wait(page, settings, require_search_controls=url == SEARCH_URL):
+        if not wait_fn(page, settings, require_search_controls=url == SEARCH_URL):
             raise RuntimeError(f"warm-up failed: Cloudflare not cleared on {url}")
-        if url == SEARCH_URL and not controls_ready(page, settings.nav_timeout_ms):
+        if url == SEARCH_URL and not controls_ready_fn(page, settings.nav_timeout_ms):
             raise RuntimeError("warm-up failed: search controls not enabled")
 
 
@@ -191,10 +196,12 @@ def run_profile_warmup(
     pw = None
     browser = None
     proc = None
+    uninstall_fence = None
     try:
         proc = launch_real_chrome(settings, clear_singleton_locks=True)
         pw = sync_playwright().start()
         browser, page = connect_playwright_to_chrome(pw, settings)
+        uninstall_fence = _browser_discovery.install_allowed_navigation_fence(page)
         warm_page(page, settings)
         if warm_seconds > 0:
             time.sleep(warm_seconds)
@@ -202,6 +209,11 @@ def run_profile_warmup(
         print(f"{status_prefix}_OK profile={settings.browser_profile_dir}", flush=True)
         return True
     finally:
+        if uninstall_fence is not None:
+            try:
+                uninstall_fence()
+            except Exception:
+                pass
         safe_shutdown(browser=browser, pw=pw, chrome_proc=proc)
         if acquire_lock:
             release_profile_lock(lock_handle)

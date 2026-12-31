@@ -20,9 +20,8 @@ see precisely why each was dropped. See the unified plan:
 
 This is a DIAGNOSTIC, not product code. Read-only against e-GP.
 
-CAVEAT: it launches a real Chrome on the persistent profile. Stop the keep-warm
-Chrome/timer first, or pass --profile-dir pointing at a *copy* of the profile, to
-avoid a singleton-profile conflict.
+CAVEAT: ordinary diagnostic mode requires an isolated browser profile and an
+unoccupied CDP port (never use ``--attach`` against a warmed/production Chrome).
 """
 
 from __future__ import annotations
@@ -32,13 +31,20 @@ import datetime
 import json
 import os
 import re
+import secrets
 import stat
-import time
+import sys
+import time  # noqa: F401 - preserved for test monkeypatch compatibility
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
+from egp_crawler_core.document_collection import (
+    sanitize_failure_reason,
+    sanitize_provenance_text,
+)
 from egp_crawler_core.profile_lock import acquire_profile_lock, release_profile_lock
 from egp_worker import browser_discovery as bd
 from egp_worker.browser_discovery import (
@@ -49,6 +55,40 @@ from egp_worker.browser_discovery import (
 from egp_crawler_core.invitation_rules import is_invitation_stage_status
 from egp_shared_types.enums import DiscoveryPaginationOutcome
 from egp_shared_types.exact_canary import ExactIngestionCanaryTarget
+
+
+ORDINARY_REPORT_SCHEMA_VERSION = 2
+
+_ORDINARY_ALLOWED_REASONS: frozenset[str] = frozenset(
+    {
+        "keyword_no_results",
+        "next_control_absent",
+        "next_control_disabled",
+        "max_pages_reached",
+        "next_control_hidden",
+        "next_click_failed",
+        "page_change_timeout",
+        "unexpected_no_results",
+        "site_error",
+        "pagination_incomplete_vs_found_count",
+        "pagination_terminal_missing",
+        "page_sequence_not_contiguous",
+        "max_pages_before_cap",
+        "cdp_port_occupied",
+        "profile_locked",
+        "chrome_launch_failed",
+        "browser_start_failed",
+        "navigation_timeout",
+        "diagnostic_failed",
+        "browser_close_failed",
+        "playwright_stop_failed",
+        "chrome_terminate_failed",
+        "chrome_still_alive",
+        "owned_page_close_failed",
+        "profile_unlock_failed",
+        *(reason.value for reason in bd.SearchFailureReason),
+    }
+)
 
 
 KNOWN_MISSED_DEFAULT = [
@@ -148,19 +188,22 @@ def _parsed_page(page_or_snapshot) -> ParsedResultsPage:
 
 
 def _dump_headers(page_or_snapshot) -> list[str]:
-    return list(_parsed_page(page_or_snapshot).headers)
+    return [
+        sanitize_provenance_text(header, maximum=120)
+        for header in _parsed_page(page_or_snapshot).headers
+    ]
 
 
 def _dump_rows(page_or_snapshot) -> list[dict]:
     parsed = _parsed_page(page_or_snapshot)
     out: list[dict] = []
     for row in parsed.rows:
-        cell_texts = list(row.cell_texts)
-        status_text = row.source_status_text
-        project_name = row.project_name
-        organization = row.organization_name
-        project_number = row.project_number or ""
-        full_text = " ".join(cell_texts)
+        cell_texts = [sanitize_provenance_text(c, maximum=240) for c in row.cell_texts]
+        status_text = sanitize_provenance_text(row.source_status_text, maximum=160)
+        project_name = sanitize_provenance_text(row.project_name, maximum=240)
+        organization = sanitize_provenance_text(row.organization_name, maximum=200)
+        project_number = sanitize_provenance_text(row.project_number or "", maximum=40)
+        full_text = sanitize_provenance_text(" ".join(cell_texts), maximum=400)
         passes_status = bd.status_matches_target(status_text) if status_text else False
         persist_ok = is_invitation_stage_status(status_text)
         skip_hit = row.skip_keyword_hit
@@ -182,7 +225,7 @@ def _dump_rows(page_or_snapshot) -> list[dict]:
                 ),
                 "skip_keyword_hit": skip_hit,
                 "eligible": bool(passes_status and not skip_hit),
-                "full_text_sample": full_text[:400],
+                "full_text_sample": full_text,
             }
         )
     return out
@@ -198,9 +241,17 @@ def _results_found_count(page) -> str | None:
     return match.group(1) if match else None
 
 
+def _parse_found_count_int(value: str | None) -> int | None:
+    if not value:
+        return None
+    try:
+        return int(str(value).replace(",", "").strip())
+    except ValueError:
+        return None
+
+
 def _dump_all_tables(page) -> list[dict]:
-    """Dump EVERY <table> so we can see if find_results_table picked the wrong one
-    (e.g. a 1-row summary table while the real 10-row results table sits elsewhere)."""
+    """Summarize EVERY <table> structurally without dumping unrelated raw cell contents."""
     out: list[dict] = []
     try:
         tables = page.query_selector_all("table")
@@ -208,7 +259,10 @@ def _dump_all_tables(page) -> list[dict]:
         tables = []
     for idx, table in enumerate(tables):
         try:
-            ths = [_safe_text(th) for th in table.query_selector_all("th")]
+            ths = [
+                sanitize_provenance_text(_safe_text(th), maximum=80)
+                for th in table.query_selector_all("th")
+            ]
         except Exception:
             ths = []
         try:
@@ -219,21 +273,12 @@ def _dump_all_tables(page) -> list[dict]:
             matches = bool(bd._table_matches_results_headers(table))
         except Exception:
             matches = False
-        first_row_cells: list[str] = []
-        if body_rows:
-            try:
-                first_row_cells = [
-                    _safe_text(c) for c in body_rows[0].query_selector_all("td")
-                ]
-            except Exception:
-                first_row_cells = []
         out.append(
             {
                 "table_index": idx,
                 "matches_results_headers": matches,
                 "tbody_row_count": len(body_rows),
                 "header_ths": ths,
-                "first_row_cells": first_row_cells,
             }
         )
     return out
@@ -244,8 +289,15 @@ def _advance_page(
     settings: BrowserDiscoverySettings,
     *,
     page_num: int,
+    expected_scope: str | None = None,
 ) -> PaginationAdvanceResult:
     """Advance using the production typed pagination state machine."""
+    if expected_scope is not None and bd._callable_accepts_argument(
+        bd.advance_results_page, "expected_scope"
+    ):
+        return bd.advance_results_page(
+            page, settings, page_num=page_num, expected_scope=expected_scope
+        )
     return bd.advance_results_page(page, settings, page_num=page_num)
 
 
@@ -459,79 +511,108 @@ def _run_observation_canary(
     return 0 if success and not errors else 1
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Read-only e-GP search-row diagnostic."
-    )
-    parser.add_argument("--keyword", default="วิเคราะห์ข้อมูล")
-    parser.add_argument("--max-pages", type=int, default=15)
-    parser.add_argument(
-        "--target-file",
-        type=Path,
-        default=None,
-        help="Private exact-canary target file used by observation-canary.",
-    )
-    parser.add_argument("--profile-dir", default=None)
-    parser.add_argument("--chrome-path", default=None)
-    parser.add_argument("--cdp-port", default=None)
-    parser.add_argument(
-        "--expect",
-        nargs="*",
-        default=KNOWN_MISSED_DEFAULT,
-        help="Project numbers to highlight (default: the 5 known-missed).",
-    )
-    parser.add_argument("--out-dir", default="artifacts/diagnostics")
-    parser.add_argument(
-        "--attach",
-        action="store_true",
-        help="Connect to an already-running warmed Chrome (CDP) instead of launching one. "
-        "Use this when the keep-warm Chrome is up to avoid a profile-lock conflict.",
-    )
-    parser.add_argument(
-        "--observation-canary",
-        action="store_true",
-        help="Run the identifier-free, non-persisting browser observation canary.",
-    )
-    parser.add_argument(
-        "--receipt",
-        default=None,
-        help="Path for the bounded observation-canary receipt.",
-    )
-    args = parser.parse_args(argv)
+def _normalize_ordinary_reason(raw_reason: str | None) -> str:
+    candidate = str(raw_reason or "").strip()
+    if candidate in _ORDINARY_ALLOWED_REASONS:
+        return candidate
+    sanitized = sanitize_failure_reason(candidate)
+    if sanitized in _ORDINARY_ALLOWED_REASONS:
+        return sanitized
+    return "diagnostic_failed"
 
-    if args.observation_canary:
-        if args.profile_dir is not None:
-            parser.error("--observation-canary cannot override --profile-dir")
-        if args.attach:
-            parser.error("--observation-canary cannot be used with --attach")
-        if args.target_file is None:
-            parser.error("--observation-canary requires --target-file")
-        if not args.receipt:
-            parser.error("--observation-canary requires --receipt")
-        if args.max_pages != OBSERVATION_MAX_PAGES:
-            parser.error("--observation-canary requires --max-pages 15")
-        release_sha = os.environ.get("EGP_RELEASE_SHA", "")
-        if not re.fullmatch(r"[0-9a-f]{40}", release_sha):
-            parser.error(
-                "--observation-canary requires a 40-character lower-hex EGP_RELEASE_SHA"
-            )
+
+def _write_private_json_atomic(out_dir: Path, payload: Mapping[str, object]) -> Path:
+    """Write a private ``0o600`` JSON report atomically to a unique filename."""
+    if out_dir.is_symlink():
+        raise OSError("refusing to write diagnostic report into symlinked out_dir")
+    if out_dir.exists():
+        dir_stat = os.lstat(out_dir)
+        if not stat.S_ISDIR(dir_stat.st_mode) or stat.S_ISLNK(dir_stat.st_mode):
+            raise OSError("out_dir is not a real directory")
+    else:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if out_dir.is_symlink():
+            raise OSError("refusing to write diagnostic report into symlinked out_dir")
+
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d-%H%M%S-%f")
+    nonce = secrets.token_hex(4)
+    final_path = out_dir / f"search_rows_{stamp}_{nonce}.json"
+    tmp_path = out_dir / f".search_rows_{stamp}_{nonce}.tmp"
+
+    if final_path.is_symlink() or final_path.exists():
+        raise FileExistsError(
+            f"refusing to overwrite existing report {final_path.name}"
+        )
+
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(os.fspath(tmp_path), open_flags, 0o600)
+        os.fchmod(fd, 0o600)
+        view = memoryview(encoded)
+        total_written = 0
+        while total_written < len(view):
+            written = os.write(fd, view[total_written:])
+            if written <= 0:
+                raise OSError("short write while publishing diagnostic report")
+            total_written += written
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, final_path)
+        meta = os.lstat(final_path)
+        if not stat.S_ISREG(meta.st_mode) or stat.S_IMODE(meta.st_mode) != 0o600:
+            raise OSError("published diagnostic report failed private mode check")
+        return final_path
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
-            target = _read_exact_canary_target(args.target_file)
-        except ValueError as exc:
-            parser.error(str(exc))
-        return _run_observation_canary(args, release_sha=release_sha, target=target)
+            if tmp_path.exists() or tmp_path.is_symlink():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
+
+def _run_ordinary_diagnostic(args: argparse.Namespace) -> int:
+    """Run an isolated, truthful ordinary read-only diagnostic."""
     settings = _build_settings(args)
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out_path = out_dir / f"search_rows_{stamp}.json"
-
-    report: dict = {
-        "keyword": args.keyword,
-        "max_pages": args.max_pages,
+    entry_strategy = args.entry_strategy or bd.EntryStrategy.DIRECT_ANNOUNCEMENT.value
+    declared_scope = {
+        "keyword": str(args.keyword),
+        "max_pages": int(args.max_pages),
+        "entry_strategy": entry_strategy,
+        "year": str(args.year).strip() if args.year is not None else None,
+    }
+    observed_scope: dict[str, object] = {
+        "observed_keyword": "",
+        "requested_year": declared_scope["year"],
+        "observed_year": None,
+        "year_filter_status": (
+            "unavailable" if declared_scope["year"] is not None else "not_requested"
+        ),
+        "url_host_path": "",
+    }
+    report: dict[str, object] = {
+        "schema_version": ORDINARY_REPORT_SCHEMA_VERSION,
+        "report_kind": "ordinary_diagnostic",
+        "outcome": "failed",
+        "reason": "diagnostic_failed",
+        "coverage": "unavailable",
+        "declared_scope": declared_scope,
+        "observed_scope": observed_scope,
+        "keyword": str(args.keyword),
+        "max_pages": int(args.max_pages),
         "cdp_port": settings.cdp_port,
-        "profile_dir": str(settings.browser_profile_dir),
+        "page_sequence": [],
+        "terminal_pagination_reason": None,
+        "cleanup_errors": [],
         "pages": [],
         "status_buckets": {},
         "totals": {},
@@ -540,74 +621,347 @@ def main(argv: list[str] | None = None) -> int:
     }
     status_counter: Counter[str] = Counter()
     all_rows: list[dict] = []
+    page_sequence: list[int] = []
+    outcome = "failed"
+    reason = "diagnostic_failed"
+    coverage = "unavailable"
+    terminal_pagination_reason: str | None = None
+    error_text: str | None = None
+    cleanup_errors: list[str] = []
 
     pw = browser = chrome_proc = None
-    try:
-        if not args.attach:
-            chrome_proc = bd.launch_real_chrome(settings, clear_singleton_locks=True)
-        pw = sync_playwright().start()
-        browser, page = bd.connect_playwright_to_chrome(pw, settings)
-        bd._goto_with_recovery(page, bd.MAIN_PAGE_URL, settings)
-        time.sleep(3)
-        bd.wait_for_cloudflare(page, settings.cloudflare_timeout_ms)
-        bd._goto_with_recovery(page, bd.SEARCH_URL, settings)
-        time.sleep(5)
-        bd.wait_for_cloudflare(page, settings.cloudflare_timeout_ms)
+    profile_lock = None
+    uninstall_fence = None
+    owned_pages: list[object] = []
+    owns_process_group = False
 
-        bd.search_keyword(page, args.keyword, settings)
-        if bd.is_no_results_page(page):
-            report["error"] = "no_results_page"
-            print(
-                f"[diagnose] e-GP reported NO RESULTS for {args.keyword!r}", flush=True
-            )
+    def _apply_scope(scope_obj: object | None) -> None:
+        if scope_obj is None:
+            return
+        raw_obs_year = getattr(scope_obj, "observed_year", None)
+        safe_obs_year = (
+            sanitize_provenance_text(raw_obs_year, maximum=32) or None
+            if raw_obs_year is not None
+            else None
+        )
+        observed_scope.update(
+            {
+                "observed_keyword": sanitize_provenance_text(
+                    getattr(scope_obj, "observed_keyword", ""), maximum=200
+                ),
+                "requested_year": getattr(scope_obj, "requested_year", None),
+                "observed_year": safe_obs_year,
+                "year_filter_status": str(
+                    getattr(scope_obj, "year_filter_status", "not_requested")
+                ),
+                "url_host_path": bd.sanitize_url_host_path(
+                    getattr(scope_obj, "url_host_path", "")
+                ),
+            }
+        )
+
+    try:
+        if bd.wait_for_local_tcp_listen(
+            "127.0.0.1", settings.cdp_port, timeout_seconds=0.05
+        ):
+            reason = "cdp_port_occupied"
+            error_text = f"cdp_port_occupied:{settings.cdp_port}"
         else:
-            page_num = 1
-            while page_num <= args.max_pages:
-                parsed = bd.parse_results_page(page)
-                headers = _dump_headers(parsed) if page_num == 1 else None
-                rows = _dump_rows(parsed)
-                all_tables = _dump_all_tables(page)
-                found_count = _results_found_count(page)
-                all_rows.extend(rows)
-                eligible = sum(1 for r in rows if r["eligible"])
-                divergent = sum(
-                    1 for r in rows if r["status_filter_vs_persist_divergence"]
+            try:
+                profile_lock = acquire_profile_lock(settings.browser_profile_dir)
+            except Exception:
+                reason = "profile_locked"
+                error_text = "profile_locked"
+
+        if error_text is None:
+            try:
+                launch_kwargs: dict[str, object] = {"clear_singleton_locks": False}
+                if bd._callable_accepts_argument(
+                    bd.launch_real_chrome, "start_new_session"
+                ):
+                    launch_kwargs["start_new_session"] = True
+                    owns_process_group = True
+                if bd._callable_accepts_argument(
+                    bd.launch_real_chrome, "verify_port_free"
+                ):
+                    launch_kwargs["verify_port_free"] = True
+                chrome_proc = bd.launch_real_chrome(settings, **launch_kwargs)
+            except Exception as exc:
+                msg = sanitize_provenance_text(str(exc), maximum=200)
+                if "cdp_port_occupied" in msg:
+                    reason = "cdp_port_occupied"
+                    error_text = "cdp_port_occupied"
+                else:
+                    reason = "chrome_launch_failed"
+                    error_text = f"chrome_launch_failed: {msg}"
+
+        if error_text is None and chrome_proc is not None:
+            poll_fn = getattr(chrome_proc, "poll", None)
+            if callable(poll_fn) and poll_fn() is not None:
+                reason = "chrome_launch_failed"
+                error_text = "chrome_process_exited_before_cdp_connect"
+
+        if error_text is None:
+            try:
+                pw = sync_playwright().start()
+                browser, page = bd.connect_playwright_to_chrome(pw, settings)
+                uninstall_fence = bd.install_allowed_navigation_fence(page)
+            except Exception as exc:
+                reason = "browser_start_failed"
+                error_text = sanitize_provenance_text(
+                    f"{type(exc).__name__}: {exc}", maximum=240
                 )
-                for r in rows:
-                    status_counter[r["status_cell_idx4"] or "<empty>"] += 1
-                page_entry = {
-                    "page_num": page_num,
-                    "egp_results_found_count": found_count,
-                    "matched_table_row_count": len(rows),
-                    "eligible_count": eligible,
-                    "divergent_count": divergent,
-                    "all_tables": all_tables,
-                    "rows": rows,
-                }
-                if headers is not None:
-                    page_entry["detected_headers"] = headers
-                report["pages"].append(page_entry)
-                tables_brief = " ".join(
-                    f"t{t['table_index']}:{t['tbody_row_count']}r{'*' if t['matches_results_headers'] else ''}"
-                    for t in all_tables
-                )
+
+        if error_text is None:
+            nav_result = bd.navigate_to_procurement_search(
+                page,
+                settings,
+                strategy=entry_strategy,
+                expected_year=declared_scope["year"],
+                requested_keyword=str(args.keyword),
+            )
+            active_page = nav_result.active_page
+            if nav_result.opened_popup is not None:
+                owned_pages.append(nav_result.opened_popup)
+            _apply_scope(nav_result.observed_scope)
+
+            verified = bd.search_keyword(
+                active_page,
+                args.keyword,
+                settings,
+                expected_year=declared_scope["year"],
+            )
+            _apply_scope(getattr(verified, "scope", None))
+
+            is_empty = (
+                verified is not None
+                and getattr(verified, "state", None) == "no_results"
+            ) or bd.is_no_results_page(active_page)
+            if is_empty:
+                outcome = "success"
+                reason = "keyword_no_results"
+                coverage = "complete"
+                terminal_pagination_reason = "keyword_no_results"
+                error_text = None
                 print(
-                    f"[diagnose] page {page_num}: egp_found={found_count} "
-                    f"matched_table_rows={len(rows)} eligible={eligible} "
-                    f"divergent={divergent} | tables[{tables_brief}] (*=matched)",
+                    f"[diagnose] verified no results for "
+                    f"{sanitize_provenance_text(args.keyword, maximum=120)!r}",
                     flush=True,
                 )
-                advance = _advance_page(page, settings, page_num=page_num)
-                page_entry["pagination_outcome"] = advance.outcome.value
-                if advance.outcome is not DiscoveryPaginationOutcome.ADVANCED:
+            else:
+                page_num = 1
+                first_found_count_int: int | None = None
+                loop_terminated_explicitly = False
+                while page_num <= args.max_pages:
+                    if bd.parse_results_page is bd._DEFAULT_PARSE_RESULTS_PAGE:
+                        _, parsed = bd._parse_results_page_strict(active_page)
+                    else:
+                        parsed = bd.parse_results_page(active_page)
+                    if not parsed.headers or not parsed.rows:
+                        raise bd.SearchPageStateError(
+                            f"results page {page_num} missing headers or rows",
+                            reason=bd.SearchFailureReason.RESULTS_SCHEMA_MISMATCH,
+                            stage=bd.SearchStage.RESULTS,
+                        )
+                    headers = _dump_headers(parsed) if page_num == 1 else None
+                    rows = _dump_rows(parsed)
+                    all_tables = _dump_all_tables(active_page)
+                    found_count = _results_found_count(active_page)
+                    if page_num == 1:
+                        first_found_count_int = _parse_found_count_int(found_count)
+                    all_rows.extend(rows)
+                    eligible = sum(1 for r in rows if r["eligible"])
+                    divergent = sum(
+                        1 for r in rows if r["status_filter_vs_persist_divergence"]
+                    )
+                    for r in rows:
+                        status_counter[r["status_cell_idx4"] or "<empty>"] += 1
+                    page_entry: dict[str, object] = {
+                        "page_num": page_num,
+                        "egp_results_found_count": found_count,
+                        "matched_table_row_count": len(rows),
+                        "eligible_count": eligible,
+                        "divergent_count": divergent,
+                        "all_tables": all_tables,
+                        "rows": rows,
+                    }
+                    if headers is not None:
+                        page_entry["detected_headers"] = headers
+                    report["pages"].append(page_entry)
+                    page_sequence.append(page_num)
+                    tables_brief = " ".join(
+                        f"t{t['table_index']}:{t['tbody_row_count']}r"
+                        f"{'*' if t['matches_results_headers'] else ''}"
+                        for t in all_tables
+                    )
+                    print(
+                        f"[diagnose] page {page_num}: egp_found={found_count} "
+                        f"matched_table_rows={len(rows)} eligible={eligible} "
+                        f"divergent={divergent} | tables[{tables_brief}] (*=matched)",
+                        flush=True,
+                    )
+                    advance = _advance_page(
+                        active_page,
+                        settings,
+                        page_num=page_num,
+                        expected_scope=str(args.keyword),
+                    )
+                    page_entry["pagination_outcome"] = advance.outcome.value
+                    terminal_pagination_reason = advance.outcome.value
+                    if advance.outcome is DiscoveryPaginationOutcome.ADVANCED:
+                        if advance.next_page_num != page_num + 1:
+                            outcome = "partial"
+                            coverage = "incomplete"
+                            reason = "page_sequence_not_contiguous"
+                            error_text = (
+                                f"page_sequence_not_contiguous: expected {page_num + 1}, "
+                                f"got {advance.next_page_num}"
+                            )
+                            loop_terminated_explicitly = True
+                            break
+                        page_num = advance.next_page_num
+                        terminal_pagination_reason = None
+                        continue
+                    loop_terminated_explicitly = True
+                    if advance.outcome is DiscoveryPaginationOutcome.MAX_PAGES_REACHED:
+                        if page_num < args.max_pages:
+                            outcome = "partial"
+                            coverage = "incomplete"
+                            reason = "max_pages_before_cap"
+                            error_text = (
+                                f"max_pages_before_cap: stopped at page {page_num} "
+                                f"before max_pages={args.max_pages}"
+                            )
+                        else:
+                            outcome = "success"
+                            coverage = "bounded"
+                            reason = "max_pages_reached"
+                            error_text = None
+                        break
+                    if advance.outcome in {
+                        DiscoveryPaginationOutcome.NEXT_CONTROL_ABSENT,
+                        DiscoveryPaginationOutcome.NEXT_CONTROL_DISABLED,
+                    }:
+                        if (
+                            first_found_count_int is not None
+                            and first_found_count_int > len(all_rows)
+                        ):
+                            outcome = "partial"
+                            coverage = "incomplete"
+                            reason = "pagination_incomplete_vs_found_count"
+                            error_text = (
+                                f"pagination_incomplete_vs_found_count: "
+                                f"found={first_found_count_int} scanned={len(all_rows)}"
+                            )
+                        else:
+                            outcome = "success"
+                            coverage = "complete"
+                            reason = advance.outcome.value
+                            error_text = None
+                        break
+                    outcome = "partial" if page_sequence else "failed"
+                    coverage = "incomplete" if page_sequence else "unavailable"
+                    reason = advance.outcome.value
+                    error_text = advance.outcome.value
                     break
-                page_num = advance.next_page_num
-    except Exception as exc:  # diagnostic: capture and still write partial report
-        report["error"] = f"{type(exc).__name__}: {exc}"
-        print(f"[diagnose] ERROR: {report['error']}", flush=True)
-    finally:
-        bd.safe_shutdown(browser=browser, pw=pw, chrome_proc=chrome_proc)
 
+                if not loop_terminated_explicitly or (
+                    outcome == "success"
+                    and (
+                        terminal_pagination_reason is None
+                        or terminal_pagination_reason
+                        == DiscoveryPaginationOutcome.ADVANCED.value
+                    )
+                ):
+                    outcome = "partial" if page_sequence else "failed"
+                    coverage = "incomplete" if page_sequence else "unavailable"
+                    reason = "pagination_terminal_missing"
+                    error_text = "pagination_terminal_missing"
+                if (
+                    outcome == "success"
+                    and page_sequence
+                    and page_sequence != list(range(1, len(page_sequence) + 1))
+                ):
+                    outcome = "partial"
+                    coverage = "incomplete"
+                    reason = "page_sequence_not_contiguous"
+                    error_text = "page_sequence_not_contiguous"
+    except bd.SearchPageStateError as exc:
+        outcome = "partial" if page_sequence else "failed"
+        coverage = "incomplete" if page_sequence else "unavailable"
+        reason = _normalize_ordinary_reason(exc.reason.value)
+        error_text = sanitize_provenance_text(str(exc), maximum=240)
+        print(f"[diagnose] ERROR ({reason}): {error_text}", flush=True)
+    except TimeoutError as exc:
+        outcome = "partial" if page_sequence else "failed"
+        coverage = "incomplete" if page_sequence else "unavailable"
+        reason = "navigation_timeout"
+        error_text = sanitize_provenance_text(
+            f"{type(exc).__name__}: {exc}", maximum=240
+        )
+        print(f"[diagnose] ERROR ({reason}): {error_text}", flush=True)
+    except Exception as exc:
+        outcome = "partial" if page_sequence else "failed"
+        coverage = "incomplete" if page_sequence else "unavailable"
+        reason = "diagnostic_failed"
+        error_text = sanitize_provenance_text(
+            f"{type(exc).__name__}: {exc}", maximum=240
+        )
+        print(f"[diagnose] ERROR ({reason}): {error_text}", flush=True)
+    finally:
+        if uninstall_fence is not None:
+            try:
+                uninstall_fence()
+            except Exception:
+                pass
+        if (
+            browser is not None
+            or pw is not None
+            or chrome_proc is not None
+            or owned_pages
+        ):
+            try:
+                cleanup_errors.extend(
+                    bd.close_owned_browser_session(
+                        browser=browser,
+                        pw=pw,
+                        chrome_proc=chrome_proc,
+                        owned_pages=owned_pages,
+                        owns_process_group=owns_process_group,
+                    )
+                )
+            except Exception:
+                cleanup_errors.append("chrome_terminate_failed")
+        if profile_lock is not None:
+            try:
+                release_profile_lock(profile_lock)
+            except Exception:
+                cleanup_errors.append("profile_unlock_failed")
+
+    cleanup_errors = list(dict.fromkeys(cleanup_errors))
+    if cleanup_errors:
+        outcome = "failed"
+        if reason in {
+            "keyword_no_results",
+            "next_control_absent",
+            "next_control_disabled",
+            "max_pages_reached",
+        }:
+            reason = _normalize_ordinary_reason(cleanup_errors[0])
+        if error_text is None:
+            error_text = ",".join(cleanup_errors)
+
+    report["outcome"] = outcome
+    report["reason"] = _normalize_ordinary_reason(reason)
+    report["coverage"] = coverage
+    report["page_sequence"] = list(page_sequence)
+    report["terminal_pagination_reason"] = terminal_pagination_reason
+    report["cleanup_errors"] = cleanup_errors
+    report["error"] = (
+        sanitize_provenance_text(error_text, maximum=240)
+        if error_text is not None
+        else None
+    )
     report["status_buckets"] = dict(status_counter.most_common())
     report["totals"] = {
         "rows_scanned": len(all_rows),
@@ -641,13 +995,24 @@ def main(argv: list[str] | None = None) -> int:
             else {"found_in_scan": False}
         )
 
-    out_path.write_text(
-        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    try:
+        out_path = _write_private_json_atomic(out_dir, report)
+    except Exception as exc:
+        safe_pub_err = sanitize_provenance_text(
+            f"{type(exc).__name__}: {exc}", maximum=200
+        )
+        print(
+            f"[diagnose] ERROR: failed to publish private report: {safe_pub_err}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
 
     print("\n=== SUMMARY ===", flush=True)
     print(
-        f"keyword={args.keyword!r}  rows_scanned={report['totals']['rows_scanned']}  "
+        f"outcome={report['outcome']}  reason={report['reason']}  "
+        f"coverage={report['coverage']}  "
+        f"rows_scanned={report['totals']['rows_scanned']}  "
         f"eligible={report['totals']['eligible']}  "
         f"divergent_row_drops={report['totals']['divergent_row_drops']}  "
         f"skip_hits={report['totals']['skip_keyword_hits']}",
@@ -660,7 +1025,99 @@ def main(argv: list[str] | None = None) -> int:
     for num, info in report["expected_lookup"].items():
         print(f"  {num}: {info}", flush=True)
     print(f"\nfull dump written to: {out_path}", flush=True)
-    return 0
+    return 0 if report["outcome"] == "success" and not cleanup_errors else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Read-only e-GP search-row diagnostic."
+    )
+    parser.add_argument("--keyword", default="วิเคราะห์ข้อมูล")
+    parser.add_argument("--max-pages", type=int, default=15)
+    parser.add_argument(
+        "--entry-strategy",
+        default=None,
+        choices=[strategy.value for strategy in bd.EntryStrategy],
+        help="Ordinary diagnostic entry route strategy (default: direct_announcement).",
+    )
+    parser.add_argument(
+        "--year",
+        default=None,
+        help="Optional expected Buddhist year filter for ordinary diagnostic verification.",
+    )
+    parser.add_argument(
+        "--target-file",
+        type=Path,
+        default=None,
+        help="Private exact-canary target file used by observation-canary.",
+    )
+    parser.add_argument("--profile-dir", default=None)
+    parser.add_argument("--chrome-path", default=None)
+    parser.add_argument("--cdp-port", default=None)
+    parser.add_argument(
+        "--expect",
+        nargs="*",
+        default=KNOWN_MISSED_DEFAULT,
+        help="Project numbers to highlight (default: the 5 known-missed).",
+    )
+    parser.add_argument("--out-dir", default="artifacts/diagnostics")
+    parser.add_argument(
+        "--attach",
+        action="store_true",
+        help="Rejected in both observation-canary and ordinary diagnostic modes; "
+        "ordinary diagnostics require an isolated owned browser session.",
+    )
+    parser.add_argument(
+        "--observation-canary",
+        action="store_true",
+        help="Run the identifier-free, non-persisting browser observation canary.",
+    )
+    parser.add_argument(
+        "--receipt",
+        default=None,
+        help="Path for the bounded observation-canary receipt.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.observation_canary:
+        if args.profile_dir is not None:
+            parser.error("--observation-canary cannot override --profile-dir")
+        if args.attach:
+            parser.error("--observation-canary cannot be used with --attach")
+        if args.entry_strategy is not None:
+            parser.error("--observation-canary cannot be used with --entry-strategy")
+        if args.year is not None:
+            parser.error("--observation-canary cannot be used with --year")
+        if args.target_file is None:
+            parser.error("--observation-canary requires --target-file")
+        if not args.receipt:
+            parser.error("--observation-canary requires --receipt")
+        if args.max_pages != OBSERVATION_MAX_PAGES:
+            parser.error("--observation-canary requires --max-pages 15")
+        release_sha = os.environ.get("EGP_RELEASE_SHA", "")
+        if not re.fullmatch(r"[0-9a-f]{40}", release_sha):
+            parser.error(
+                "--observation-canary requires a 40-character lower-hex EGP_RELEASE_SHA"
+            )
+        try:
+            target = _read_exact_canary_target(args.target_file)
+        except ValueError as exc:
+            parser.error(str(exc))
+        return _run_observation_canary(args, release_sha=release_sha, target=target)
+
+    if args.attach:
+        parser.error(
+            "ordinary diagnostic mode does not permit --attach; "
+            "use an isolated --profile-dir and free --cdp-port"
+        )
+    if args.receipt is not None:
+        parser.error("--receipt is only valid with --observation-canary")
+    if args.target_file is not None:
+        parser.error("--target-file is only valid with --observation-canary")
+    if args.max_pages < 1:
+        parser.error("--max-pages must be >= 1")
+
+    return _run_ordinary_diagnostic(args)
 
 
 if __name__ == "__main__":

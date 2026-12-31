@@ -100,3 +100,65 @@ def test_warm_page_raises_when_search_controls_never_enable(tmp_path) -> None:
             controls_ready=lambda *a, **k: False,
         )
     assert len(page.gotos) == 2
+
+
+def test_warm_page_default_path_rejects_blank_shell_and_honors_dynamic_monkeypatch(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H9: warm_page resolves default readiness callables at call time (not import time)
+    and rejects blank SPA shells / unwarmed pages on the real default path."""
+    from egp_worker import browser_discovery as bd
+
+    class _BlankShellPage(_FakePage):
+        url = "https://www.gprocurement.go.th/new_index.html"
+
+        def query_selector(self, selector: str):
+            return None
+
+        def query_selector_all(self, selector: str):
+            return []
+
+        def inner_text(self, selector: str = "body") -> str:
+            return ""
+
+        def evaluate(self, script: str, *args):
+            # Blank SPA shell: no toast, blank shell True, landing ready False
+            if "ระบบเกิดข้อผิดพลาด" in script:
+                return False
+            if "loadingOnly" in script:
+                return True
+            return False
+
+    settings = warmup_settings_from_env(
+        {"EGP_BROWSER_PERSISTENT_PROFILE_DIR": str(tmp_path)}
+    )
+    fast_settings = bd.BrowserDiscoverySettings(
+        browser_profile_dir=settings.browser_profile_dir,
+        nav_timeout_ms=100,
+        cloudflare_timeout_ms=100,
+        cloudflare_reload_retries=0,
+        cloudflare_operator_wait_timeout_ms=0,
+    )
+    monkeypatch.setattr(bd, "_logged_sleep", lambda *a, **k: None)
+    blank_page = _BlankShellPage()
+    from egp_worker import browser_site_state as site_state
+
+    assert site_state.probe_blank_spa_shell(blank_page) is True
+
+    with pytest.raises(RuntimeError, match="warm-up failed"):
+        warm_page(blank_page, fast_settings)
+    assert len(blank_page.gotos) == 1
+
+    # Also verify dynamic lookup honors monkeypatching browser_discovery after import
+    called: list[bool] = []
+    monkeypatch.setattr(
+        bd,
+        "wait_for_cloudflare_or_operator",
+        lambda page, s, require_search_controls=False: (
+            called.append(require_search_controls) or False
+        ),
+    )
+    page2 = _FakePage()
+    with pytest.raises(RuntimeError, match="warm-up failed"):
+        warm_page(page2, fast_settings)
+    assert called == [False]

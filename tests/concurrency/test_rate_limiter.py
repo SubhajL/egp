@@ -256,9 +256,32 @@ class _FakeGotoPage:
         self.goto_calls.append((url, wait_until, timeout))
 
 
+class _FakeSearchControl:
+    def __init__(self) -> None:
+        self.clicks = 0
+
+    def is_visible(self) -> bool:
+        return True
+
+    def get_attribute(self, name: str):
+        return None
+
+    def click(self, timeout: int | None = None) -> None:
+        self.clicks += 1
+
+
 class _FakeSearchPage:
     def __init__(self) -> None:
         self.evaluate_calls: list[tuple[str, object | None]] = []
+        self.button = _FakeSearchControl()
+        self.input = _FakeSearchControl()
+
+    def query_selector_all(self, selector: str):
+        if "button:has-text('ค้นหา')" in selector:
+            return [self.button]
+        if "input" in selector:
+            return [self.input]
+        return []
 
     def evaluate(self, script: str, arg=None):
         self.evaluate_calls.append((script, arg))
