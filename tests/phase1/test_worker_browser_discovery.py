@@ -100,6 +100,9 @@ class FakeCloudflareButton:
     def __init__(self, *, disabled: bool) -> None:
         self.disabled = disabled
 
+    def is_visible(self) -> bool:
+        return True
+
     def get_attribute(self, name: str):
         if name == "disabled":
             return "" if self.disabled else None
@@ -111,15 +114,25 @@ class FakeCloudflarePage:
         self.enabled_after_reload = enabled_after_reload
         self.reload_calls = 0
         self.goto_calls: list[tuple[str, str | None, int | None]] = []
-        self.url = "https://example.test/announcement"
+        self.url = "https://process5.gprocurement.go.th/egp-agpc01-web/announcement"
+        self._input = FakeSearchInput()
+
+    def _cleared(self) -> bool:
+        return self.reload_calls > 0 and self.enabled_after_reload
 
     def query_selector(self, selector: str):
         if "button:has-text('ค้นหา')" in selector:
-            disabled = self.reload_calls == 0 or not self.enabled_after_reload
-            return FakeCloudflareButton(disabled=disabled)
+            return FakeCloudflareButton(disabled=not self._cleared())
         if "iframe[src*='challenges.cloudflare.com']" in selector:
-            return object()
+            return None if self._cleared() else object()
         return None
+
+    def query_selector_all(self, selector: str):
+        if "button:has-text('ค้นหา')" in selector:
+            return [FakeCloudflareButton(disabled=not self._cleared())]
+        if "input" in selector and self._cleared():
+            return [self._input]
+        return []
 
     def reload(self, wait_until=None, timeout=None):
         self.reload_calls += 1
@@ -134,6 +147,12 @@ class FakeSearchInput:
     def __init__(self, value: str = "") -> None:
         self._value = value
         self.values: list[str] = []
+
+    def is_visible(self) -> bool:
+        return True
+
+    def get_attribute(self, name: str):
+        return None
 
     def click(self) -> None:
         return None
@@ -150,12 +169,20 @@ class FakeSearchPage:
     def __init__(self) -> None:
         self.goto_calls: list[tuple[str, str | None, int | None]] = []
         self.url = "https://process5.gprocurement.go.th/egp-agpc01-web/announcement"
-        self._button = object()
+        self._button = FakeCloudflareButton(disabled=False)
+        self._input = FakeSearchInput()
 
     def query_selector(self, selector: str):
         if "button:has-text('ค้นหา')" in selector:
             return self._button
         return None
+
+    def query_selector_all(self, selector: str):
+        if "button:has-text('ค้นหา')" in selector:
+            return [self._button]
+        if "input" in selector:
+            return [self._input]
+        return []
 
     def wait_for_selector(self, selector: str, timeout: int | None = None):
         if "button:has-text('ค้นหา')" in selector:
@@ -165,6 +192,25 @@ class FakeSearchPage:
     def goto(self, url: str, wait_until=None, timeout=None):
         self.goto_calls.append((url, wait_until, timeout))
         self.url = url
+
+
+def _fake_verified_result(
+    keyword: str = "แพลตฟอร์ม",
+    *,
+    state: str = "rows",
+) -> browser_discovery_module.VerifiedSearchResult:
+    return browser_discovery_module.VerifiedSearchResult(
+        state=state,
+        scope=browser_discovery_module.ObservedSearchScope(
+            observed_keyword=keyword,
+            url_host_path=browser_discovery_module.SEARCH_URL,
+        ),
+        snapshot=browser_discovery_module.ParsedResultsPage(
+            headers=tuple(_results_headers()),
+            rows=(),
+        ),
+        physical_page=1 if state == "rows" else None,
+    )
 
 
 class FakeSearchRecoveryPage:
@@ -622,31 +668,39 @@ def test_results_page_marker_changed_false_when_same() -> None:
     assert results_page_marker_changed(previous, current) is False
 
 
-def test_click_search_button_uses_dom_fallback_before_direct_click() -> None:
+def test_click_search_button_clicks_bound_control_directly() -> None:
     page = FakePage(evaluate_results=[True])
-    stale_button = FakeButton()
+    bound_button = FakeButton()
 
-    click_search_button(page, stale_button, timeout_ms=1234)
+    click_search_button(page, bound_button, timeout_ms=1234)
 
-    assert len(page.evaluate_calls) == 1
-    assert stale_button.click_calls == 0
+    assert bound_button.click_calls == 1
+    assert page.evaluate_calls == []
     assert page.wait_calls == []
 
 
-def test_click_search_button_falls_back_to_selector_when_dom_click_fails() -> None:
-    page = FakePage(evaluate_results=[False])
+def test_click_search_button_reresolves_associated_control_when_button_omitted() -> (
+    None
+):
+    bound_button = FakeButton()
+    bound_input = FakeSearchInput()
+    page = SimpleNamespace(
+        url=browser_discovery_module.SEARCH_URL,
+        query_selector_all=lambda sel: (
+            [bound_button]
+            if "button:has-text('ค้นหา')" in sel
+            else ([bound_input] if "input" in sel else [])
+        ),
+    )
 
     click_search_button(page, None, timeout_ms=4321)
 
-    assert page.wait_calls == [
-        ("button:has-text('ค้นหา'):not(:has-text('ค้นหาขั้นสูง'))", 4321)
-    ]
-    assert page.buttons[0].click_calls == 1
+    assert bound_button.click_calls == 1
 
 
 def test_wait_for_cloudflare_reloads_once_and_then_passes(monkeypatch) -> None:
     page = FakeCloudflarePage(enabled_after_reload=True)
-    clock = iter([0.0, 0.0, 1.0, 2.0, 2.0])
+    clock = iter([0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 2.0])
 
     monkeypatch.setattr(
         "egp_worker.browser_discovery._logged_sleep", lambda *args, **kwargs: None
@@ -762,7 +816,11 @@ def test_search_keyword_retries_from_fresh_search_page_after_cloudflare_failure(
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_ready",
-        lambda page, settings: None,
+        lambda page, settings: _fake_verified_result("ธรรมาภิบาลข้อมูล"),
+    )
+    monkeypatch.setattr(
+        "egp_worker.browser_discovery._wait_for_search_controls_ready",
+        lambda page, timeout_ms: True,
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery._logged_sleep", lambda *args, **kwargs: None
@@ -808,7 +866,11 @@ def test_search_keyword_preserves_clean_page_retry_after_cloudflare_recovery(
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_ready",
-        lambda page, settings: None,
+        lambda page, settings: _fake_verified_result("แพลตฟอร์ม"),
+    )
+    monkeypatch.setattr(
+        "egp_worker.browser_discovery._wait_for_search_controls_ready",
+        lambda page, timeout_ms: True,
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.is_no_results_page",
@@ -849,7 +911,7 @@ def test_search_keyword_waits_for_controls_to_settle_after_cloudflare(
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery._wait_for_search_controls_ready",
-        lambda page, timeout_ms: call_order.append("settle"),
+        lambda page, timeout_ms: call_order.append("settle") or True,
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.find_search_input",
@@ -861,7 +923,7 @@ def test_search_keyword_waits_for_controls_to_settle_after_cloudflare(
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_ready",
-        lambda page, settings: None,
+        lambda page, settings: _fake_verified_result("แพลตฟอร์ม"),
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery._logged_sleep", lambda *args, **kwargs: None
@@ -896,8 +958,12 @@ def test_search_keyword_recovers_from_procurement_detail_page_before_waiting_for
         lambda page, btn=None, timeout_ms=None: None,
     )
     monkeypatch.setattr(
+        "egp_worker.browser_discovery._wait_for_search_controls_ready",
+        lambda page, timeout_ms: True,
+    )
+    monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_ready",
-        lambda page, settings: None,
+        lambda page, settings: _fake_verified_result("แพลตฟอร์ม"),
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery._logged_sleep", lambda *args, **kwargs: None
@@ -933,8 +999,12 @@ def test_search_keyword_raises_on_site_error_toast_after_submit(monkeypatch) -> 
         lambda page, btn=None, timeout_ms=None: None,
     )
     monkeypatch.setattr(
+        "egp_worker.browser_discovery._wait_for_search_controls_ready",
+        lambda page, timeout_ms: True,
+    )
+    monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_ready",
-        lambda page, settings: None,
+        lambda page, settings: _fake_verified_result("แพลตฟอร์ม"),
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.has_site_error_toast",
@@ -983,8 +1053,12 @@ def test_search_keyword_retries_site_error_toast_from_clean_page(monkeypatch) ->
         lambda page, btn=None, timeout_ms=None: None,
     )
     monkeypatch.setattr(
+        "egp_worker.browser_discovery._wait_for_search_controls_ready",
+        lambda page, timeout_ms: True,
+    )
+    monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_ready",
-        lambda page, settings: None,
+        lambda page, settings: _fake_verified_result("แพลตฟอร์ม"),
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.has_site_error_toast",
@@ -1036,8 +1110,12 @@ def test_search_keyword_rejects_stale_results_after_submit(monkeypatch) -> None:
         lambda page, btn=None, timeout_ms=None: None,
     )
     monkeypatch.setattr(
+        "egp_worker.browser_discovery._wait_for_search_controls_ready",
+        lambda page, timeout_ms: True,
+    )
+    monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_ready",
-        lambda page, settings: None,
+        lambda page, settings: _fake_verified_result("แพลตฟอร์ม"),
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.get_results_page_marker",
@@ -1057,6 +1135,14 @@ def test_search_keyword_rejects_stale_results_after_submit(monkeypatch) -> None:
         raising=False,
     )
 
+    monkeypatch.setattr(
+        "egp_worker.browser_discovery._goto_with_recovery",
+        lambda page, url, settings, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "egp_worker.browser_discovery._logged_sleep", lambda *args, **kwargs: None
+    )
+
     with pytest.raises(RuntimeError, match="did not refresh"):
         search_keyword(page, "แพลตฟอร์ม", BrowserDiscoverySettings())
 
@@ -1071,6 +1157,10 @@ def test_search_keyword_accepts_same_keyword_unchanged_results(monkeypatch) -> N
         lambda page, timeout_ms, reload_retries=1: True,
     )
     monkeypatch.setattr(
+        "egp_worker.browser_discovery._wait_for_search_controls_ready",
+        lambda page, timeout_ms: True,
+    )
+    monkeypatch.setattr(
         "egp_worker.browser_discovery.find_search_input", lambda page, btn: search_input
     )
     monkeypatch.setattr(
@@ -1079,7 +1169,7 @@ def test_search_keyword_accepts_same_keyword_unchanged_results(monkeypatch) -> N
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_ready",
-        lambda page, settings: None,
+        lambda page, settings: _fake_verified_result("แพลตฟอร์ม"),
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.get_results_page_marker",
@@ -1104,11 +1194,12 @@ def test_search_keyword_accepts_same_keyword_unchanged_results(monkeypatch) -> N
     assert search_input.values == ["", "แพลตฟอร์ม"]
 
 
-def test_search_keyword_accepts_unchanged_results_matching_keyword_rows(
+def test_search_keyword_rejects_unchanged_results_even_when_rows_mention_keyword(
     monkeypatch,
 ) -> None:
+    """C2: row-title keyword substring matching MUST NOT prove result freshness."""
     page = FakeSearchPage()
-    search_input = FakeSearchInput()
+    search_input = FakeSearchInput(value="คำค้นเก่า")
     same_marker = {
         "active_page": "1",
         "row_count": 3,
@@ -1120,6 +1211,10 @@ def test_search_keyword_accepts_unchanged_results_matching_keyword_rows(
         lambda page, timeout_ms, reload_retries=1: True,
     )
     monkeypatch.setattr(
+        "egp_worker.browser_discovery._wait_for_search_controls_ready",
+        lambda page, timeout_ms: True,
+    )
+    monkeypatch.setattr(
         "egp_worker.browser_discovery.find_search_input", lambda page, btn: search_input
     )
     monkeypatch.setattr(
@@ -1128,7 +1223,7 @@ def test_search_keyword_accepts_unchanged_results_matching_keyword_rows(
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_ready",
-        lambda page, settings: None,
+        lambda page, settings: _fake_verified_result("แพลตฟอร์ม"),
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.get_results_page_marker",
@@ -1148,22 +1243,31 @@ def test_search_keyword_accepts_unchanged_results_matching_keyword_rows(
         raising=False,
     )
 
-    search_keyword(page, "แพลตฟอร์ม", BrowserDiscoverySettings())
+    with pytest.raises(SearchPageStateError) as exc_info:
+        search_keyword(
+            page,
+            "แพลตฟอร์ม",
+            BrowserDiscoverySettings(search_page_recovery_retries=0),
+        )
+    assert (
+        exc_info.value.reason
+        == browser_discovery_module.SearchFailureReason.STALE_RESULTS
+    )
 
-    assert search_input.values == ["", "แพลตฟอร์ม"]
 
-
-def test_search_keyword_accepts_clean_retry_when_first_page_marker_is_unchanged(
+def test_search_keyword_accepts_clean_retry_when_reloaded_page_starts_empty(
     monkeypatch,
 ) -> None:
     page = FakeSearchPage()
     search_input = FakeSearchInput()
-    rows_by_phase = iter([[object()], [object()], [object()], [object()]])
+    # Attempt 1: stale pre-existing rows -> triggers clean-page reload;
+    # Attempt 2: clean page has 0 pre-submit rows -> post-submit rows accepted.
+    rows_by_phase = iter([[object()], [object()], [], [object()]])
     marker_by_phase = iter(
         [
             {"active_page": "1", "row_count": 1, "row_sample": "same-first-page"},
             {"active_page": "1", "row_count": 1, "row_sample": "same-first-page"},
-            {"active_page": "1", "row_count": 1, "row_sample": "same-first-page"},
+            {"active_page": "", "row_count": 0, "row_sample": ""},
             {"active_page": "1", "row_count": 1, "row_sample": "same-first-page"},
         ]
     )
@@ -1174,6 +1278,10 @@ def test_search_keyword_accepts_clean_retry_when_first_page_marker_is_unchanged(
         lambda page, timeout_ms, reload_retries=1: True,
     )
     monkeypatch.setattr(
+        "egp_worker.browser_discovery._wait_for_search_controls_ready",
+        lambda page, timeout_ms: True,
+    )
+    monkeypatch.setattr(
         "egp_worker.browser_discovery.find_search_input", lambda page, btn: search_input
     )
     monkeypatch.setattr(
@@ -1182,7 +1290,7 @@ def test_search_keyword_accepts_clean_retry_when_first_page_marker_is_unchanged(
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_ready",
-        lambda page, settings: None,
+        lambda page, settings: _fake_verified_result("แพลตฟอร์ม"),
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.get_results_rows",
@@ -1240,6 +1348,10 @@ def test_search_keyword_retries_stale_results_from_clean_search_page(
         lambda page, timeout_ms, reload_retries=1: True,
     )
     monkeypatch.setattr(
+        "egp_worker.browser_discovery._wait_for_search_controls_ready",
+        lambda page, timeout_ms: True,
+    )
+    monkeypatch.setattr(
         "egp_worker.browser_discovery.find_search_input", lambda page, btn: search_input
     )
     monkeypatch.setattr(
@@ -1248,7 +1360,7 @@ def test_search_keyword_retries_stale_results_from_clean_search_page(
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_ready",
-        lambda page, settings: None,
+        lambda page, settings: _fake_verified_result("แพลตฟอร์ม"),
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.get_results_rows",
@@ -1299,6 +1411,10 @@ def test_search_keyword_retries_same_keyword_no_results_shell_from_clean_search_
         lambda page, timeout_ms, reload_retries=1: True,
     )
     monkeypatch.setattr(
+        "egp_worker.browser_discovery._wait_for_search_controls_ready",
+        lambda page, timeout_ms: True,
+    )
+    monkeypatch.setattr(
         "egp_worker.browser_discovery.find_search_input", lambda page, btn: search_input
     )
     monkeypatch.setattr(
@@ -1307,7 +1423,9 @@ def test_search_keyword_retries_same_keyword_no_results_shell_from_clean_search_
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_ready",
-        lambda page, settings: None,
+        lambda page, settings: _fake_verified_result(
+            "แพลตฟอร์ม", state="no_results" if next(no_results_states, False) else "rows"
+        ),
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.get_results_rows",
@@ -1319,7 +1437,7 @@ def test_search_keyword_retries_same_keyword_no_results_shell_from_clean_search_
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.is_no_results_page",
-        lambda page: next(no_results_states),
+        lambda page: False,
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.has_site_error_toast",
@@ -1411,12 +1529,11 @@ def test_connect_playwright_to_chrome_uses_fresh_page_even_when_context_has_stal
 def test_restore_results_page_replays_search_and_advances_pages(monkeypatch) -> None:
     page = FakeNextPage(pages_to_advance=2)
     settings = BrowserDiscoverySettings()
-    markers = iter(
-        [
-            {"active_page": "1", "row_count": 10, "row_sample": "a"},
-            {"active_page": "2", "row_count": 10, "row_sample": "b"},
-        ]
-    )
+    markers_by_clicks = {
+        2: {"active_page": "1", "row_count": 10, "row_sample": "a"},
+        1: {"active_page": "2", "row_count": 10, "row_sample": "b"},
+        0: {"active_page": "3", "row_count": 10, "row_sample": "c"},
+    }
     search_calls: list[str] = []
 
     monkeypatch.setattr(
@@ -1425,11 +1542,15 @@ def test_restore_results_page_replays_search_and_advances_pages(monkeypatch) -> 
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.get_results_page_marker",
-        lambda page: next(markers),
+        lambda p: markers_by_clicks[p.remaining_clicks],
+    )
+    monkeypatch.setattr(
+        "egp_worker.browser_discovery.get_results_rows",
+        lambda p: [object()],
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_results_page_change",
-        lambda page, previous_marker, timeout_ms=None: True,
+        lambda page, previous_marker, timeout_ms=None, **kwargs: True,
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery._logged_sleep", lambda *args, **kwargs: None
@@ -1539,27 +1660,53 @@ def test_get_results_rows_filters_placeholder_no_results_row() -> None:
 def test_wait_for_results_ready_waits_past_transient_no_results_shell_until_rows_arrive(
     monkeypatch,
 ) -> None:
-    page = FakePage()
-    row_states = iter([[], [object()]])
-    row_checks: list[list[object]] = []
-    no_results_checks: list[bool] = []
+    empty_table = FakeTable(
+        _results_headers(),
+        [FakeRow([FakeCell("ไม่พบข้อมูล")])],
+        body_text="ลำดับ\nหน่วยจัดซื้อ\nชื่อโครงการ\nวงเงินงบประมาณ (บาท)\nสถานะโครงการ\nดูข้อมูล\nไม่พบข้อมูล",
+    )
+    populated_table = FakeTable(
+        _results_headers(),
+        [
+            _results_row(
+                index="1",
+                organization="กรมตัวอย่าง",
+                project_name="โครงการมาถึงภายหลัง",
+                budget="1,000,000.00",
+                status="หนังสือเชิญชวน/ประกาศเชิญชวน",
+            )
+        ],
+    )
+    polls = {"count": 0}
 
-    monkeypatch.setattr(
-        "egp_worker.browser_discovery.get_results_rows",
-        lambda page: row_checks.append(next(row_states)) or row_checks[-1],
-    )
-    monkeypatch.setattr(
-        "egp_worker.browser_discovery.is_no_results_page",
-        lambda page: no_results_checks.append(True) or True,
-    )
+    class _TransientEmptyPage:
+        url = browser_discovery_module.SEARCH_URL
+
+        def query_selector(self, selector: str):
+            return None
+
+        def query_selector_all(self, selector: str):
+            if selector == "table":
+                polls["count"] += 1
+                return [empty_table] if polls["count"] <= 2 else [populated_table]
+            return []
+
+        def inner_text(self, selector: str = "body") -> str:
+            return "" if polls["count"] <= 2 else "จำนวนโครงการที่พบ : 1"
+
+        def evaluate(self, script: str, *args):
+            return False
+
     monkeypatch.setattr(
         "egp_worker.browser_discovery._logged_sleep", lambda *args, **kwargs: None
     )
 
-    wait_for_results_ready(page, BrowserDiscoverySettings())
+    verified = wait_for_results_ready(_TransientEmptyPage(), BrowserDiscoverySettings())
 
-    assert len(row_checks) == 2
-    assert len(no_results_checks) == 1
+    assert verified.state == "rows"
+    assert len(verified.snapshot.rows) == 1
+    assert verified.snapshot.rows[0].project_name == "โครงการมาถึงภายหลัง"
+    assert polls["count"] >= 3
 
 
 def test_wait_for_search_results_stable_waits_for_late_rows(monkeypatch) -> None:
@@ -3046,7 +3193,7 @@ def test_close_check_document_revisit_collects_documents_after_prelim_status(
     )
     monkeypatch.setattr(
         "egp_worker.browser_close_check.wait_for_cloudflare_or_operator",
-        lambda *args, **kwargs: None,
+        lambda *args, **kwargs: True,
     )
     monkeypatch.setattr(
         "egp_worker.browser_close_check._logged_sleep", lambda *args, **kwargs: None
@@ -3472,7 +3619,7 @@ def test_collect_keyword_projects_raises_partial_on_pagination_site_error_toast(
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.has_site_error_toast",
-        lambda page: True,
+        lambda p: p.remaining_clicks < 2,
         raising=False,
     )
     monkeypatch.setattr(
@@ -5039,6 +5186,10 @@ def test_crawl_live_discovery_keyword_no_results_recovers_within_budget(
     )
     monkeypatch.setattr(
         "egp_worker.browser_discovery.wait_for_cloudflare", lambda *args, **kwargs: True
+    )
+    monkeypatch.setattr(
+        "egp_worker.browser_discovery._wait_for_search_controls_ready",
+        lambda *args, **kwargs: True,
     )
     search_calls: list[str] = []
     monkeypatch.setattr(

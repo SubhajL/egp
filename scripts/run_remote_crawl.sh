@@ -237,5 +237,5 @@ case "${1:-check}" in
   # Read-only WS0 diagnostic: dump search rows for a keyword (no persistence, no DB).
   diagnose)     require_env_file; shift || true; guard_check; load_validated_env; exec "$PY" "$ROOT/scripts/diagnose_search_rows.py" "$@" ;;
   observe-canary) require_env_file; shift || true; run_observation_canary "$@" ;;
-  *) echo "usage: $0 {check|tunnel|wait-database [options]|warm-profile|doctor|crawl [N]|crawl-canary <private-target.json>|watch|supervise <seconds> --evidence <runtime-evidence.json>|diagnose [--keyword K --max-pages N --attach]|observe-canary <private-target.json> --receipt PATH}" >&2; exit 2 ;;
+  *) echo "usage: $0 {check|tunnel|wait-database [options]|warm-profile|doctor|crawl [N]|crawl-canary <private-target.json>|watch|supervise <seconds> --evidence <runtime-evidence.json>|diagnose [--keyword K --max-pages N --profile-dir DIR --cdp-port PORT]|observe-canary <private-target.json> --receipt PATH}" >&2; exit 2 ;;
 esac
