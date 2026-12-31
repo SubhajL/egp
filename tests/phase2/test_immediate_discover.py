@@ -434,7 +434,7 @@ def test_make_discover_spawner_logs_spawn_failure_with_keyword_context(
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     caplog.set_level(logging.WARNING, logger=_logger.name)
     spawner = _make_discover_spawner(
-        "sqlite+pysqlite:///test.sqlite3",
+        f"sqlite+pysqlite:///{tmp_path / 'test.sqlite3'}",
         run_repository=ConfirmingRunRepository(),
     )
 
@@ -464,7 +464,7 @@ def test_make_discover_spawner_logs_non_zero_exit_with_stderr_preview(
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
     caplog.set_level(logging.WARNING, logger=_logger.name)
     spawner = _make_discover_spawner(
-        "sqlite+pysqlite:///test.sqlite3",
+        f"sqlite+pysqlite:///{tmp_path / 'test.sqlite3'}",
         run_repository=ConfirmingRunRepository(),
     )
 
@@ -508,7 +508,7 @@ def test_make_discover_spawner_logs_timeout_with_keyword_context(
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: fake_process)
     caplog.set_level(logging.WARNING, logger=_logger.name)
     spawner = _make_discover_spawner(
-        "sqlite+pysqlite:///test.sqlite3",
+        f"sqlite+pysqlite:///{tmp_path / 'test.sqlite3'}",
         run_repository=ConfirmingRunRepository(),
     )
 
@@ -542,7 +542,7 @@ def test_make_discover_spawner_raises_non_retriable_error_for_entitlement_denial
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
     caplog.set_level(logging.WARNING, logger=_logger.name)
     spawner = _make_discover_spawner(
-        "sqlite+pysqlite:///test.sqlite3",
+        f"sqlite+pysqlite:///{tmp_path / 'test.sqlite3'}",
         run_repository=ConfirmingRunRepository(),
     )
 
@@ -583,7 +583,7 @@ def test_make_discover_spawner_forwards_profile_id_in_worker_payload(
             return (json.dumps(result).encode(), b"")
 
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
-    spawner = _make_discover_spawner("sqlite+pysqlite:///test.sqlite3")
+    spawner = _make_discover_spawner(f"sqlite+pysqlite:///{tmp_path / 'test.sqlite3'}")
 
     spawner(
         tenant_id=TENANT_ID,
@@ -619,7 +619,7 @@ def test_make_discover_spawner_enables_live_document_collection_in_worker_payloa
             return (json.dumps(result).encode(), b"")
 
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
-    spawner = _make_discover_spawner("sqlite+pysqlite:///test.sqlite3")
+    spawner = _make_discover_spawner(f"sqlite+pysqlite:///{tmp_path / 'test.sqlite3'}")
 
     spawner(
         tenant_id=TENANT_ID,
@@ -633,7 +633,7 @@ def test_make_discover_spawner_enables_live_document_collection_in_worker_payloa
 
 
 def test_discovery_dispatch_runtime_wakes_embedded_loop_only():
-    sqlite_url = "sqlite+pysqlite:///test.sqlite3"
+    sqlite_url = "sqlite+pysqlite:///:memory:"
     postgres_url = "postgresql://egp:egp_dev@localhost:5432/egp"
 
     assert (
