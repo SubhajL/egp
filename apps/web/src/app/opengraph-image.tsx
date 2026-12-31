@@ -90,11 +90,11 @@ export default function OGImage() {
           ติดตามการประกวดราคาภาครัฐ อัตโนมัติ
         </div>
 
-        {/* Stats pills */}
+        {/* Capability pills */}
         <div style={{ display: "flex", gap: 20 }}>
-          {["10,000+ โครงการ", "24/7 ทำงาน", "< 1 นาที แจ้งเตือน"].map((stat) => (
+          {["ติดตามคำค้น e-GP", "จัดเก็บเอกสาร TOR", "ส่งออก Excel"].map((pill) => (
             <div
-              key={stat}
+              key={pill}
               style={{
                 background: "rgba(99,102,241,0.25)",
                 border: "1px solid rgba(165,180,252,0.35)",
@@ -105,7 +105,7 @@ export default function OGImage() {
                 fontWeight: 600,
               }}
             >
-              {stat}
+              {pill}
             </div>
           ))}
         </div>

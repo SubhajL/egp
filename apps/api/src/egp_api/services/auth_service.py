@@ -8,12 +8,18 @@ import hmac
 import re
 import struct
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from secrets import token_bytes
 from urllib.parse import quote
 
 from egp_api.auth import AuthContext
+from egp_api.pilot_exposure import (
+    DEFAULT_OFF_PILOT_EXPOSURE_POLICY,
+    PilotExposureDeniedError,
+    PilotExposurePolicy,
+)
 from egp_db.repositories.admin_repo import SqlAdminRepository, TenantRecord
 from egp_db.repositories.auth_repo import (
     AccountActionTargetInactiveError,
@@ -80,6 +86,8 @@ class AuthService:
         billing_service=None,  # BillingService — avoid circular import
         entitlement_service=None,  # TenantEntitlementService — avoid circular import
         web_base_url: str = "http://localhost:3000",
+        public_signup_enabled: bool = False,
+        pilot_exposure_policy: PilotExposurePolicy | None = None,
     ) -> None:
         self._repository = repository
         self._admin_repository = admin_repository
@@ -89,6 +97,76 @@ class AuthService:
         self._billing_service = billing_service
         self._entitlement_service = entitlement_service
         self._web_base_url = web_base_url.rstrip("/")
+        self._public_signup_enabled = bool(public_signup_enabled)
+        self._pilot_exposure_policy = pilot_exposure_policy or DEFAULT_OFF_PILOT_EXPOSURE_POLICY
+
+    def _pilot_action_target_validator(
+        self,
+    ) -> Callable[[LoginUserRecord, str | None], None] | None:
+        if self._pilot_exposure_policy.mode != "isolated_invited":
+            return None
+
+        def _validate(user: LoginUserRecord, delivery_email: str | None) -> None:
+            self._pilot_exposure_policy.require_invited_customer(
+                tenant_id=user.tenant_id,
+                email=user.email,
+            )
+            normalized_delivery = str(delivery_email or "").strip().lower()
+            if not normalized_delivery or normalized_delivery != user.email.strip().lower():
+                raise PilotExposureDeniedError(
+                    "user is not invited for pilot access",
+                    code="pilot_user_not_invited",
+                )
+
+        return _validate
+
+    def _single_isolated_allowed_tenant_id(self) -> str:
+        if len(self._pilot_exposure_policy.allowed_tenant_ids) != 1:
+            raise PilotExposureDeniedError(
+                "tenant is not allowlisted for pilot access",
+                code="pilot_tenant_not_allowlisted",
+            )
+        return next(iter(self._pilot_exposure_policy.allowed_tenant_ids))
+
+    def _require_isolated_tenant_slug_matches_allowlist(self, tenant_slug: str) -> str:
+        allowed_tenant_id = self._single_isolated_allowed_tenant_id()
+        allowed_tenant = self._admin_repository.get_tenant(tenant_id=allowed_tenant_id)
+        if (
+            allowed_tenant is None
+            or allowed_tenant.slug.strip().lower() != str(tenant_slug or "").strip().lower()
+        ):
+            raise PilotExposureDeniedError(
+                "tenant is not allowlisted for pilot access",
+                code="pilot_tenant_not_allowlisted",
+            )
+        return allowed_tenant.id
+
+    def _require_mfa_user(self, auth_context: AuthContext) -> LoginUserRecord:
+        self._pilot_exposure_policy.require_customer_access_enabled()
+        if self._pilot_exposure_policy.mode == "isolated_invited":
+            self._pilot_exposure_policy.require_allowed_tenant(auth_context.tenant_id)
+            if auth_context.user_id is not None and auth_context.user_id != auth_context.subject:
+                raise PilotExposureDeniedError(
+                    "user is not invited for pilot access",
+                    code="pilot_user_not_invited",
+                )
+        user = self._require_user(
+            auth_context.tenant_id, auth_context.user_id or auth_context.subject
+        )
+        if self._pilot_exposure_policy.mode == "isolated_invited":
+            self._pilot_exposure_policy.require_invited_customer(
+                tenant_id=user.tenant_id,
+                email=user.email,
+            )
+            if (
+                not auth_context.email
+                or user.email.strip().lower() != auth_context.email.strip().lower()
+            ):
+                raise PilotExposureDeniedError(
+                    "user is not invited for pilot access",
+                    code="pilot_user_not_invited",
+                )
+        return user
 
     def login(
         self,
@@ -98,13 +176,41 @@ class AuthService:
         password: str,
         mfa_code: str | None = None,
     ) -> LoginResult:
+        self._pilot_exposure_policy.require_customer_access_enabled()
         normalized_tenant_slug = str(tenant_slug or "").strip()
-        if normalized_tenant_slug:
+        if self._pilot_exposure_policy.mode == "isolated_invited":
+            if normalized_tenant_slug:
+                allowed_tenant_id = self._require_isolated_tenant_slug_matches_allowlist(
+                    normalized_tenant_slug
+                )
+                self._pilot_exposure_policy.require_invited_email(email)
+                user = self._repository.find_login_user_by_tenant_id(
+                    tenant_id=allowed_tenant_id, email=email
+                )
+            else:
+                allowed_tenant_id = self._single_isolated_allowed_tenant_id()
+                user = self._repository.find_login_user_by_tenant_id(
+                    tenant_id=allowed_tenant_id, email=email
+                )
+                if user is None:
+                    raise PermissionError("invalid credentials")
+                self._pilot_exposure_policy.require_invited_customer(
+                    tenant_id=user.tenant_id,
+                    email=user.email,
+                )
+            if user is not None:
+                self._pilot_exposure_policy.require_invited_customer(
+                    tenant_id=user.tenant_id,
+                    email=user.email,
+                )
+        elif normalized_tenant_slug:
             user = self._repository.find_login_user(tenant_slug=normalized_tenant_slug, email=email)
         else:
             candidates = self._repository.list_login_users_by_email(email=email)
             if not candidates:
-                raise PermissionError("registration required")
+                if self._public_signup_enabled and not self._pilot_exposure_policy.is_pilot_mode:
+                    raise PermissionError("registration required")
+                raise PermissionError("invalid credentials")
             if len(candidates) == 1:
                 user = candidates[0]
             else:
@@ -136,7 +242,7 @@ class AuthService:
         )
         return LoginResult(
             session_token=session_token,
-            current=self._build_current_view(_auth_context_from_user(user)),
+            current=self._build_current_view(auth_context_from_user(user)),
         )
 
     def register(
@@ -147,6 +253,11 @@ class AuthService:
         password: str,
     ) -> LoginResult:
         """Self-service registration: create tenant + owner user + free trial + session."""
+        if not self._public_signup_enabled or self._pilot_exposure_policy.is_pilot_mode:
+            raise PilotExposureDeniedError(
+                "public registration is disabled",
+                code="public_registration_disabled",
+            )
         if self._notification_repository is None:
             raise RuntimeError("notification_repository is required for registration")
         if self._billing_service is None:
@@ -208,26 +319,56 @@ class AuthService:
         )
 
     def revoke_session(self, *, session_token: str | None) -> bool:
+        self._pilot_exposure_policy.require_customer_access_enabled()
+        if self._pilot_exposure_policy.mode == "isolated_invited":
+            if not session_token:
+                raise PilotExposureDeniedError(
+                    "user is not invited for pilot access",
+                    code="pilot_user_not_invited",
+                )
+            session = self._repository.get_authenticated_session(session_token=session_token)
+            if session is None:
+                return False
+            self._pilot_exposure_policy.require_invited_customer(
+                tenant_id=session.tenant_id,
+                email=session.user.email,
+            )
         if not session_token:
             return False
         return self._repository.revoke_session(session_token=session_token)
 
     def authenticate_session(self, session_token: str) -> SessionAuthenticationResult | None:
+        self._pilot_exposure_policy.require_customer_access_enabled()
         session = self._repository.get_authenticated_session(session_token=session_token)
         if session is None or not session.user.tenant_is_active or session.user.status != "active":
             return None
+        self._pilot_exposure_policy.require_invited_customer(
+            tenant_id=session.tenant_id,
+            email=session.user.email,
+        )
         return SessionAuthenticationResult(
-            context=_auth_context_from_user(session.user),
+            context=auth_context_from_user(session.user),
             session_id=session.session_id,
             tenant_id=session.tenant_id,
             last_seen_at=session.last_seen_at,
         )
 
     def describe_current(self, auth_context: AuthContext) -> CurrentSessionView:
+        self._pilot_exposure_policy.require_invited_customer(
+            tenant_id=auth_context.tenant_id,
+            email=auth_context.email,
+        )
         return self._build_current_view(auth_context)
 
     def issue_user_invite(self, *, tenant_id: str, user_id: str) -> str:
+        self._pilot_exposure_policy.require_customer_access_enabled()
+        if self._pilot_exposure_policy.is_pilot_mode:
+            self._pilot_exposure_policy.require_allowed_tenant(tenant_id)
         user = self._require_user(tenant_id, user_id)
+        self._pilot_exposure_policy.require_invited_customer(
+            tenant_id=user.tenant_id,
+            email=user.email,
+        )
         token = self._repository.create_account_action_token(
             tenant_id=user.tenant_id,
             user_id=user.user_id,
@@ -247,11 +388,13 @@ class AuthService:
         return user.email
 
     def accept_invite(self, *, token: str, password: str) -> LoginResult:
+        self._pilot_exposure_policy.require_customer_access_enabled()
         try:
             result = self._repository.accept_invite_atomically(
                 token=token,
                 password_hash_factory=lambda: hash_password(password),
                 session_expires_in_seconds=self._session_max_age_seconds,
+                target_validator=self._pilot_action_target_validator(),
             )
         except AccountActionTargetInactiveError:
             raise PermissionError("account is not active")
@@ -259,11 +402,24 @@ class AuthService:
             raise PermissionError("invalid or expired invite token")
         return LoginResult(
             session_token=result.session_token,
-            current=self._build_current_view(_auth_context_from_user(result.user)),
+            current=self._build_current_view(auth_context_from_user(result.user)),
         )
 
     def request_password_reset(self, *, tenant_slug: str, email: str) -> None:
-        user = self._repository.find_login_user(tenant_slug=tenant_slug, email=email)
+        self._pilot_exposure_policy.require_customer_access_enabled()
+        if self._pilot_exposure_policy.mode == "isolated_invited":
+            allowed_tenant_id = self._require_isolated_tenant_slug_matches_allowlist(tenant_slug)
+            self._pilot_exposure_policy.require_invited_email(email)
+            user = self._repository.find_login_user_by_tenant_id(
+                tenant_id=allowed_tenant_id, email=email
+            )
+            if user is not None:
+                self._pilot_exposure_policy.require_invited_customer(
+                    tenant_id=user.tenant_id,
+                    email=user.email,
+                )
+        else:
+            user = self._repository.find_login_user(tenant_slug=tenant_slug, email=email)
         if user is None or not user.tenant_is_active or user.status != "active" or not user.email:
             return
         token = self._repository.create_account_action_token(
@@ -284,10 +440,12 @@ class AuthService:
         )
 
     def reset_password(self, *, token: str, password: str) -> None:
+        self._pilot_exposure_policy.require_customer_access_enabled()
         try:
             completed = self._repository.reset_password_atomically(
                 token=token,
                 password_hash_factory=lambda: hash_password(password),
+                target_validator=self._pilot_action_target_validator(),
             )
         except AccountActionTargetInactiveError:
             raise PermissionError("account is not active")
@@ -295,6 +453,12 @@ class AuthService:
             raise PermissionError("invalid or expired password reset token")
 
     def send_email_verification(self, auth_context: AuthContext) -> None:
+        self._pilot_exposure_policy.require_customer_access_enabled()
+        if self._pilot_exposure_policy.is_pilot_mode:
+            raise PilotExposureDeniedError(
+                "route is disabled in pilot mode",
+                code="pilot_route_denied",
+            )
         user = self._require_user(
             auth_context.tenant_id, auth_context.user_id or auth_context.subject
         )
@@ -317,8 +481,12 @@ class AuthService:
         )
 
     def verify_email(self, *, token: str) -> bool:
+        self._pilot_exposure_policy.require_customer_access_enabled()
         try:
-            completed = self._repository.verify_email_atomically(token=token)
+            completed = self._repository.verify_email_atomically(
+                token=token,
+                target_validator=self._pilot_action_target_validator(),
+            )
         except AccountActionTargetInactiveError:
             raise PermissionError("account is not active")
         if not completed:
@@ -326,9 +494,7 @@ class AuthService:
         return True
 
     def setup_mfa(self, auth_context: AuthContext) -> tuple[str, str]:
-        user = self._require_user(
-            auth_context.tenant_id, auth_context.user_id or auth_context.subject
-        )
+        user = self._require_mfa_user(auth_context)
         secret = _generate_totp_secret()
         self._repository.set_mfa_secret(
             tenant_id=user.tenant_id,
@@ -338,9 +504,7 @@ class AuthService:
         return secret, _otpauth_uri(email=user.email, secret=secret)
 
     def enable_mfa(self, auth_context: AuthContext, *, code: str) -> bool:
-        user = self._require_user(
-            auth_context.tenant_id, auth_context.user_id or auth_context.subject
-        )
+        user = self._require_mfa_user(auth_context)
         if not _verify_totp_code(user.mfa_secret, code):
             raise PermissionError("invalid mfa code")
         self._repository.set_mfa_enabled(
@@ -351,9 +515,7 @@ class AuthService:
         return True
 
     def disable_mfa(self, auth_context: AuthContext, *, code: str) -> bool:
-        user = self._require_user(
-            auth_context.tenant_id, auth_context.user_id or auth_context.subject
-        )
+        user = self._require_mfa_user(auth_context)
         if not user.mfa_enabled:
             return False
         if not _verify_totp_code(user.mfa_secret, code):
@@ -413,6 +575,8 @@ class AuthService:
         )
 
     def _requires_billing_update(self, tenant_id: str) -> bool:
+        if self._pilot_exposure_policy.is_pilot_mode:
+            return False
         if self._billing_service is None:
             return False
         return bool(self._billing_service.has_overdue_records(tenant_id=tenant_id))
@@ -451,7 +615,7 @@ def _string_claim(claims: dict[str, object], key: str) -> str | None:
     return normalized or None
 
 
-def _auth_context_from_user(user: LoginUserRecord) -> AuthContext:
+def auth_context_from_user(user: LoginUserRecord) -> AuthContext:
     return AuthContext(
         tenant_id=user.tenant_id,
         subject=user.user_id,
@@ -475,6 +639,9 @@ def _auth_context_from_user(user: LoginUserRecord) -> AuthContext:
         tenant_name=user.tenant_name,
         tenant_plan_code=user.tenant_plan_code,
     )
+
+
+_auth_context_from_user = auth_context_from_user
 
 
 def _generate_totp_secret() -> str:

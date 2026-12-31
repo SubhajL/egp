@@ -17,6 +17,8 @@ export type ProjectDetailResponse =
 
 export type AuthenticatedUser = components["schemas"]["AuthenticatedUserResponse"];
 export type AuthTenant = components["schemas"]["AuthTenantResponse"];
+export type AuthPublicConfigResponse =
+  paths["/v1/auth/config"]["get"]["responses"][200]["content"]["application/json"];
 export type CurrentSessionResponse = components["schemas"]["CurrentSessionResponse"];
 
 export type ProjectListResponse =
@@ -256,7 +258,14 @@ const API_ERROR_CODE_TRANSLATIONS: Record<string, string> = {
   invalid_password_reset_token: "ลิงก์รีเซ็ตรหัสผ่านไม่ถูกต้องหรือหมดอายุแล้ว",
   keywords_required: "กรุณาใส่อย่างน้อย 1 คำค้น",
   mfa_code_required: "บัญชีนี้เปิดใช้ MFA กรุณากรอกรหัส 6 หลักจากแอปยืนยันตัวตน",
+  pilot_callback_disabled: "ระบบชำระเงินและการเชื่อมต่อภายนอกปิดชั่วคราวในโหมด Pilot",
+  pilot_customer_access_denied: "ขณะนี้ปิดการเข้าใช้งานสำหรับลูกค้าชั่วคราวในโหมด Pilot",
+  pilot_route_denied: "ฟีเจอร์นี้ยังไม่เปิดใช้งานในรอบ Pilot",
+  pilot_tenant_not_allowlisted: "องค์กรของคุณยังไม่ได้รับสิทธิ์เข้าใช้งานในรอบ Pilot นี้",
+  pilot_user_not_invited: "อีเมลนี้ยังไม่ได้รับเชิญให้เข้าใช้งานในรอบ Pilot",
   profile_name_required: "กรุณาระบุชื่อโปรไฟล์",
+  public_registration_disabled:
+    "ขณะนี้ปิดการสมัครใช้งานด้วยตนเอง (เฉพาะผู้ได้รับเชิญในรอบ Pilot)",
   registration_required: "ไม่พบข้อมูลการลงทะเบียนสำหรับอีเมลนี้ กรุณาสมัครใช้งานก่อน",
   run_admission_queued: "รอคิว: งานก่อนหน้ายังทำงานอยู่",
   run_operator_required: "คุณไม่มีสิทธิ์เริ่ม crawl ใหม่",
@@ -951,6 +960,11 @@ export async function fetchSupportSummary(
     window_days: params.window_days ?? 30,
   });
   return apiFetch<SupportSummaryResponse>(url);
+}
+
+export async function fetchAuthPublicConfig(): Promise<AuthPublicConfigResponse> {
+  const url = buildUrl("/v1/auth/config", {});
+  return apiFetch<AuthPublicConfigResponse>(url);
 }
 
 export async function register(

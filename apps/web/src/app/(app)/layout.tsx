@@ -2,10 +2,11 @@
 
 import type { ReactNode } from "react";
 import { startTransition, useEffect } from "react";
+import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 
 import { AppShell } from "@/components/layout/app-shell";
-import { ApiError } from "@/lib/api";
+import { ApiError, localizeApiError } from "@/lib/api";
 import { buildCurrentPath } from "@/lib/auth";
 import { hasAdminAccessRole, isAdminOnlyPath } from "@/lib/authorization";
 import { useMe } from "@/lib/hooks";
@@ -16,6 +17,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
   const { data: currentSession, error, isLoading } = useMe();
   const currentPath = buildCurrentPath(pathname);
   const isUnauthorized = error instanceof ApiError && error.status === 401;
+  const isForbidden = error instanceof ApiError && error.status === 403;
 
   useEffect(() => {
     if (isLoading || !isUnauthorized) {
@@ -30,6 +32,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
     if (
       isLoading ||
       isUnauthorized ||
+      isForbidden ||
       !currentSession ||
       pathname.startsWith("/billing")
     ) {
@@ -40,7 +43,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
         router.replace("/billing?notice=payment_overdue");
       });
     }
-  }, [currentSession, isLoading, isUnauthorized, pathname, router]);
+  }, [currentSession, isForbidden, isLoading, isUnauthorized, pathname, router]);
 
   if (isLoading || isUnauthorized) {
     return (
@@ -52,11 +55,27 @@ export default function AppLayout({ children }: { children: ReactNode }) {
     );
   }
 
+  if (isForbidden) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--bg-page)] px-6">
+        <div className="w-full max-w-lg space-y-4 rounded-3xl border border-red-200 bg-red-50 px-6 py-8 text-center text-sm text-red-700 shadow-sm">
+          <p>{localizeApiError(error, "ไม่มีสิทธิ์เข้าถึงระบบในขณะนี้")}</p>
+          <Link
+            href="/login"
+            className="inline-flex rounded-full bg-primary px-5 py-2 text-xs font-semibold text-white hover:bg-primary-hover"
+          >
+            ไปหน้าเข้าสู่ระบบ
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
   if (!currentSession && error) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[var(--bg-page)] px-6">
-        <div className="w-full max-w-lg rounded-3xl border border-red-200 bg-red-50 px-6 py-8 text-center text-sm text-red-700 shadow-sm">
-          ไม่สามารถโหลดข้อมูลผู้ใช้งานได้ในขณะนี้ กรุณารีเฟรชหน้าอีกครั้ง
+        <div className="w-full max-w-lg space-y-4 rounded-3xl border border-red-200 bg-red-50 px-6 py-8 text-center text-sm text-red-700 shadow-sm">
+          <p>ไม่สามารถโหลดข้อมูลผู้ใช้งานได้ในขณะนี้ กรุณารีเฟรชหน้าอีกครั้ง</p>
         </div>
       </div>
     );

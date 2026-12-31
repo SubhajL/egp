@@ -6,6 +6,7 @@ import type {
   AdminSnapshotResponse,
   AdminTenantStorageSettings,
   AuditLogListResponse,
+  AuthPublicConfigResponse,
   BillingListResponse,
   BillingPlansResponse,
   CurrentSessionResponse,
@@ -51,6 +52,8 @@ type WebhookListOpenApiResponse =
   paths["/v1/webhooks"]["get"]["responses"][200]["content"]["application/json"];
 type SessionOpenApiResponse =
   paths["/v1/me"]["get"]["responses"][200]["content"]["application/json"];
+type AuthPublicConfigOpenApiResponse =
+  paths["/v1/auth/config"]["get"]["responses"][200]["content"]["application/json"];
 type MfaSetupOpenApiResponse =
   paths["/v1/auth/mfa/setup"]["post"]["responses"][200]["content"]["application/json"];
 
@@ -59,6 +62,15 @@ describe("generated API contract", () => {
     expect(openapiSchema.openapi).toBe("3.1.0");
     expect(openapiSchema.info.title).toBe("e-GP Intelligence Platform");
     expect(openapiSchema.paths).toHaveProperty("/v1/projects");
+    expect(openapiSchema.paths).toHaveProperty("/v1/auth/config");
+
+    const authConfig: AuthPublicConfigResponse = {
+      public_signup_enabled: false,
+      customer_login_enabled: true,
+    };
+    const generatedAuthConfig: AuthPublicConfigOpenApiResponse = authConfig;
+    expect(generatedAuthConfig.public_signup_enabled).toBe(false);
+    expect(generatedAuthConfig.customer_login_enabled).toBe(true);
   });
 
   it("exposes generated response types for frontend callers", () => {

@@ -12,8 +12,14 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
-from egp_api.auth import authenticate_request, authenticate_request_async
+from egp_api.auth import (
+    AUTHENTICATED_ROLES,
+    AuthContext,
+    authenticate_request,
+    authenticate_request_async,
+)
 from egp_api.config import (
     DEFAULT_LOCAL_WEB_ALLOW_ORIGIN_REGEX,
     canonicalize_web_origin,
@@ -21,6 +27,12 @@ from egp_api.config import (
     get_trusted_forwarded_hosts,
     validate_session_cookie_policy,
 )
+from egp_api.pilot_exposure import (
+    DEFAULT_OFF_PILOT_EXPOSURE_POLICY,
+    PilotExposureDeniedError,
+    PilotExposurePolicy,
+)
+from egp_api.services.auth_service import auth_context_from_user
 from egp_api.services.session_auth_runtime import SessionAuthenticationUnavailableError
 from egp_api.routes.admin import router as admin_router
 from egp_api.routes.auth import router as auth_router
@@ -222,16 +234,40 @@ def _normalize_request_path(path: str) -> str:
     return stripped or "/"
 
 
-def _is_non_cookie_integration_path(normalized_path: str) -> bool:
-    if ".." in normalized_path.split("/"):
-        return False
-    if normalized_path.startswith("/internal/worker/"):
+def _raw_routing_path(request: Request) -> str:
+    scope_path = request.scope.get("path")
+    if isinstance(scope_path, str) and scope_path:
+        return scope_path
+    return request.url.path
+
+
+def _has_unsafe_path_syntax(raw_path: str) -> bool:
+    if not raw_path or not raw_path.startswith("/"):
         return True
+    if any(ord(ch) <= 32 or 127 <= ord(ch) <= 159 for ch in raw_path):
+        return True
+    normalized = _normalize_request_path(raw_path)
+    if normalized == "/":
+        return False
+    segments = normalized.lstrip("/").split("/")
+    return any(segment in {"", ".", ".."} for segment in segments)
+
+
+def _is_provider_callback_path(normalized_path: str) -> bool:
     if normalized_path.startswith("/v1/billing/payment-requests/") and normalized_path.endswith(
         "/callbacks"
     ):
         return True
     return normalized_path in _PROVIDER_WEBHOOK_PATHS
+
+
+def _is_non_cookie_integration_path(normalized_path: str) -> bool:
+    segments = normalized_path.split("/")
+    if "." in segments or ".." in segments:
+        return False
+    if normalized_path.startswith("/internal/worker/"):
+        return True
+    return _is_provider_callback_path(normalized_path)
 
 
 def _extract_trusted_request_origin(
@@ -265,6 +301,136 @@ def _untrusted_origin_response() -> JSONResponse:
             "code": "untrusted_request_origin",
         },
     )
+
+
+def _pilot_denied_response(
+    exc: PilotExposureDeniedError,
+    *,
+    request: Request,
+    policy: _EffectiveOriginPolicy,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "detail": exc.detail,
+            "code": exc.code,
+        },
+        headers=policy.cors_headers_for_request(request),
+    )
+
+
+async def _verify_isolated_invited_bearer_identity(
+    *,
+    auth_context: AuthContext,
+    app: FastAPI,
+    pilot_policy: PilotExposurePolicy,
+) -> AuthContext:
+    pilot_policy.require_allowed_tenant(auth_context.tenant_id)
+    if auth_context.role not in AUTHENTICATED_ROLES:
+        raise PilotExposureDeniedError(
+            "user is not invited for pilot access",
+            code="pilot_user_not_invited",
+        )
+    if auth_context.user_id is not None and auth_context.user_id != auth_context.subject:
+        raise PilotExposureDeniedError(
+            "user is not invited for pilot access",
+            code="pilot_user_not_invited",
+        )
+    raw_user_id = auth_context.user_id or auth_context.subject
+    try:
+        db_user = await run_in_threadpool(
+            app.state.auth_repository.get_user_by_id,
+            tenant_id=auth_context.tenant_id,
+            user_id=raw_user_id,
+        )
+    except (TypeError, ValueError) as exc:
+        raise PilotExposureDeniedError(
+            "user is not invited for pilot access",
+            code="pilot_user_not_invited",
+        ) from exc
+    except Exception as exc:
+        _logger.warning(
+            "isolated_invited bearer user lookup failed",
+            extra={"tenant_id": auth_context.tenant_id},
+            exc_info=True,
+        )
+        raise SessionAuthenticationUnavailableError("bearer user lookup failed") from exc
+    if db_user is None:
+        raise PilotExposureDeniedError(
+            "user is not invited for pilot access",
+            code="pilot_user_not_invited",
+        )
+    if not db_user.tenant_is_active or db_user.status != "active":
+        raise PilotExposureDeniedError(
+            "account is not active",
+            code="account_not_active",
+        )
+    if (
+        not auth_context.email
+        or db_user.email.strip().lower() != auth_context.email.strip().lower()
+    ):
+        raise PilotExposureDeniedError(
+            "user is not invited for pilot access",
+            code="pilot_user_not_invited",
+        )
+    rebound = auth_context_from_user(db_user)
+    pilot_policy.require_invited_customer(
+        tenant_id=rebound.tenant_id,
+        email=rebound.email,
+    )
+    if rebound.role not in AUTHENTICATED_ROLES:
+        raise PilotExposureDeniedError(
+            "user is not invited for pilot access",
+            code="pilot_user_not_invited",
+        )
+    return rebound
+
+
+async def _validate_supplied_authorization_for_auth_route(
+    *,
+    request: Request,
+    app: FastAPI,
+    origin_policy: _EffectiveOriginPolicy,
+    pilot_policy: PilotExposurePolicy,
+) -> Response | None:
+    auth_values = request.headers.getlist("authorization")
+    if not auth_values:
+        return None
+    if not app.state.auth_required and not pilot_policy.is_pilot_mode:
+        return None
+    try:
+        if len(auth_values) > 1:
+            raise HTTPException(status_code=401, detail="invalid bearer token")
+        auth_context = authenticate_request(
+            authorization_header=auth_values[0],
+            session_token=None,
+            jwt_secret=app.state.jwt_secret,
+            jwt_validation_policy=app.state.jwt_validation_policy,
+            session_authenticator=None,
+        )
+        if pilot_policy.mode == "isolated_invited":
+            await _verify_isolated_invited_bearer_identity(
+                auth_context=auth_context,
+                app=app,
+                pilot_policy=pilot_policy,
+            )
+    except PilotExposureDeniedError as exc:
+        return _pilot_denied_response(exc, request=request, policy=origin_policy)
+    except SessionAuthenticationUnavailableError:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "session authentication temporarily unavailable"},
+            headers=origin_policy.cors_headers_for_request(request),
+        )
+    except Exception as exc:
+        status_code = getattr(exc, "status_code", 401)
+        detail = getattr(exc, "detail", "invalid bearer token")
+        return JSONResponse(
+            status_code=status_code,
+            content={"detail": detail},
+            headers=origin_policy.cors_headers_for_request(request),
+        )
+    return None
 
 
 def _merge_vary_origin(response: Response) -> None:
@@ -323,6 +489,12 @@ def configure_http_pipeline(
     app.state.trusted_forwarded_hosts = get_trusted_forwarded_hosts()
     app.state.canonical_api_base_url = get_canonical_api_base_url()
 
+    @app.exception_handler(PilotExposureDeniedError)
+    async def pilot_exposure_exception_handler(
+        request: Request, exc: PilotExposureDeniedError
+    ) -> JSONResponse:
+        return _pilot_denied_response(exc, request=request, policy=origin_policy)
+
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request, exc: RequestValidationError):
         content: dict[str, object] = {"detail": exc.errors()}
@@ -364,15 +536,63 @@ def _register_auth_middleware(
                     headers["Access-Control-Allow-Headers"] = requested_headers
             return Response(status_code=200, headers=headers)
 
-        normalized_path = _normalize_request_path(request.url.path)
-        is_unsafe_method = request.method.upper() not in _SAFE_HTTP_METHODS
+        raw_routing_path = _raw_routing_path(request)
+        normalized_path = _normalize_request_path(raw_routing_path)
+        method = request.method.upper()
+        is_unsafe_method = method not in _SAFE_HTTP_METHODS
         session_token = request.cookies.get(app.state.session_cookie_name)
         has_session_cookie = session_token is not None
+        pilot_policy: PilotExposurePolicy = getattr(
+            app.state, "pilot_exposure_policy", DEFAULT_OFF_PILOT_EXPOSURE_POLICY
+        )
+        public_signup_enabled = bool(getattr(app.state, "public_signup_enabled", False))
+        path_has_unsafe_syntax = _has_unsafe_path_syntax(raw_routing_path)
 
-        if normalized_path in _PUBLIC_READONLY_PATHS or _is_non_cookie_integration_path(
-            normalized_path
+        if not path_has_unsafe_syntax and (
+            normalized_path in _PUBLIC_READONLY_PATHS
+            or (normalized_path == "/v1/auth/config" and method in {"GET", "HEAD"})
         ):
             request.state.auth_context = None
+            response = await call_next(request)
+            return _attach_cors_headers(response, request=request, policy=origin_policy)
+
+        if not path_has_unsafe_syntax and _is_non_cookie_integration_path(normalized_path):
+            request.state.auth_context = None
+            if _is_provider_callback_path(normalized_path) and pilot_policy.is_pilot_mode:
+                return _pilot_denied_response(
+                    PilotExposureDeniedError(
+                        "pilot billing and provider callbacks are disabled",
+                        code="pilot_callback_disabled",
+                    ),
+                    request=request,
+                    policy=origin_policy,
+                )
+            response = await call_next(request)
+            return _attach_cors_headers(response, request=request, policy=origin_policy)
+
+        if normalized_path == "/v1/auth/register":
+            if is_unsafe_method:
+                is_trusted, _ = _extract_trusted_request_origin(request, policy=origin_policy)
+                if not is_trusted:
+                    return _untrusted_origin_response()
+            request.state.auth_context = None
+            if not public_signup_enabled or pilot_policy.is_pilot_mode:
+                return _pilot_denied_response(
+                    PilotExposureDeniedError(
+                        "public registration is disabled",
+                        code="public_registration_disabled",
+                    ),
+                    request=request,
+                    policy=origin_policy,
+                )
+            auth_error = await _validate_supplied_authorization_for_auth_route(
+                request=request,
+                app=app,
+                origin_policy=origin_policy,
+                pilot_policy=pilot_policy,
+            )
+            if auth_error is not None:
+                return auth_error
             response = await call_next(request)
             return _attach_cors_headers(response, request=request, policy=origin_policy)
 
@@ -382,6 +602,23 @@ def _register_auth_middleware(
                 if not is_trusted:
                     return _untrusted_origin_response()
             request.state.auth_context = None
+            if pilot_policy.mode == "shared_operator_only":
+                return _pilot_denied_response(
+                    PilotExposureDeniedError(
+                        "customer access is disabled in shared-data pilot mode",
+                        code="pilot_customer_access_denied",
+                    ),
+                    request=request,
+                    policy=origin_policy,
+                )
+            auth_error = await _validate_supplied_authorization_for_auth_route(
+                request=request,
+                app=app,
+                origin_policy=origin_policy,
+                pilot_policy=pilot_policy,
+            )
+            if auth_error is not None:
+                return auth_error
             response = await call_next(request)
             return _attach_cors_headers(response, request=request, policy=origin_policy)
 
@@ -395,8 +632,40 @@ def _register_auth_middleware(
                 if not is_trusted:
                     return _untrusted_origin_response()
             request.state.auth_context = None
+            if pilot_policy.mode == "shared_operator_only":
+                return _pilot_denied_response(
+                    PilotExposureDeniedError(
+                        "customer access is disabled in shared-data pilot mode",
+                        code="pilot_customer_access_denied",
+                    ),
+                    request=request,
+                    policy=origin_policy,
+                )
+            auth_error = await _validate_supplied_authorization_for_auth_route(
+                request=request,
+                app=app,
+                origin_policy=origin_policy,
+                pilot_policy=pilot_policy,
+            )
+            if auth_error is not None:
+                return auth_error
             response = await call_next(request)
             return _attach_cors_headers(response, request=request, policy=origin_policy)
+
+        if pilot_policy.mode == "shared_operator_only":
+            if is_unsafe_method and has_session_cookie:
+                is_trusted, _ = _extract_trusted_request_origin(request, policy=origin_policy)
+                if not is_trusted:
+                    return _untrusted_origin_response()
+            request.state.auth_context = None
+            return _pilot_denied_response(
+                PilotExposureDeniedError(
+                    "customer access is disabled in shared-data pilot mode",
+                    code="pilot_customer_access_denied",
+                ),
+                request=request,
+                policy=origin_policy,
+            )
 
         if not app.state.auth_required:
             if is_unsafe_method and has_session_cookie:
@@ -418,12 +687,41 @@ def _register_auth_middleware(
             try:
                 if len(authorization_values) > 1:
                     raise HTTPException(status_code=401, detail="invalid bearer token")
-                request.state.auth_context = authenticate_request(
+                auth_context = authenticate_request(
                     authorization_header=authorization_values[0],
                     session_token=None,
                     jwt_secret=app.state.jwt_secret,
                     jwt_validation_policy=app.state.jwt_validation_policy,
                     session_authenticator=None,
+                )
+                if pilot_policy.mode == "isolated_invited":
+                    auth_context = await _verify_isolated_invited_bearer_identity(
+                        auth_context=auth_context,
+                        app=app,
+                        pilot_policy=pilot_policy,
+                    )
+                    if path_has_unsafe_syntax:
+                        raise PilotExposureDeniedError(
+                            "route is disabled in pilot mode",
+                            code="pilot_route_denied",
+                        )
+                    pilot_policy.authorize_customer_request(
+                        auth_context=auth_context,
+                        method=method,
+                        normalized_path=normalized_path,
+                    )
+                request.state.auth_context = auth_context
+            except PilotExposureDeniedError as exc:
+                if is_unsafe_method and has_session_cookie and not origin_trusted:
+                    return _untrusted_origin_response()
+                return _pilot_denied_response(exc, request=request, policy=origin_policy)
+            except SessionAuthenticationUnavailableError:
+                if is_unsafe_method and has_session_cookie and not origin_trusted:
+                    return _untrusted_origin_response()
+                return JSONResponse(
+                    status_code=503,
+                    content={"detail": "session authentication temporarily unavailable"},
+                    headers=origin_policy.cors_headers_for_request(request),
                 )
             except Exception as exc:
                 if is_unsafe_method and has_session_cookie and not origin_trusted:
@@ -444,13 +742,27 @@ def _register_auth_middleware(
                 return _untrusted_origin_response()
 
         try:
-            request.state.auth_context = await authenticate_request_async(
+            auth_context = await authenticate_request_async(
                 authorization_header=None,
                 session_token=session_token,
                 jwt_secret=app.state.jwt_secret,
                 jwt_validation_policy=app.state.jwt_validation_policy,
                 session_authenticator=app.state.session_auth_runtime.authenticate,
             )
+            if pilot_policy.mode == "isolated_invited":
+                if path_has_unsafe_syntax:
+                    raise PilotExposureDeniedError(
+                        "route is disabled in pilot mode",
+                        code="pilot_route_denied",
+                    )
+                pilot_policy.authorize_customer_request(
+                    auth_context=auth_context,
+                    method=method,
+                    normalized_path=normalized_path,
+                )
+            request.state.auth_context = auth_context
+        except PilotExposureDeniedError as exc:
+            return _pilot_denied_response(exc, request=request, policy=origin_policy)
         except SessionAuthenticationUnavailableError:
             return JSONResponse(
                 status_code=503,

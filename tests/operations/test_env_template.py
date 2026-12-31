@@ -440,6 +440,27 @@ def test_strict_jwt_identity_is_required_and_relayed_to_api() -> None:
     )
 
 
+def test_pilot_exposure_vars_are_default_deny_and_relayed_to_api() -> None:
+    template = _parse_env_template(TEMPLATE_PATH)
+    assert template["EGP_PUBLIC_SIGNUP_ENABLED"].placeholder == "false"
+    assert template["EGP_PILOT_EXPOSURE_MODE"].placeholder == "off"
+    assert template["EGP_PILOT_ALLOWED_TENANT_IDS"].placeholder == ""
+    assert template["EGP_PILOT_INVITED_USER_EMAILS"].placeholder == ""
+    assert template["NEXT_PUBLIC_EGP_PUBLIC_SIGNUP_ENABLED"].placeholder == "false"
+
+    for compose_path in (COMPOSE_PATH, LOCALDEV_COMPOSE_PATH):
+        compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+        env = compose["services"]["api"]["environment"]
+        assert env["EGP_PUBLIC_SIGNUP_ENABLED"] == "${EGP_PUBLIC_SIGNUP_ENABLED:-false}"
+        assert env["EGP_PILOT_EXPOSURE_MODE"] == "${EGP_PILOT_EXPOSURE_MODE:-off}"
+        assert (
+            env["EGP_PILOT_ALLOWED_TENANT_IDS"] == "${EGP_PILOT_ALLOWED_TENANT_IDS:-}"
+        )
+        assert (
+            env["EGP_PILOT_INVITED_USER_EMAILS"] == "${EGP_PILOT_INVITED_USER_EMAILS:-}"
+        )
+
+
 def test_discovery_executor_relays_optional_observability_vars() -> None:
     compose = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
     release = yaml.safe_load(RELEASE_COMPOSE_PATH.read_text(encoding="utf-8"))

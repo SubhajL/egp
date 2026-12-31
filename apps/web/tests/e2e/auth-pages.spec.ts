@@ -179,6 +179,8 @@ async function mockApi(
   page: Page,
   options: {
     authenticated?: boolean;
+    publicSignupEnabled?: boolean;
+    customerLoginEnabled?: boolean;
     currentSession?: typeof CURRENT_SESSION;
     onRegister?: (payload: unknown) => void;
     onLogin?: (payload: unknown) => void;
@@ -190,6 +192,8 @@ async function mockApi(
   } = {},
 ) {
   let authenticated = options.authenticated ?? false;
+  const publicSignupEnabled = options.publicSignupEnabled ?? false;
+  const customerLoginEnabled = options.customerLoginEnabled ?? true;
   const currentSession = options.currentSession ?? CURRENT_SESSION;
   const loginResponses = [...(options.loginResponses ?? [])];
 
@@ -199,6 +203,12 @@ async function mockApi(
     const key = `${request.method()} ${url.pathname}`;
 
     switch (key) {
+      case "GET /v1/auth/config":
+        await fulfillJson(route, 200, {
+          public_signup_enabled: publicSignupEnabled,
+          customer_login_enabled: customerLoginEnabled,
+        });
+        return;
       case "GET /v1/me":
         if (!authenticated) {
           await fulfillJson(route, 401, { detail: "authentication required" });
@@ -365,6 +375,7 @@ test("login reveals workspace field after ambiguous email response and retries",
 
 test("login redirects to signup when no registration record exists", async ({ page }) => {
   await mockApi(page, {
+    publicSignupEnabled: true,
     loginResponses: [
       {
         status: 401,
@@ -414,7 +425,7 @@ test("successful signup rejects a hostile next destination @critical", async ({ 
     attackerReached = true;
     await route.fulfill({ status: 200, contentType: "text/html", body: "attacker" });
   });
-  await mockApi(page);
+  await mockApi(page, { publicSignupEnabled: true });
   const query = new URLSearchParams({ next: "/\\attacker.invalid/path" });
 
   await page.goto(`/signup?${query.toString()}`);
@@ -444,6 +455,7 @@ test("authenticated auth pages reject hostile next destinations @critical", asyn
 
 test("login does not propagate a hostile next destination to signup @critical", async ({ page }) => {
   await mockApi(page, {
+    publicSignupEnabled: true,
     loginResponses: [
       {
         status: 401,
@@ -516,6 +528,7 @@ test("viewer session hides billing and admin navigation and blocks billing opera
 test("signup creates a workspace and continues to the requested page", async ({ page }) => {
   let registerPayload: unknown;
   await mockApi(page, {
+    publicSignupEnabled: true,
     onRegister: (payload) => {
       registerPayload = payload;
     },
@@ -539,7 +552,7 @@ test("signup creates a workspace and continues to the requested page", async ({ 
 test("signup shows Thai duplicate-account and validation messages from stable codes", async ({ page }) => {
   let registerAttempt = 0;
 
-  await mockApi(page);
+  await mockApi(page, { publicSignupEnabled: true });
   await page.route("**/v1/auth/register", async (route) => {
     registerAttempt += 1;
     if (registerAttempt === 1) {
@@ -660,4 +673,112 @@ test("security page supports verification resend and MFA setup", async ({ page }
   await page.getByRole("button", { name: "เริ่มตั้งค่า MFA" }).click();
   await expect(page.getByText("JBSWY3DPEHPK3PXP", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "เปิดใช้ MFA" })).toBeVisible();
+});
+
+test("default-deny landing page hides signup CTAs and unverified/unimplemented claims", async ({
+  page,
+}) => {
+  await page.goto("/");
+
+  await expect(page.getByText("ต่อเดือน • 1 เดือน")).toBeVisible();
+  await expect(page.locator('a[href="/signup"]')).toHaveCount(0);
+
+  const bodyText = await page.locator("body").innerText();
+  const jsonLdText = await page
+    .locator('script[type="application/ld+json"]')
+    .textContent();
+  expect(jsonLdText).toBeTruthy();
+
+  for (const forbidden of [
+    "TOR Diff",
+    "Diff View",
+    "diff view",
+    "24/7",
+    "<1 นาที",
+    "น้อยกว่า 1 นาที",
+    "10,000+",
+    "1 ชั่วโมง",
+    "เรียลไทม์",
+    "Free Trial",
+    "แจ้งเตือนทันที",
+    "แจ้งเตือนคุณทันที",
+    "ลายเซ็นดิจิทัล",
+    "ภายใน 1 วันทำการ",
+  ]) {
+    expect(bodyText).not.toContain(forbidden);
+    expect(jsonLdText!).not.toContain(forbidden);
+  }
+  const metaDesc = await page
+    .locator('meta[name="description"]')
+    .getAttribute("content");
+  expect(metaDesc ?? "").not.toContain("แจ้งเตือนทันที");
+});
+
+test("app layout renders localized 403 denial and login link on pilot session denial", async ({
+  page,
+}) => {
+  await page.route("**/v1/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/v1/me") {
+      await fulfillJson(route, 403, {
+        detail: "user is not invited for pilot access",
+        code: "pilot_user_not_invited",
+      });
+      return;
+    }
+    await fulfillJson(route, 403, { detail: "denied", code: "pilot_route_denied" });
+  });
+
+  await page.goto("/dashboard");
+  await expect(
+    page.getByText("อีเมลนี้ยังไม่ได้รับเชิญให้เข้าใช้งานในรอบ Pilot"),
+  ).toBeVisible();
+  await expect(page.getByRole("link", { name: "ไปหน้าเข้าสู่ระบบ" })).toBeVisible();
+});
+
+test("signup and login fail closed when public signup or customer login is disabled", async ({
+  page,
+}) => {
+  await mockApi(page, {
+    publicSignupEnabled: false,
+    customerLoginEnabled: true,
+    loginResponses: [
+      {
+        status: 401,
+        body: { detail: "registration required", code: "registration_required" },
+      },
+    ],
+  });
+
+  await page.goto("/signup");
+  await expect(
+    page.getByRole("heading", { name: "ปิดการสมัครใช้งานด้วยตนเอง" }),
+  ).toBeVisible();
+  await expect(page.getByLabel("ชื่อบริษัท / องค์กร")).toHaveCount(0);
+  const signupBody = await page.locator("body").innerText();
+  expect(signupBody).not.toContain("real-time");
+  expect(signupBody).not.toContain("เปรียบเทียบเอกสาร TOR");
+
+  await page.goto("/login");
+  await expect(page.locator('a[href="/signup"]')).toHaveCount(0);
+  const loginBody = await page.locator("body").innerText();
+  expect(loginBody).not.toContain("real-time");
+  expect(loginBody).not.toContain("เปรียบเทียบเอกสาร TOR");
+
+  // Even if server returned registration_required, login does NOT redirect to /signup when disabled
+  await page.getByLabel("อีเมล").fill("unregistered@example.com");
+  await page.getByLabel("รหัสผ่าน").fill("super-secret-password");
+  await page.getByRole("button", { name: "เข้าสู่ระบบ" }).click();
+  await expect(page).toHaveURL(/\/login$/);
+
+  // When customer login is disabled (shared_operator_only), login shows closed notice
+  await mockApi(page, {
+    publicSignupEnabled: false,
+    customerLoginEnabled: false,
+  });
+  await page.goto("/login");
+  await expect(
+    page.getByText("ปิดการเข้าสู่ระบบสำหรับลูกค้าชั่วคราว"),
+  ).toBeVisible();
+  await expect(page.getByLabel("รหัสผ่าน")).toHaveCount(0);
 });
