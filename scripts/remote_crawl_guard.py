@@ -316,6 +316,20 @@ def validate_remote_crawl_env(config: Mapping[str, str]) -> list[str]:
         if raw_port and _coerce_port(raw_port) is None:
             problems.append(f"{port_key} must be an integer in 1..65535")
 
+    from egp_db.pilot_admission import resolve_discovery_admission_policy_from_env
+
+    try:
+        pilot_policy = resolve_discovery_admission_policy_from_env(config)
+    except RuntimeError as exc:
+        problems.append(str(exc))
+    else:
+        if pilot_policy.is_pilot_mode:
+            raw_proto = _get(config, "EGP_CRAWLER_AGENT_PROTOCOL").lower()
+            if raw_proto and raw_proto != "off":
+                problems.append(
+                    "EGP_CRAWLER_AGENT_PROTOCOL must be 'off' when EGP_PILOT_EXPOSURE_MODE is active"
+                )
+
     # No required value may still hold a copy-the-template placeholder.
     for key, value in config.items():
         if _PLACEHOLDER_MARKER in str(value):

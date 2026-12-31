@@ -42,6 +42,17 @@ class ProjectPersistenceMixin:
         normalized_status_text = _normalize_optional_text(source_status_text)
 
         with self._engine.begin() as connection:
+            if normalized_run_id is not None:
+                from egp_db.repositories.run_repo import (
+                    verify_active_pilot_run_claim_on_connection,
+                )
+
+                verify_active_pilot_run_claim_on_connection(
+                    connection,
+                    tenant_id=tenant_id,
+                    run_id=normalized_run_id,
+                    admission_policy=getattr(self, "_admission_policy", None),
+                )
             existing_row = self._find_existing_row(
                 connection,
                 tenant_id=tenant_id,

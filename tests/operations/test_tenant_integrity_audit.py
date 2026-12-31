@@ -398,8 +398,8 @@ def _snapshot_table_rows(
 def test_registry_covers_all_required_categories_and_exports_clean_inventory() -> None:
     payload = export_inventory_payload()
     assert payload["schema_version"] == 1
-    assert len(TENANT_TABLE_INVENTORY) == 45
-    assert len(PHYSICAL_FOREIGN_KEYS) == 86
+    assert len(TENANT_TABLE_INVENTORY) == 47
+    assert len(PHYSICAL_FOREIGN_KEYS) == 91
     assert len(PARTIAL_UNIQUE_INDEXES) == 4
 
     present_categories = {entry.category for entry in TENANT_TABLE_INVENTORY}
@@ -411,6 +411,30 @@ def test_registry_covers_all_required_categories_and_exports_clean_inventory() -
         and "audit_log_events" in finding.table_name
         for finding in PRODUCER_COMPATIBILITY_FINDINGS
     )
+
+
+def test_catalog_drift_detects_unscoped_set_null_fk_on_composite_tenant_edge(
+    migrated_db_url: str,
+) -> None:
+    """PR-1G-2 / P1-12: replacing ON DELETE SET NULL (col) with unrestricted SET NULL is caught."""
+    with connect(migrated_db_url) as conn, conn.cursor() as cur:
+        cur.execute(
+            "ALTER TABLE operator_authority_audit_events "
+            "DROP CONSTRAINT operator_authority_audit_principal_fk"
+        )
+        cur.execute(
+            "ALTER TABLE operator_authority_audit_events "
+            "ADD CONSTRAINT operator_authority_audit_principal_fk "
+            "FOREIGN KEY (tenant_id, operator_principal_id) "
+            "REFERENCES operator_principals(tenant_id, id) ON DELETE SET NULL"
+        )
+        conn.commit()
+        drift = check_catalog_drift(cur)
+    assert not drift.is_clean
+    assert any(
+        "operator_authority_audit_events.operator_authority_audit_principal_fk" in item
+        for item in drift.mismatched_fks
+    ), drift.mismatched_fks
 
 
 def test_catalog_matches_declarative_registry_bidirectionally(
@@ -795,8 +819,8 @@ def test_audit_cli_env_only_credential_safety_and_exit_codes(
         )
         assert completed.returncode == 0, completed.stderr
         payload = json.loads(completed.stdout)
-        assert len(payload["tables"]) == 45
-        assert len(payload["physical_foreign_keys"]) == 86
+        assert len(payload["tables"]) == 47
+        assert len(payload["physical_foreign_keys"]) == 91
 
     # Reject --database-url flag so credentials cannot leak via process argv
     bad_flag = subprocess.run(

@@ -1,5 +1,11 @@
 """Repository exports."""
 
+from egp_db.pilot_admission import (
+    DiscoveryAdmissionActor,
+    DiscoveryAdmissionPolicy,
+    PilotAdmissionDeniedError,
+    resolve_discovery_admission_policy_from_env,
+)
 from .audit_repo import AuditLogEventRecord, AuditLogPage, create_audit_repository
 from .candidate_attempt_repo import (
     CandidateAttemptRecord,
@@ -59,6 +65,14 @@ from .document_repo import (
     build_document_record,
     create_document_repository,
 )
+from .operator_authority_repo import (
+    OperatorAuditEventRecord,
+    OperatorAuthorityError,
+    OperatorPrincipalRecord,
+    ProvisionedOperatorResult,
+    SqlOperatorAuthorityRepository,
+    create_operator_authority_repository,
+)
 from .project_repo import ProjectUpsertRecord, build_project_upsert_record
 from .recrawl_request_repo import (
     RecrawlJobInput,
@@ -94,6 +108,16 @@ __all__ = [
     "BillingRecordRecord",
     "BillingSubscriptionRecord",
     "BillingSummary",
+    "DiscoveryAdmissionActor",
+    "DiscoveryAdmissionPolicy",
+    "PilotAdmissionDeniedError",
+    "resolve_discovery_admission_policy_from_env",
+    "OperatorAuditEventRecord",
+    "OperatorAuthorityError",
+    "OperatorPrincipalRecord",
+    "ProvisionedOperatorResult",
+    "SqlOperatorAuthorityRepository",
+    "create_operator_authority_repository",
     "DiscoveryJobRecord",
     "DocumentCaptureAttemptRecord",
     "DocumentCaptureBackfillCandidate",

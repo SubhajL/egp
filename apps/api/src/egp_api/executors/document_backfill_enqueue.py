@@ -7,6 +7,11 @@ import logging
 from typing import Protocol
 
 from egp_api.config import get_database_url
+from egp_db.pilot_admission import (
+    DiscoveryAdmissionPolicy,
+    PilotAdmissionDeniedError,
+    resolve_discovery_admission_policy_from_env,
+)
 from egp_db.repositories.discovery_job_repo import create_discovery_job_repository
 from egp_db.repositories.document_capture_attempt_repo import (
     DocumentCaptureBackfillCandidate,
@@ -42,6 +47,7 @@ def enqueue_document_backfill_jobs(
     database_url: str,
     capture_attempt_repository: _CaptureAttemptStore | None = None,
     discovery_job_repository: _PendingDiscoveryJobStore | None = None,
+    admission_policy: DiscoveryAdmissionPolicy | None = None,
     now=None,
     limit: int = 50,
     max_attempts: int = 3,
@@ -52,6 +58,17 @@ def enqueue_document_backfill_jobs(
     no_documents_max_age_days: int = 30,
 ) -> dict[str, int]:
     """Enqueue due project-number backfill jobs for zero invitation/TOR projects."""
+
+    policy = (
+        admission_policy
+        if admission_policy is not None
+        else resolve_discovery_admission_policy_from_env()
+    )
+    if policy.is_pilot_mode:
+        raise PilotAdmissionDeniedError(
+            "document backfill enqueue is disabled in pilot mode",
+            code="pilot_producer_disabled",
+        )
 
     capture_repository = capture_attempt_repository or create_document_capture_attempt_repository(
         database_url=database_url,
@@ -133,16 +150,20 @@ def main(
 ) -> int:
     args = _build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO)
-    summary = enqueue(
-        database_url=get_database_url(args.database_url),
-        limit=args.limit,
-        max_attempts=args.max_attempts,
-        base_backoff_seconds=args.base_backoff_seconds,
-        max_backoff_seconds=args.max_backoff_seconds,
-        enqueued_stale_after_seconds=args.enqueued_stale_after_seconds,
-        no_documents_retry_seconds=args.no_documents_retry_seconds,
-        no_documents_max_age_days=args.no_documents_max_age_days,
-    )
+    try:
+        summary = enqueue(
+            database_url=get_database_url(args.database_url),
+            limit=args.limit,
+            max_attempts=args.max_attempts,
+            base_backoff_seconds=args.base_backoff_seconds,
+            max_backoff_seconds=args.max_backoff_seconds,
+            enqueued_stale_after_seconds=args.enqueued_stale_after_seconds,
+            no_documents_retry_seconds=args.no_documents_retry_seconds,
+            no_documents_max_age_days=args.no_documents_max_age_days,
+        )
+    except (PilotAdmissionDeniedError, RuntimeError) as exc:
+        logger.error("Document backfill enqueue refused: %s", exc)
+        return 2
     logger.info(
         "Enqueued document backfill jobs (new=%d of candidates=%d, attempts=%d, skipped=%d)",
         summary["created_count"],

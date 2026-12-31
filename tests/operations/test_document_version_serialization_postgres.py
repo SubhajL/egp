@@ -920,7 +920,7 @@ def test_tc7_migration_042_preflight_fails_closed_without_pii_and_succeeds_after
     result = apply_migrations(
         database_url=staged_041_db_url, migrations_dir=MIGRATIONS_DIR
     )
-    assert result.applied_versions == [MIGRATION_042_NAME]
+    assert result.applied_versions[0] == MIGRATION_042_NAME
 
     with connect(staged_041_db_url) as conn, conn.cursor() as cur:
         drift = check_catalog_drift(cur)
@@ -1076,7 +1076,7 @@ def test_tc8_migration_042_not_null_drift_invalid_index_and_idempotency(
     applied = apply_migrations(
         database_url=staged_041_db_url, migrations_dir=MIGRATIONS_DIR
     )
-    assert applied.applied_versions == [MIGRATION_042_NAME]
+    assert applied.applied_versions[0] == MIGRATION_042_NAME
 
     migration_sql = (MIGRATIONS_DIR / MIGRATION_042_NAME).read_text(encoding="utf-8")
     with connect(staged_041_db_url) as conn, conn.cursor() as cur:

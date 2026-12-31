@@ -212,6 +212,13 @@ def check_catalog_drift(cur: Cursor[Any]) -> CatalogDriftReport:
                 ORDER BY k.ord
             ) AS target_columns,
             con.confdeltype::text AS delete_code,
+            ARRAY(
+                SELECT a.attname
+                FROM unnest(COALESCE(con.confdelsetcols, ARRAY[]::smallint[]))
+                     WITH ORDINALITY AS d(attnum, ord)
+                JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = d.attnum
+                ORDER BY d.ord
+            ) AS delete_set_null_columns,
             con.convalidated,
             con.condeferrable,
             con.condeferred
@@ -232,6 +239,7 @@ def check_catalog_drift(cur: Cursor[Any]) -> CatalogDriftReport:
             tgt_table,
             tgt_cols,
             del_code,
+            del_set_null_cols,
             validated,
             deferrable,
             deferred,
@@ -241,6 +249,7 @@ def check_catalog_drift(cur: Cursor[Any]) -> CatalogDriftReport:
             str(tgt_table),
             tuple(str(c) for c in tgt_cols),
             _PG_DELETE_ACTION_MAP.get(str(del_code), str(del_code)),
+            tuple(str(c) for c in (del_set_null_cols or ())),
             bool(validated),
             bool(deferrable),
             bool(deferred),
@@ -252,6 +261,7 @@ def check_catalog_drift(cur: Cursor[Any]) -> CatalogDriftReport:
             fk.target_table,
             fk.target_columns,
             fk.delete_action,
+            fk.delete_set_null_columns,
             fk.validated,
             fk.deferrable,
             fk.initially_deferred,

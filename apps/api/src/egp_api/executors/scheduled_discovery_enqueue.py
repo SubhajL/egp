@@ -22,6 +22,11 @@ from collections.abc import Callable
 from typing import Protocol
 
 from egp_api.config import get_database_url
+from egp_db.pilot_admission import (
+    DiscoveryAdmissionPolicy,
+    PilotAdmissionDeniedError,
+    resolve_discovery_admission_policy_from_env,
+)
 from egp_db.repositories.discovery_job_repo import create_discovery_job_repository
 
 
@@ -46,6 +51,7 @@ def enqueue_scheduled_discovery_jobs(
     database_url: str,
     discovery_job_repository: _PendingDiscoveryJobStore | None = None,
     scheduler: Callable[..., dict[str, object]] | None = None,
+    admission_policy: DiscoveryAdmissionPolicy | None = None,
     now=None,
 ) -> dict[str, int]:
     """Plan due scheduled crawls and enqueue them as ``schedule`` outbox jobs.
@@ -55,6 +61,17 @@ def enqueue_scheduled_discovery_jobs(
     duplicates). ``scheduler`` is injected in tests; in production it defaults
     to the worker's ``run_scheduled_discovery`` planning function.
     """
+
+    policy = (
+        admission_policy
+        if admission_policy is not None
+        else resolve_discovery_admission_policy_from_env()
+    )
+    if policy.is_pilot_mode:
+        raise PilotAdmissionDeniedError(
+            "scheduled discovery enqueue is disabled in pilot mode",
+            code="pilot_producer_disabled",
+        )
 
     if scheduler is None:
         # Lazy import keeps egp_worker a runtime-only (not import-time) dependency.
@@ -108,7 +125,11 @@ def main(
 ) -> int:
     args = _build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO)
-    summary = enqueue(database_url=get_database_url(args.database_url))
+    try:
+        summary = enqueue(database_url=get_database_url(args.database_url))
+    except (PilotAdmissionDeniedError, RuntimeError) as exc:
+        logger.error("Scheduled discovery enqueue refused: %s", exc)
+        return 2
     logger.info(
         "Enqueued scheduled discovery jobs (new=%d of due=%d, attempts=%d)",
         summary["created_count"],

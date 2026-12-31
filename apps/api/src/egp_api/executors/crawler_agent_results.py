@@ -512,6 +512,17 @@ def build_crawler_agent_inbox_runtime(
     Deliberately does not read `app.state`: this runs as its own container.
     """
 
+    from egp_db.pilot_admission import (
+        PilotAdmissionDeniedError,
+        resolve_discovery_admission_policy_from_env,
+    )
+
+    if resolve_discovery_admission_policy_from_env().is_pilot_mode:
+        raise PilotAdmissionDeniedError(
+            "crawler-agent inbox draining is disabled in pilot mode",
+            code="pilot_producer_disabled",
+        )
+
     protocol = get_crawler_agent_protocol(None)
 
     from egp_api.bootstrap.notifications import build_notification_stack
@@ -653,12 +664,25 @@ def main(
 ) -> int:
     args = _build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO)
-    runtime = runtime_factory(args.database_url, artifact_root=args.artifact_root)
+    from egp_db.pilot_admission import (
+        PilotAdmissionDeniedError,
+        resolve_discovery_admission_policy_from_env,
+    )
+
+    try:
+        if resolve_discovery_admission_policy_from_env().is_pilot_mode:
+            raise PilotAdmissionDeniedError(
+                "crawler-agent inbox draining is disabled in pilot mode",
+                code="pilot_producer_disabled",
+            )
+        runtime = runtime_factory(args.database_url, artifact_root=args.artifact_root)
+    except PilotAdmissionDeniedError as exc:
+        _logger.error("crawler agent inbox blocked in pilot mode: %s", exc)
+        return 2
 
     if runtime.protocol == "off":
-        # Deliberately drains anyway. Turning ingress off must not strand results
-        # that were already accepted while it was on; a separate stop of this
-        # container is the emergency control.
+        # Deliberately drains anyway in non-pilot mode. Turning ingress off must
+        # not strand results already accepted while it was on.
         _logger.info("crawler agent protocol is off; draining already-accepted results only")
 
     if args.once:

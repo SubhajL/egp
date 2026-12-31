@@ -48,8 +48,14 @@ class _UnavailableCandidateRepository:
     def reconcile_open_candidates(self, **_kwargs: object) -> int:
         raise self._error
 
-    def list_open_candidate_runs(self, *, limit: int = 100) -> list[tuple[str, str]]:
-        del limit
+    def list_open_candidate_runs(
+        self,
+        *,
+        limit: int = 100,
+        tenant_id: str | None = None,
+        require_operator_admitted_job: bool = False,
+    ) -> list[tuple[str, str]]:
+        del limit, tenant_id, require_operator_admitted_job
         raise self._error
 
 
@@ -261,8 +267,40 @@ class RunService:
             return read_bounded_redacted_log(log_path)
         return None
 
-    def reconcile_missing_workers(self, *, owner_pid: int) -> list[CrawlRunRecord]:
-        failed_runs = self._repository.fail_runs_with_missing_workers(owner_pid=owner_pid)
+    def reconcile_missing_workers(
+        self,
+        *,
+        owner_pid: int,
+        tenant_id: str | None = None,
+    ) -> list[CrawlRunRecord]:
+        from egp_db.pilot_admission import resolve_discovery_admission_policy_from_env
+
+        policy_getter = getattr(self._repository, "_effective_admission_policy", None)
+        pilot_policy = (
+            policy_getter()
+            if callable(policy_getter)
+            else resolve_discovery_admission_policy_from_env()
+        )
+        scoped_tenant_id = tenant_id
+        require_operator_admitted_job = False
+        if pilot_policy.is_pilot_mode:
+            if (
+                scoped_tenant_id is not None
+                and scoped_tenant_id != pilot_policy.sole_allowed_tenant_id
+            ):
+                return []
+            scoped_tenant_id = pilot_policy.sole_allowed_tenant_id
+            require_operator_admitted_job = True
+
+        try:
+            failed_runs = self._repository.fail_runs_with_missing_workers(
+                owner_pid=owner_pid,
+                tenant_id=scoped_tenant_id,
+            )
+        except TypeError:
+            failed_runs = self._repository.fail_runs_with_missing_workers(owner_pid=owner_pid)
+            if scoped_tenant_id is not None:
+                failed_runs = [run for run in failed_runs if run.tenant_id == scoped_tenant_id]
         if self._database_url is None:
             return failed_runs
         try:
@@ -303,15 +341,28 @@ class RunService:
                         run.id,
                     )
         try:
-            open_candidate_runs = candidate_repository.list_open_candidate_runs(limit=100)
+            try:
+                open_candidate_runs = candidate_repository.list_open_candidate_runs(
+                    limit=100,
+                    tenant_id=scoped_tenant_id,
+                    require_operator_admitted_job=require_operator_admitted_job,
+                )
+            except TypeError:
+                open_candidate_runs = candidate_repository.list_open_candidate_runs(limit=100)
+                if scoped_tenant_id is not None:
+                    open_candidate_runs = [
+                        pair for pair in open_candidate_runs if pair[0] == scoped_tenant_id
+                    ]
         except Exception:
             logger.exception("Failed to enumerate accepted candidates needing repair")
             open_candidate_runs = []
-        for tenant_id, run_id in open_candidate_runs:
-            if (tenant_id, run_id) in newly_failed_keys:
+        for open_tenant_id, run_id in open_candidate_runs:
+            if scoped_tenant_id is not None and open_tenant_id != scoped_tenant_id:
+                continue
+            if (open_tenant_id, run_id) in newly_failed_keys:
                 continue
             run = self._repository.find_run_by_id_for_tenant(
-                tenant_id=tenant_id,
+                tenant_id=open_tenant_id,
                 run_id=run_id,
             )
             if run is None or run.status not in {
@@ -320,7 +371,7 @@ class RunService:
             }:
                 continue
             report = complete_abnormal_run(
-                tenant_id=tenant_id,
+                tenant_id=open_tenant_id,
                 run_id=run_id,
                 failure_code="worker_lost",
                 candidate_reason=_candidate_reason_for_terminal_run(run),
@@ -333,7 +384,7 @@ class RunService:
             logger.error(
                 "Terminal-run candidate cleanup remains incomplete "
                 "(tenant_id=%s run_id=%s candidate_error=%s run_error=%s)",
-                tenant_id,
+                open_tenant_id,
                 run_id,
                 report.candidate_reconciliation_error_type,
                 report.run_terminalization_error_type,

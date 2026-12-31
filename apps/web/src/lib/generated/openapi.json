@@ -758,6 +758,81 @@
         "title": "AdminUserResponse",
         "type": "object"
       },
+      "AdmittedDiscoveryJobResponse": {
+        "properties": {
+          "admitted_by_operator_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admitted By Operator Id"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "execution_backend": {
+            "title": "Execution Backend",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "job_status": {
+            "title": "Job Status",
+            "type": "string"
+          },
+          "keyword": {
+            "title": "Keyword",
+            "type": "string"
+          },
+          "live": {
+            "title": "Live",
+            "type": "boolean"
+          },
+          "profile_id": {
+            "title": "Profile Id",
+            "type": "string"
+          },
+          "profile_type": {
+            "title": "Profile Type",
+            "type": "string"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "trigger_type": {
+            "title": "Trigger Type",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "profile_id",
+          "profile_type",
+          "keyword",
+          "trigger_type",
+          "live",
+          "job_status",
+          "execution_backend",
+          "admitted_by_operator_id",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "AdmittedDiscoveryJobResponse",
+        "type": "object"
+      },
       "AgentClaimRequest": {
         "properties": {
           "agent_id": {
@@ -4879,6 +4954,196 @@
         "title": "OneDriveOAuthStartResponse",
         "type": "object"
       },
+      "OperatorAuditEventResponse": {
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "actor_label": {
+            "title": "Actor Label",
+            "type": "string"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "discovery_job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Discovery Job Id"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "metadata_json": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata Json"
+          },
+          "occurred_at": {
+            "title": "Occurred At",
+            "type": "string"
+          },
+          "operator_principal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operator Principal Id"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "reason_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason Code"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "operator_principal_id",
+          "action",
+          "outcome",
+          "actor_label",
+          "reason_code",
+          "discovery_job_id",
+          "metadata_json",
+          "occurred_at",
+          "created_at"
+        ],
+        "title": "OperatorAuditEventResponse",
+        "type": "object"
+      },
+      "OperatorCustodySnapshotResponse": {
+        "properties": {
+          "inflight_job_count": {
+            "title": "Inflight Job Count",
+            "type": "integer"
+          },
+          "inflight_jobs": {
+            "items": {
+              "$ref": "#/components/schemas/RedactedInflightJobResponse"
+            },
+            "title": "Inflight Jobs",
+            "type": "array"
+          },
+          "pilot_exposure_mode": {
+            "title": "Pilot Exposure Mode",
+            "type": "string"
+          },
+          "recent_audit_events": {
+            "items": {
+              "$ref": "#/components/schemas/OperatorAuditEventResponse"
+            },
+            "title": "Recent Audit Events",
+            "type": "array"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pilot_exposure_mode",
+          "tenant_id",
+          "inflight_job_count",
+          "inflight_jobs",
+          "recent_audit_events"
+        ],
+        "title": "OperatorCustodySnapshotResponse",
+        "type": "object"
+      },
+      "OperatorPilotAdmissionRequest": {
+        "properties": {
+          "keyword": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Keyword",
+            "type": "string"
+          },
+          "live": {
+            "default": true,
+            "title": "Live",
+            "type": "boolean"
+          },
+          "profile_id": {
+            "minLength": 1,
+            "title": "Profile Id",
+            "type": "string"
+          },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Id"
+          }
+        },
+        "required": [
+          "profile_id",
+          "keyword"
+        ],
+        "title": "OperatorPilotAdmissionRequest",
+        "type": "object"
+      },
+      "OperatorPilotAdmissionResponse": {
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/AdmittedDiscoveryJobResponse"
+          },
+          "operator_id": {
+            "title": "Operator Id",
+            "type": "string"
+          },
+          "operator_name": {
+            "title": "Operator Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operator_id",
+          "operator_name",
+          "job"
+        ],
+        "title": "OperatorPilotAdmissionResponse",
+        "type": "object"
+      },
       "PaymentConfigResponse": {
         "properties": {
           "line_add_url": {
@@ -5837,6 +6102,93 @@
           "blocker_code"
         ],
         "title": "RecoveryDecisionResponse",
+        "type": "object"
+      },
+      "RedactedInflightJobResponse": {
+        "properties": {
+          "admitted_by_operator_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admitted By Operator Id"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "execution_backend": {
+            "title": "Execution Backend",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "is_claimed": {
+            "title": "Is Claimed",
+            "type": "boolean"
+          },
+          "job_status": {
+            "title": "Job Status",
+            "type": "string"
+          },
+          "keyword": {
+            "title": "Keyword",
+            "type": "string"
+          },
+          "lease_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease Expires At"
+          },
+          "profile_id": {
+            "title": "Profile Id",
+            "type": "string"
+          },
+          "profile_type": {
+            "title": "Profile Type",
+            "type": "string"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "trigger_type": {
+            "title": "Trigger Type",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "profile_id",
+          "profile_type",
+          "keyword",
+          "trigger_type",
+          "job_status",
+          "execution_backend",
+          "admitted_by_operator_id",
+          "is_claimed",
+          "lease_expires_at",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "RedactedInflightJobResponse",
         "type": "object"
       },
       "RegisterRequest": {
@@ -7749,6 +8101,14 @@
         ],
         "title": "WebhookResponse",
         "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "OperatorTokenHeader": {
+        "description": "Distinct operator authority token (verified pre-body).",
+        "in": "header",
+        "name": "X-EGP-Operator-Token",
+        "type": "apiKey"
       }
     }
   },
@@ -11123,6 +11483,160 @@
         "summary": "Me",
         "tags": [
           "auth"
+        ]
+      }
+    },
+    "/v1/operator/pilot/admissions": {
+      "post": {
+        "operationId": "admit_pilot_discovery_job_v1_operator_pilot_admissions_post",
+        "parameters": [
+          {
+            "description": "Distinct operator authority token (verified pre-body).",
+            "in": "header",
+            "name": "X-EGP-Operator-Token",
+            "required": true,
+            "schema": {
+              "description": "Distinct operator authority token (verified pre-body).",
+              "title": "X-Egp-Operator-Token",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperatorPilotAdmissionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorPilotAdmissionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Missing or invalid operator authority token."
+          },
+          "403": {
+            "description": "Operator token revoked, expired, out-of-scope, or pilot disabled."
+          },
+          "404": {
+            "description": "Pilot profile not found for allowlisted tenant."
+          },
+          "409": {
+            "description": "Pilot 1-in-flight admission cap reached."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OperatorTokenHeader": []
+          }
+        ],
+        "summary": "Admit Pilot Discovery Job",
+        "tags": [
+          "pilot-operator"
+        ]
+      }
+    },
+    "/v1/operator/pilot/custody": {
+      "get": {
+        "operationId": "get_pilot_custody_snapshot_v1_operator_pilot_custody_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "audit_limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Audit Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Distinct operator authority token (verified pre-body).",
+            "in": "header",
+            "name": "X-EGP-Operator-Token",
+            "required": true,
+            "schema": {
+              "description": "Distinct operator authority token (verified pre-body).",
+              "title": "X-Egp-Operator-Token",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorCustodySnapshotResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Missing or invalid operator authority token."
+          },
+          "403": {
+            "description": "Operator token revoked, expired, out-of-scope, or pilot disabled."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OperatorTokenHeader": []
+          }
+        ],
+        "summary": "Get Pilot Custody Snapshot",
+        "tags": [
+          "pilot-operator"
         ]
       }
     },

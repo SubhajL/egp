@@ -1192,6 +1192,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/operator/pilot/admissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Admit Pilot Discovery Job */
+        post: operations["admit_pilot_discovery_job_v1_operator_pilot_admissions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/pilot/custody": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Pilot Custody Snapshot */
+        get: operations["get_pilot_custody_snapshot_v1_operator_pilot_custody_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/projects": {
         parameters: {
             query?: never;
@@ -1690,6 +1724,33 @@ export interface components {
             role: string;
             /** Status */
             status: string;
+            /** Updated At */
+            updated_at: string;
+        };
+        /** AdmittedDiscoveryJobResponse */
+        AdmittedDiscoveryJobResponse: {
+            /** Admitted By Operator Id */
+            admitted_by_operator_id: string | null;
+            /** Created At */
+            created_at: string;
+            /** Execution Backend */
+            execution_backend: string;
+            /** Id */
+            id: string;
+            /** Job Status */
+            job_status: string;
+            /** Keyword */
+            keyword: string;
+            /** Live */
+            live: boolean;
+            /** Profile Id */
+            profile_id: string;
+            /** Profile Type */
+            profile_type: string;
+            /** Tenant Id */
+            tenant_id: string;
+            /** Trigger Type */
+            trigger_type: string;
             /** Updated At */
             updated_at: string;
         };
@@ -3017,6 +3078,68 @@ export interface components {
             /** State */
             state: string;
         };
+        /** OperatorAuditEventResponse */
+        OperatorAuditEventResponse: {
+            /** Action */
+            action: string;
+            /** Actor Label */
+            actor_label: string;
+            /** Created At */
+            created_at: string;
+            /** Discovery Job Id */
+            discovery_job_id: string | null;
+            /** Id */
+            id: string;
+            /** Metadata Json */
+            metadata_json: {
+                [key: string]: unknown;
+            } | null;
+            /** Occurred At */
+            occurred_at: string;
+            /** Operator Principal Id */
+            operator_principal_id: string | null;
+            /** Outcome */
+            outcome: string;
+            /** Reason Code */
+            reason_code: string | null;
+            /** Tenant Id */
+            tenant_id: string;
+        };
+        /** OperatorCustodySnapshotResponse */
+        OperatorCustodySnapshotResponse: {
+            /** Inflight Job Count */
+            inflight_job_count: number;
+            /** Inflight Jobs */
+            inflight_jobs: components["schemas"]["RedactedInflightJobResponse"][];
+            /** Pilot Exposure Mode */
+            pilot_exposure_mode: string;
+            /** Recent Audit Events */
+            recent_audit_events: components["schemas"]["OperatorAuditEventResponse"][];
+            /** Tenant Id */
+            tenant_id: string;
+        };
+        /** OperatorPilotAdmissionRequest */
+        OperatorPilotAdmissionRequest: {
+            /** Keyword */
+            keyword: string;
+            /**
+             * Live
+             * @default true
+             */
+            live: boolean;
+            /** Profile Id */
+            profile_id: string;
+            /** Tenant Id */
+            tenant_id?: string | null;
+        };
+        /** OperatorPilotAdmissionResponse */
+        OperatorPilotAdmissionResponse: {
+            job: components["schemas"]["AdmittedDiscoveryJobResponse"];
+            /** Operator Id */
+            operator_id: string;
+            /** Operator Name */
+            operator_name: string;
+        };
         /** PaymentConfigResponse */
         PaymentConfigResponse: {
             /** Line Add Url */
@@ -3307,6 +3430,35 @@ export interface components {
             blocker_code: string | null;
             /** Code */
             code: string;
+        };
+        /** RedactedInflightJobResponse */
+        RedactedInflightJobResponse: {
+            /** Admitted By Operator Id */
+            admitted_by_operator_id: string | null;
+            /** Created At */
+            created_at: string;
+            /** Execution Backend */
+            execution_backend: string;
+            /** Id */
+            id: string;
+            /** Is Claimed */
+            is_claimed: boolean;
+            /** Job Status */
+            job_status: string;
+            /** Keyword */
+            keyword: string;
+            /** Lease Expires At */
+            lease_expires_at: string | null;
+            /** Profile Id */
+            profile_id: string;
+            /** Profile Type */
+            profile_type: string;
+            /** Tenant Id */
+            tenant_id: string;
+            /** Trigger Type */
+            trigger_type: string;
+            /** Updated At */
+            updated_at: string;
         };
         /** RegisterRequest */
         RegisterRequest: {
@@ -6154,6 +6306,119 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CurrentSessionResponse"];
+                };
+            };
+        };
+    };
+    admit_pilot_discovery_job_v1_operator_pilot_admissions_post: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Distinct operator authority token (verified pre-body). */
+                "X-EGP-Operator-Token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OperatorPilotAdmissionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperatorPilotAdmissionResponse"];
+                };
+            };
+            /** @description Missing or invalid operator authority token. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Operator token revoked, expired, out-of-scope, or pilot disabled. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Pilot profile not found for allowlisted tenant. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Pilot 1-in-flight admission cap reached. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_pilot_custody_snapshot_v1_operator_pilot_custody_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+                audit_limit?: number;
+            };
+            header: {
+                /** @description Distinct operator authority token (verified pre-body). */
+                "X-EGP-Operator-Token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperatorCustodySnapshotResponse"];
+                };
+            };
+            /** @description Missing or invalid operator authority token. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Operator token revoked, expired, out-of-scope, or pilot disabled. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

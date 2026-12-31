@@ -111,6 +111,7 @@ class PhysicalForeignKeySpec:
     target_table: str
     target_columns: tuple[str, ...]
     delete_action: FkDeleteAction
+    delete_set_null_columns: tuple[str, ...] = ()
     validated: bool = True
     deferrable: bool = False
     initially_deferred: bool = False
@@ -279,6 +280,58 @@ TENANT_TABLE_INVENTORY: tuple[TableInventoryEntry, ...] = (
         producers=("egp_db.repositories.auth_repo",),
         composite_unique_key_plan="Not referenced as composite parent.",
     ),
+    TableInventoryEntry(
+        table_name="operator_principals",
+        category="auth_session_action",
+        tenant_scope_model="direct_tenant",
+        tenant_column="tenant_id",
+        tenant_column_nullable=False,
+        primary_key=("id",),
+        required_columns=(
+            _col("id"),
+            _col("tenant_id"),
+            _col("operator_name"),
+            _col("token_prefix"),
+            _col("token_hash"),
+            _col("scopes_json"),
+            _col("status"),
+            _col("issued_by"),
+            _col("issued_reason"),
+            _col("expires_at"),
+            _col("revoked_at", True),
+            _col("revoked_by", True),
+        ),
+        nullable_pre_tenant_semantics="Non-null tenant_id; distinct operator authority bound to one tenant.",
+        actor_identifiers=(),
+        delete_semantics="ON DELETE CASCADE from tenants; referenced via composite ON DELETE SET NULL from discovery_jobs and operator_authority_audit_events.",
+        old_writer_compatibility="Additive PR-1G-2 authority table; composite UNIQUE(tenant_id, id) included from creation.",
+        producers=("egp_db.repositories.operator_authority_repo",),
+        composite_unique_key_plan="Already present: operator_principals_tenant_id_id_key (043).",
+    ),
+    TableInventoryEntry(
+        table_name="operator_authority_audit_events",
+        category="auth_session_action",
+        tenant_scope_model="direct_tenant",
+        tenant_column="tenant_id",
+        tenant_column_nullable=False,
+        primary_key=("id",),
+        required_columns=(
+            _col("id"),
+            _col("tenant_id"),
+            _col("operator_principal_id", True),
+            _col("action"),
+            _col("outcome"),
+            _col("actor_label"),
+            _col("reason_code", True),
+            _col("discovery_job_id", True),
+        ),
+        nullable_pre_tenant_semantics="Non-null tenant_id; operator_principal_id and discovery_job_id are nullable.",
+        actor_identifiers=(),
+        delete_semantics="ON DELETE CASCADE from tenants; column-scoped ON DELETE SET NULL on operator_principal_id and discovery_job_id.",
+        old_writer_compatibility="Additive PR-1G-2 audit table; composite tenant FKs enforced from creation.",
+        producers=("egp_db.repositories.operator_authority_repo",),
+        composite_unique_key_plan="Not referenced as composite parent.",
+    ),
     # --- 2. profile_job_run_request_candidate (6) ---
     TableInventoryEntry(
         table_name="crawl_profiles",
@@ -337,6 +390,7 @@ TENANT_TABLE_INVENTORY: tuple[TableInventoryEntry, ...] = (
             _col("job_status"),
             _col("execution_backend"),
             _col("recrawl_request_id", True),
+            _col("admitted_by_operator_id", True),
         ),
         nullable_pre_tenant_semantics="Non-null tenant_id and profile_id; recrawl_request_id nullable.",
         actor_identifiers=(),
@@ -1248,6 +1302,7 @@ def _fk(
     tgt_cols: tuple[str, ...],
     delete_action: FkDeleteAction,
     *,
+    delete_set_null_columns: tuple[str, ...] = (),
     deferrable: bool = False,
     initially_deferred: bool = False,
     is_tenant_root_fk: bool = False,
@@ -1259,6 +1314,7 @@ def _fk(
         target_table=tgt_table,
         target_columns=tgt_cols,
         delete_action=delete_action,
+        delete_set_null_columns=delete_set_null_columns,
         validated=True,
         deferrable=deferrable,
         initially_deferred=initially_deferred,
@@ -1268,6 +1324,53 @@ def _fk(
 
 PHYSICAL_FOREIGN_KEYS: tuple[PhysicalForeignKeySpec, ...] = (
     # account_action_tokens (2)
+    _fk(
+        "discovery_jobs_admitted_operator_fk",
+        "discovery_jobs",
+        ("tenant_id", "admitted_by_operator_id"),
+        "operator_principals",
+        ("tenant_id", "id"),
+        "SET NULL",
+        delete_set_null_columns=("admitted_by_operator_id",),
+    ),
+    # operator_principals (1)
+    _fk(
+        "operator_principals_tenant_id_fkey",
+        "operator_principals",
+        ("tenant_id",),
+        "tenants",
+        ("id",),
+        "CASCADE",
+        is_tenant_root_fk=True,
+    ),
+    # operator_authority_audit_events (3)
+    _fk(
+        "operator_authority_audit_events_tenant_id_fkey",
+        "operator_authority_audit_events",
+        ("tenant_id",),
+        "tenants",
+        ("id",),
+        "CASCADE",
+        is_tenant_root_fk=True,
+    ),
+    _fk(
+        "operator_authority_audit_principal_fk",
+        "operator_authority_audit_events",
+        ("tenant_id", "operator_principal_id"),
+        "operator_principals",
+        ("tenant_id", "id"),
+        "SET NULL",
+        delete_set_null_columns=("operator_principal_id",),
+    ),
+    _fk(
+        "operator_authority_audit_job_fk",
+        "operator_authority_audit_events",
+        ("tenant_id", "discovery_job_id"),
+        "discovery_jobs",
+        ("tenant_id", "id"),
+        "SET NULL",
+        delete_set_null_columns=("discovery_job_id",),
+    ),
     _fk(
         "account_action_tokens_tenant_id_fkey",
         "account_action_tokens",
@@ -2052,6 +2155,11 @@ COMPOSITE_PARENT_UNIQUE_KEYS: tuple[CompositeUniqueSpec, ...] = (
     CompositeUniqueSpec(
         "documents", "documents_tenant_project_id_uq", ("tenant_id", "project_id", "id")
     ),
+    CompositeUniqueSpec(
+        "operator_principals",
+        "operator_principals_tenant_id_id_key",
+        ("tenant_id", "id"),
+    ),
     CompositeUniqueSpec("projects", "projects_tenant_id_id_key", ("tenant_id", "id")),
 )
 
@@ -2085,7 +2193,73 @@ PARTIAL_UNIQUE_INDEXES: tuple[PartialUniqueIndexSpec, ...] = (
 # ---------------------------------------------------------------------------
 
 TENANT_INTEGRITY_EDGES: tuple[TenantIntegrityEdge, ...] = (
-    # --- 1. auth_session_action (2) ---
+    # --- 1. auth_session_action (5) ---
+    TenantIntegrityEdge(
+        edge_id="discovery_jobs.admitted_by_operator_id->operator_principals",
+        category="profile_job_run_request_candidate",
+        predicate_kind="cross_tenant_ownership",
+        source_table="discovery_jobs",
+        source_columns=("tenant_id", "admitted_by_operator_id"),
+        target_table="operator_principals",
+        target_columns=("tenant_id", "id"),
+        nullable=True,
+        has_sql_fk=True,
+        delete_action="SET NULL (admitted_by_operator_id)",
+        classification="already_enforced",
+        target_pr="none",
+        old_writer_compatibility="Nullable additive column enforced via composite FK in migration 043.",
+        count_sql=(
+            "SELECT COUNT(*) FROM discovery_jobs dj "
+            "LEFT JOIN operator_principals op "
+            "ON op.id = dj.admitted_by_operator_id AND op.tenant_id = dj.tenant_id "
+            "WHERE dj.admitted_by_operator_id IS NOT NULL AND op.id IS NULL"
+        ),
+        notes="Composite tenant FK enforced in migration 043.",
+    ),
+    TenantIntegrityEdge(
+        edge_id="operator_authority_audit_events.operator_principal_id->operator_principals",
+        category="auth_session_action",
+        predicate_kind="cross_tenant_ownership",
+        source_table="operator_authority_audit_events",
+        source_columns=("tenant_id", "operator_principal_id"),
+        target_table="operator_principals",
+        target_columns=("tenant_id", "id"),
+        nullable=True,
+        has_sql_fk=True,
+        delete_action="SET NULL (operator_principal_id)",
+        classification="already_enforced",
+        target_pr="none",
+        old_writer_compatibility="Composite tenant FK enforced from migration 043.",
+        count_sql=(
+            "SELECT COUNT(*) FROM operator_authority_audit_events ev "
+            "LEFT JOIN operator_principals op "
+            "ON op.id = ev.operator_principal_id AND op.tenant_id = ev.tenant_id "
+            "WHERE ev.operator_principal_id IS NOT NULL AND op.id IS NULL"
+        ),
+        notes="Composite tenant FK enforced in migration 043.",
+    ),
+    TenantIntegrityEdge(
+        edge_id="operator_authority_audit_events.discovery_job_id->discovery_jobs",
+        category="auth_session_action",
+        predicate_kind="cross_tenant_ownership",
+        source_table="operator_authority_audit_events",
+        source_columns=("tenant_id", "discovery_job_id"),
+        target_table="discovery_jobs",
+        target_columns=("tenant_id", "id"),
+        nullable=True,
+        has_sql_fk=True,
+        delete_action="SET NULL (discovery_job_id)",
+        classification="already_enforced",
+        target_pr="none",
+        old_writer_compatibility="Composite tenant FK enforced from migration 043.",
+        count_sql=(
+            "SELECT COUNT(*) FROM operator_authority_audit_events ev "
+            "LEFT JOIN discovery_jobs dj "
+            "ON dj.id = ev.discovery_job_id AND dj.tenant_id = ev.tenant_id "
+            "WHERE ev.discovery_job_id IS NOT NULL AND dj.id IS NULL"
+        ),
+        notes="Composite tenant FK enforced in migration 043.",
+    ),
     TenantIntegrityEdge(
         edge_id="user_sessions.user_id->users",
         category="auth_session_action",

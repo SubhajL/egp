@@ -8,6 +8,10 @@ import re
 from egp_api.auth import AUTHENTICATED_ROLES, AuthContext
 from egp_api.config import PilotExposureMode
 from egp_db.db_utils import normalize_uuid_string
+from egp_db.pilot_admission import (
+    DEFAULT_OFF_ADMISSION_POLICY,
+    DiscoveryAdmissionPolicy,
+)
 
 _ID = r"[A-Za-z0-9_-]+"
 
@@ -88,6 +92,16 @@ class PilotExposurePolicy:
     @property
     def customer_login_enabled(self) -> bool:
         return self.mode != "shared_operator_only"
+
+    def to_discovery_admission_policy(self) -> DiscoveryAdmissionPolicy:
+        if not self.is_pilot_mode:
+            return DEFAULT_OFF_ADMISSION_POLICY
+        return DiscoveryAdmissionPolicy(
+            pilot_exposure_mode=self.mode,
+            allowed_tenant_ids=self.allowed_tenant_ids,
+            max_inflight_jobs=1,
+            forbid_agent_backend=True,
+        )
 
     def require_non_pilot_callbacks(self) -> None:
         if self.is_pilot_mode:
@@ -202,6 +216,7 @@ def build_pilot_exposure_policy(
     auth_required: bool,
     crawler_agent_protocol: str,
     verified_artifact_serving_enforced: bool,
+    discovery_worker_count: int = 1,
 ) -> PilotExposurePolicy:
     """Validate startup invariants and construct a ``PilotExposurePolicy``."""
 
@@ -223,6 +238,15 @@ def build_pilot_exposure_policy(
                 "EGP_PILOT_ALLOWED_TENANT_IDS must not be empty when "
                 "EGP_PILOT_EXPOSURE_MODE is active"
             )
+        if len(allowed_tenant_ids) != 1:
+            raise RuntimeError(
+                "EGP_PILOT_ALLOWED_TENANT_IDS must contain exactly one tenant UUID when "
+                "EGP_PILOT_EXPOSURE_MODE is active"
+            )
+        if int(discovery_worker_count) != 1:
+            raise RuntimeError(
+                "EGP_DISCOVERY_WORKER_COUNT must be 1 when EGP_PILOT_EXPOSURE_MODE is active"
+            )
 
     if mode == "shared_operator_only":
         if invited_user_emails:
@@ -231,11 +255,6 @@ def build_pilot_exposure_policy(
             )
 
     if mode == "isolated_invited":
-        if len(allowed_tenant_ids) != 1:
-            raise RuntimeError(
-                "EGP_PILOT_ALLOWED_TENANT_IDS must contain exactly one tenant UUID in "
-                "isolated_invited mode"
-            )
         if not invited_user_emails:
             raise RuntimeError(
                 "EGP_PILOT_INVITED_USER_EMAILS must not be empty in isolated_invited mode"

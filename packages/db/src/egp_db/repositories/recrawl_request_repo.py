@@ -21,6 +21,13 @@ from sqlalchemy.engine import Engine, RowMapping
 
 from egp_db.connection import DB_METADATA, create_shared_engine
 from egp_db.db_utils import UUID_SQL_TYPE, normalize_database_url, normalize_uuid_string
+from egp_db.pilot_admission import (
+    DiscoveryAdmissionActor,
+    DiscoveryAdmissionPolicy,
+    PilotAdmissionDeniedError,
+    assert_policy_not_weakened,
+    resolve_discovery_admission_policy_from_env,
+)
 from egp_shared_types.enums import IN_FLIGHT_DISCOVERY_JOB_STATUS_VALUES
 
 
@@ -168,6 +175,7 @@ class SqlRecrawlRequestRepository:
         database_url: str | None = None,
         engine: Engine | None = None,
         bootstrap_schema: bool = False,
+        admission_policy: DiscoveryAdmissionPolicy | None = None,
     ) -> None:
         if engine is None and database_url is None:
             raise ValueError("database_url or engine is required")
@@ -175,8 +183,26 @@ class SqlRecrawlRequestRepository:
             normalize_database_url(database_url) if database_url is not None else None
         )
         self._engine = engine or create_shared_engine(self._database_url or "")
+        self._admission_policy = admission_policy
         if bootstrap_schema:
             METADATA.create_all(self._engine)
+
+    def set_admission_policy(self, policy: DiscoveryAdmissionPolicy | None) -> None:
+        assert_policy_not_weakened(self._effective_admission_policy(), policy)
+        self._admission_policy = policy
+
+    def _effective_admission_policy(
+        self, override: DiscoveryAdmissionPolicy | None = None
+    ) -> DiscoveryAdmissionPolicy:
+        base_policy = (
+            self._admission_policy
+            if self._admission_policy is not None
+            else resolve_discovery_admission_policy_from_env()
+        )
+        if override is None:
+            return base_policy
+        assert_policy_not_weakened(base_policy, override)
+        return override
 
     def create_request(
         self,
@@ -187,20 +213,34 @@ class SqlRecrawlRequestRepository:
         idempotency_key: str | None = None,
         trigger_type: str = "manual",
         reject_existing_pending: bool = False,
+        admission_policy: DiscoveryAdmissionPolicy | None = None,
+        admission_actor: DiscoveryAdmissionActor | None = None,
     ) -> RecrawlRequestCreateResult:
         from egp_db.repositories.discovery_job_repo import (
             DISCOVERY_JOBS_TABLE,
-            build_discovery_job_values,
-            resolve_profile_execution_backend,
+            acquire_pilot_admission_context_on_connection,
+            admit_discovery_job_on_connection,
         )
 
+        effective_policy = self._effective_admission_policy(admission_policy)
+        normalized_source = str(source).strip()
+        if normalized_source not in {"manual", "operator_recovery"}:
+            raise ValueError("invalid recrawl request source")
+        if effective_policy.is_pilot_mode and normalized_source != "operator_recovery":
+            raise PilotAdmissionDeniedError(
+                "manual customer recrawl is disabled in pilot mode",
+                code="pilot_producer_disabled",
+            )
         normalized_tenant_id = normalize_uuid_string(tenant_id)
         desired_jobs = _dedupe_jobs(jobs)
         if not desired_jobs:
             raise ValueError("at least one active keyword is required")
-        normalized_source = str(source).strip()
-        if normalized_source not in {"manual", "operator_recovery"}:
-            raise ValueError("invalid recrawl request source")
+        if effective_policy.is_pilot_mode and len(desired_jobs) != 1:
+            raise PilotAdmissionDeniedError(
+                "pilot admission accepts exactly one job per request",
+                code="pilot_single_job_batch_required",
+                tenant_id=normalized_tenant_id,
+            )
         normalized_trigger_type = str(trigger_type).strip()
         if normalized_trigger_type not in {"manual", "retry"}:
             raise ValueError("invalid recrawl trigger_type")
@@ -218,17 +258,25 @@ class SqlRecrawlRequestRepository:
                 "operator recovery requires retry jobs, idempotency, and pending-job rejection"
             )
 
-        now = _now()
+        effective_actor = admission_actor or DiscoveryAdmissionActor(
+            producer=(
+                "operator_recovery"
+                if normalized_source == "operator_recovery"
+                else "manual_recrawl"
+            ),
+            operator_token=None,
+        )
+
         with self._engine.begin() as connection:
-            if connection.dialect.name != "sqlite":
-                tenants_table = METADATA.tables["tenants"]
-                tenant_row = connection.execute(
-                    select(tenants_table.c.id)
-                    .where(tenants_table.c.id == normalized_tenant_id)
-                    .with_for_update()
-                ).scalar_one_or_none()
-                if tenant_row is None:
-                    raise KeyError(tenant_id)
+            # Shared tenant lock + live operator authentication (post-lock PG
+            # clock_timestamp()) BEFORE any idempotency or overlap short-circuit.
+            admission_ctx = acquire_pilot_admission_context_on_connection(
+                connection,
+                tenant_id=normalized_tenant_id,
+                admission_policy=effective_policy,
+                admission_actor=effective_actor,
+            )
+            now = _now()
             if normalized_idempotency_key is not None:
                 existing_request_id = connection.execute(
                     select(RECRAWL_REQUESTS_TABLE.c.id).where(
@@ -244,6 +292,35 @@ class SqlRecrawlRequestRepository:
                         request_id=str(existing_request_id),
                         queued_job_count=0,
                         queued_keywords=[],
+                    )
+            if effective_policy.is_pilot_mode:
+                inflight_job_id = connection.execute(
+                    select(DISCOVERY_JOBS_TABLE.c.id)
+                    .where(
+                        and_(
+                            DISCOVERY_JOBS_TABLE.c.tenant_id == normalized_tenant_id,
+                            DISCOVERY_JOBS_TABLE.c.job_status.in_(
+                                IN_FLIGHT_DISCOVERY_JOB_STATUS_VALUES
+                            ),
+                        )
+                    )
+                    .limit(1)
+                ).scalar_one_or_none()
+                if inflight_job_id is not None:
+                    raise PilotAdmissionDeniedError(
+                        "pilot admission cap reached: an in-flight discovery job already exists",
+                        code="pilot_inflight_cap_reached",
+                        principal_id=(
+                            admission_ctx.principal.id
+                            if admission_ctx.principal is not None
+                            else None
+                        ),
+                        actor_label=(
+                            admission_ctx.principal.operator_name
+                            if admission_ctx.principal is not None
+                            else None
+                        ),
+                        tenant_id=normalized_tenant_id,
                     )
             existing_by_key: dict[tuple[str, str], RowMapping] = {}
             for desired in desired_jobs:
@@ -386,7 +463,8 @@ class SqlRecrawlRequestRepository:
                             .values(recrawl_request_id=request_id, updated_at=now)
                         )
                     continue
-                values = build_discovery_job_values(
+                admit_discovery_job_on_connection(
+                    connection,
                     tenant_id=normalized_tenant_id,
                     profile_id=desired.profile_id,
                     profile_type=desired.profile_type,
@@ -394,16 +472,9 @@ class SqlRecrawlRequestRepository:
                     trigger_type=normalized_trigger_type,
                     live=True,
                     recrawl_request_id=request_id,
-                    now=now,
-                    # Same routing rule as every other insert path, resolved on
-                    # this connection inside this transaction.
-                    execution_backend=resolve_profile_execution_backend(
-                        connection,
-                        tenant_id=normalized_tenant_id,
-                        profile_id=desired.profile_id,
-                    ),
+                    admission_context=admission_ctx,
+                    allow_existing_key_dedupe=False,
                 )
-                connection.execute(insert(DISCOVERY_JOBS_TABLE).values(**values))
                 queued_keywords.append(desired.keyword)
 
             correlated_job_count = connection.execute(
@@ -640,9 +711,11 @@ def create_recrawl_request_repository(
     database_url: str | None = None,
     engine: Engine | None = None,
     bootstrap_schema: bool = False,
+    admission_policy: DiscoveryAdmissionPolicy | None = None,
 ) -> SqlRecrawlRequestRepository:
     return SqlRecrawlRequestRepository(
         database_url=database_url,
         engine=engine,
         bootstrap_schema=bootstrap_schema,
+        admission_policy=admission_policy,
     )
