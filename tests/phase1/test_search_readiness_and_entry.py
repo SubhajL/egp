@@ -2061,3 +2061,426 @@ def test_t23_deadline_clamping_polling_purity_and_zero_new_egp_env_reads(
     ):
         src = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
         assert not re.findall(r"os\.(?:getenv|environ)[^\\n]*EGP_", src), rel_path
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 closeout regressions (PR-C4 R2 follow-ups: DEF-W2A-01 & DEF-W2A-02)
+# ---------------------------------------------------------------------------
+
+
+def test_whatwg_relative_backslash_and_multislash_redirect_locations_blocked_predispatch(
+    real_chromium: Any,
+    entry_fixture_server: tuple[_EntryFixtureState, int],
+) -> None:
+    """DEF-W2A-01: WHATWG relative-backslash and multi-slash Location headers must
+    be blocked pre-dispatch by the CDP redirect fence with zero requests to evil hosts."""
+    state, port = entry_fixture_server
+    state.reset()
+
+    # (a) Direct CDP handler contract check for tricky WHATWG Location forms
+    class _FakeCdp:
+        def __init__(self) -> None:
+            self.handlers: dict[str, list[Any]] = {}
+            self.sent: list[tuple[str, dict[str, Any]]] = []
+
+        def on(self, event_name: str, fn: Any) -> None:
+            self.handlers.setdefault(event_name, []).append(fn)
+
+        def send(
+            self, method: str, params: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            self.sent.append((method, dict(params or {})))
+            return {}
+
+        def detach(self) -> None:
+            return None
+
+    class _FakeCtx:
+        def __init__(self, cdp: _FakeCdp) -> None:
+            self.browser = SimpleNamespace(new_browser_cdp_session=lambda: cdp)
+            self.pages: list[Any] = []
+
+        def route(self, pattern: str, handler: Any) -> None:
+            return None
+
+        def unroute(self, pattern: str, handler: Any) -> None:
+            return None
+
+    fake_cdp = _FakeCdp()
+    fake_ctx = _FakeCtx(fake_cdp)
+    blocked: list[str] = []
+    uninstall = bd.install_allowed_navigation_fence(fake_ctx, on_blocked=blocked.append)
+    try:
+        paused_cb = fake_cdp.handlers["Fetch.requestPaused"][0]
+        hostile_locations = [
+            f"/\\{_DISALLOWED_HOST}/steal",
+            f"\\/{_DISALLOWED_HOST}/steal",
+            f"\\\\{_DISALLOWED_HOST}/steal",
+            f"///{_DISALLOWED_HOST}/steal",
+            f"/\t\\{_DISALLOWED_HOST}/steal",
+            f"https:/{_DISALLOWED_HOST}/steal",
+            f"http:///{_DISALLOWED_HOST}/steal",
+            # RFC-only authority violation (WHATWG normalizes `\` to `/` on allowed host,
+            # while RFC `urljoin` keeps `\` in `netloc` and must still be rejected)
+            f"http://{_ALLOWED_MAIN_HOST}\\{_DISALLOWED_HOST}/steal",
+            # Malformed IPv6 / NFKC `urljoin` ValueError paths must fail closed cleanly
+            "http://[::1/bad",
+            "http://\u2100.example.test/x",
+        ]
+        for idx, loc in enumerate(hostile_locations):
+            fake_cdp.sent.clear()
+            paused_cb(
+                {
+                    "requestId": f"req-hostile-{idx}",
+                    "request": {
+                        "url": f"http://{_ALLOWED_MAIN_HOST}:{port}/start",
+                        "headers": {"Sec-Fetch-Dest": "document"},
+                    },
+                    "responseStatusCode": 302,
+                    "responseHeaders": [{"name": "Location", "value": loc}],
+                }
+            )
+            fail_calls = [
+                params
+                for method, params in fake_cdp.sent
+                if method == "Fetch.failRequest"
+                and params.get("errorReason") == "BlockedByClient"
+            ]
+            continue_calls = [
+                params
+                for method, params in fake_cdp.sent
+                if method == "Fetch.continueResponse"
+            ]
+            assert len(fail_calls) == 1 and not continue_calls, (
+                f"Hostile WHATWG/malformed Location was not blocked cleanly: "
+                f"{loc!r} -> {fake_cdp.sent!r}"
+            )
+        assert len(blocked) == len(hostile_locations)
+
+        # Same-scheme relative paths with colons and query backslashes remain allowed
+        assert (
+            bd._resolve_whatwg_redirect_url(
+                f"http://{_ALLOWED_MAIN_HOST}:8080/a/b", "http:report:2027"
+            )
+            == f"http://{_ALLOWED_MAIN_HOST}:8080/a/report:2027"
+        )
+        assert (
+            bd._resolve_whatwg_redirect_url(
+                f"http://{_ALLOWED_MAIN_HOST}:8080/start", "http:foo:bar/baz"
+            )
+            == f"http://{_ALLOWED_MAIN_HOST}:8080/foo:bar/baz"
+        )
+        for idx, safe_loc in enumerate(
+            [
+                "/announcement",
+                "/announcement?q=a\\b",
+                "http:report:2027",
+                "http:foo:bar/baz",
+                "http:/announcement",
+                "http:?q=1",
+                f"http://{_ALLOWED_SEARCH_HOST}:{port}/announcement",
+            ]
+        ):
+            fake_cdp.sent.clear()
+            paused_cb(
+                {
+                    "requestId": f"req-safe-{idx}",
+                    "request": {
+                        "url": f"http://{_ALLOWED_MAIN_HOST}:{port}/a/b",
+                        "headers": {"Sec-Fetch-Dest": "document"},
+                    },
+                    "responseStatusCode": 302,
+                    "responseHeaders": [{"name": "Location", "value": safe_loc}],
+                }
+            )
+            assert any(
+                method == "Fetch.continueResponse" for method, _ in fake_cdp.sent
+            ), (
+                f"Safe Location was unexpectedly blocked: {safe_loc!r} -> {fake_cdp.sent!r}"
+            )
+        assert len(blocked) == len(hostile_locations)
+    finally:
+        uninstall()
+
+    # (b) Real offline Chromium verification: 302 Location `/\evil:port/steal` and `///evil:port/steal`
+    # MUST be blocked pre-dispatch with ZERO HTTP requests reaching _DISALLOWED_HOST!
+    search_url = f"http://{_ALLOWED_SEARCH_HOST}:{port}/announcement"
+    settings = bd.BrowserDiscoverySettings(
+        nav_timeout_ms=3000,
+        cloudflare_operator_wait_timeout_ms=0,
+    )
+    state.register(
+        _ALLOWED_MAIN_HOST,
+        "/redirect-rel-backslash",
+        {
+            "status": 302,
+            "headers": {"Location": f"/\\{_DISALLOWED_HOST}:{port}/steal"},
+            "body": b"",
+        },
+    )
+    state.register(
+        _ALLOWED_MAIN_HOST,
+        "/redirect-triple-slash",
+        {
+            "status": 302,
+            "headers": {"Location": f"///{_DISALLOWED_HOST}:{port}/steal"},
+            "body": b"",
+        },
+    )
+
+    ctx = real_chromium.new_context()
+    try:
+        for route_path in ("/redirect-rel-backslash", "/redirect-triple-slash"):
+            page = ctx.new_page()
+            with pytest.raises(bd.SearchPageStateError) as exc_info:
+                bd.navigate_to_procurement_search(
+                    page,
+                    settings,
+                    strategy=bd.EntryStrategy.DIRECT_ANNOUNCEMENT,
+                    main_url=f"http://{_ALLOWED_MAIN_HOST}:{port}{route_path}",
+                    search_url=search_url,
+                    deadline=time.monotonic() + 6.0,
+                )
+            assert (
+                exc_info.value.reason
+                == bd.SearchFailureReason.DISALLOWED_NAVIGATION_HOST
+            )
+            assert any(
+                p == route_path for _, p in state.requests_for_host(_ALLOWED_MAIN_HOST)
+            )
+            assert state.requests_for_host(_DISALLOWED_HOST) == []
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize(
+    "recovery_branch", ["missing_search_button", "unsettled_controls"]
+)
+def test_search_keyword_preserves_original_same_scope_retry_across_prefill_page_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    recovery_branch: str,
+) -> None:
+    """DEF-W2A-02: Both pre-fill page_recovery_budget recursive calls in search_keyword
+    must forward _original_same_scope_retry so a prior non-same-scope search cannot
+    become same_scope_retry=True after a pre-fill recovery reload."""
+    proc_btn = _StubElement(text="ค้นหา", form_id="procurement-search")
+    proc_inp = _StubElement(value="โครงการใหม่", form_id="procurement-search")
+    proc_btn.evaluate_handle = lambda script: SimpleNamespace(
+        as_element=lambda: proc_inp
+    )
+    stale_table = _StubTable(
+        _STANDARD_HEADERS,
+        [_make_row(name="โครงการเก่าที่ยังมีคำว่า โครงการใหม่ 69010000201")],
+    )
+
+    calls = {"button_check": 0, "settle": 0, "goto": 0}
+
+    class _RecoveryStalePage:
+        url = bd.SEARCH_URL
+
+        def query_selector(self, selector: str):
+            if "button:has-text('ค้นหา')" in selector:
+                if (
+                    recovery_branch == "missing_search_button"
+                    and calls["button_check"] == 1
+                ):
+                    return None
+                return proc_btn
+            if "active" in selector:
+                return _StubElement(text="1")
+            return None
+
+        def query_selector_all(self, selector: str):
+            if "button:has-text('ค้นหา')" in selector:
+                calls["button_check"] += 1
+                if (
+                    recovery_branch == "missing_search_button"
+                    and calls["button_check"] == 1
+                ):
+                    return []
+                return [proc_btn]
+            if selector == "table":
+                return [stale_table]
+            return []
+
+        def inner_text(self, sel: str = "body") -> str:
+            return "ค้นหาประกาศจัดซื้อจัดจ้าง จำนวนโครงการที่พบ : 1"
+
+        def evaluate(self, script: str, *args: Any):
+            return False
+
+    monkeypatch.setattr(bd, "clear_site_error_toast", lambda p: None)
+    monkeypatch.setattr(bd, "wait_for_cloudflare_or_operator", lambda p, s, **kw: True)
+    monkeypatch.setattr(bd, "_sleep_with_deadline", lambda secs, dl=None: None)
+    monkeypatch.setattr(bd, "_logged_sleep", lambda *a, **k: None)
+    monkeypatch.setattr(bd, "_probe_site_error_toast_state", lambda p: False)
+    monkeypatch.setattr(bd, "click_search_button", lambda p, btn, **kw: None)
+    monkeypatch.setattr(bd, "SEARCH_CONTROLS_STABLE_SECONDS", 0.0)
+    now = [0.0]
+    monkeypatch.setattr(
+        bd.time, "monotonic", lambda: now.__setitem__(0, now[0] + 0.5) or now[0]
+    )
+
+    def _fake_goto(p, url, s, **kw):
+        calls["goto"] += 1
+
+    monkeypatch.setattr(bd, "_goto_with_recovery", _fake_goto)
+
+    def _fake_settle(p, timeout_ms, **kw):
+        calls["settle"] += 1
+        if recovery_branch == "unsettled_controls" and calls["settle"] == 1:
+            return False
+        return True
+
+    monkeypatch.setattr(bd, "_wait_for_search_controls_ready", _fake_settle)
+
+    settings = bd.BrowserDiscoverySettings(
+        nav_timeout_ms=1500,
+        cloudflare_timeout_ms=1500,
+        cloudflare_reload_retries=0,
+        search_page_recovery_retries=1,
+    )
+    with pytest.raises(bd.SearchPageStateError) as exc_info:
+        bd.search_keyword(
+            _RecoveryStalePage(),
+            "โครงการใหม่",
+            settings,
+            _page_recovery_retries_remaining=1,
+            _submission_retries_remaining=0,
+            _original_same_scope_retry=False,
+        )
+
+    assert calls["goto"] == 1
+    assert exc_info.value.reason == bd.SearchFailureReason.STALE_RESULTS
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "both_cdp_constructors_fail",
+        "browser_cdp_fails_and_page_fetch_enable_fails",
+        "browser_fetch_enable_fails_and_no_page_cdp",
+        "browser_cdp_fails_page_cdp_recovers",
+    ],
+)
+def test_navigation_fence_fails_closed_when_cdp_installation_fails(
+    scenario: str,
+) -> None:
+    """HIGH-01: Main-frame HTTP navigations MUST fail closed (abort) if neither
+    browser-level nor page-level CDP Fetch.enable interception succeeded."""
+    detached: list[str] = []
+
+    class _MockCdp:
+        def __init__(self, *, label: str, fail_enable: bool = False) -> None:
+            self.label = label
+            self.fail_enable = fail_enable
+            self.enabled = False
+
+        def on(self, event_name: str, fn: Any) -> None:
+            return None
+
+        def send(
+            self, method: str, params: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "main-frame"}}}
+            if method == "Fetch.enable":
+                if self.fail_enable:
+                    raise RuntimeError("Fetch.enable failed")
+                self.enabled = True
+            return {}
+
+        def detach(self) -> None:
+            detached.append(self.label)
+
+    page_obj = SimpleNamespace()
+    main_frame = SimpleNamespace(page=page_obj)
+    page_obj.main_frame = main_frame
+
+    route_handlers: list[Any] = []
+    page_cdp_attempts = {"count": 0}
+
+    class _MockCtx:
+        def __init__(self) -> None:
+            self.pages: list[Any] = []
+            if scenario == "browser_fetch_enable_fails_and_no_page_cdp":
+                self.browser = SimpleNamespace(
+                    new_browser_cdp_session=lambda: _MockCdp(
+                        label="browser", fail_enable=True
+                    )
+                )
+            else:
+                self.browser = SimpleNamespace(
+                    new_browser_cdp_session=self._fail_browser_cdp
+                )
+
+        def _fail_browser_cdp(self) -> Any:
+            raise RuntimeError("browser CDP unavailable")
+
+        def new_cdp_session(self, page: Any) -> Any:
+            page_cdp_attempts["count"] += 1
+            if scenario == "both_cdp_constructors_fail":
+                raise RuntimeError("page CDP unavailable")
+            if scenario == "browser_cdp_fails_and_page_fetch_enable_fails":
+                return _MockCdp(label="page", fail_enable=True)
+            if scenario == "browser_cdp_fails_page_cdp_recovers":
+                return _MockCdp(label="page", fail_enable=False)
+            raise AssertionError(f"unexpected scenario {scenario}")
+
+        def route(self, pattern: str, handler: Any) -> None:
+            route_handlers.append(handler)
+
+        def unroute(self, pattern: str, handler: Any) -> None:
+            return None
+
+    ctx = _MockCtx()
+    if scenario == "browser_fetch_enable_fails_and_no_page_cdp":
+        ctx.new_cdp_session = None  # type: ignore[assignment]
+
+    blocked: list[str] = []
+    uninstall = bd.install_allowed_navigation_fence(ctx, on_blocked=blocked.append)
+    try:
+        assert len(route_handlers) == 1
+        handler = route_handlers[0]
+        actions: list[tuple[str, str | None]] = []
+
+        def _dispatch(url: str) -> None:
+            actions.clear()
+            req = SimpleNamespace(
+                url=url,
+                resource_type="document",
+                frame=main_frame,
+                is_navigation_request=lambda: True,
+            )
+            route = SimpleNamespace(
+                request=req,
+                abort=lambda reason=None: actions.append(("abort", reason)),
+                continue_=lambda: actions.append(("continue", None)),
+            )
+            handler(route)
+
+        # about:blank always allowed even when CDP is down
+        _dispatch("about:blank")
+        assert actions == [("continue", None)]
+
+        # Allowed HTTP navigation MUST abort unless CDP Fetch.enable succeeded
+        _dispatch("https://process3.gprocurement.go.th/egp-agpc01-web/announcement")
+        if scenario == "browser_cdp_fails_page_cdp_recovers":
+            assert actions == [("continue", None)]
+            assert blocked == []
+            assert page_cdp_attempts["count"] == 1
+        else:
+            assert actions == [("abort", "blockedbyclient")]
+            assert len(blocked) == 1
+            if scenario == "browser_cdp_fails_and_page_fetch_enable_fails":
+                # Failed Fetch.enable MUST NOT mark the page attached; retry attempts again & detaches
+                assert "page" in detached
+                _dispatch(
+                    "https://process3.gprocurement.go.th/egp-agpc01-web/announcement"
+                )
+                assert actions == [("abort", "blockedbyclient")]
+                assert page_cdp_attempts["count"] == 2
+            if scenario == "browser_fetch_enable_fails_and_no_page_cdp":
+                assert "browser" in detached
+    finally:
+        uninstall()
