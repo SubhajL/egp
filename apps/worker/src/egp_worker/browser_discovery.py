@@ -2446,6 +2446,60 @@ _VALID_ASCII_DNS_HOST_RE = re.compile(
 )
 
 
+_WHATWG_SCHEME_PREFIX_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$", re.DOTALL)
+
+
+def _resolve_whatwg_redirect_url(base_url: str, location: str) -> str:
+    """Resolve an HTTP ``Location`` value using WHATWG special-scheme URL rules.
+
+    Chromium treats backslashes ``\\`` as forward slashes ``/`` prior to ``?``/``#``
+    for special schemes (``http``/``https``), strips ASCII C0 controls/spaces at
+    boundaries and ASCII tab/CR/LF anywhere, and collapses excess leading slashes
+    in special-authority contexts (e.g. ``/\\evil``, ``///evil``, ``http:///evil``,
+    or cross-scheme ``https:/evil`` from ``http://``). Python's RFC 3986
+    ``urllib.parse.urljoin`` does not normalize these forms, so this helper aligns
+    redirect-fence resolution with Chromium's actual dispatch target.
+    """
+    raw = str(location or "")
+    start = 0
+    end = len(raw)
+    while start < end and ord(raw[start]) <= 0x20:
+        start += 1
+    while end > start and ord(raw[end - 1]) <= 0x20:
+        end -= 1
+    cleaned = raw[start:end].replace("\t", "").replace("\r", "").replace("\n", "")
+    if not cleaned:
+        return urljoin(base_url, "")
+
+    split_idx = len(cleaned)
+    for sep in ("?", "#"):
+        pos = cleaned.find(sep)
+        if pos != -1 and pos < split_idx:
+            split_idx = pos
+    head = cleaned[:split_idx]
+    tail = cleaned[split_idx:]
+    norm_head = head.replace("\\", "/")
+
+    base_scheme = urlsplit(base_url).scheme.casefold()
+    scheme_match = _WHATWG_SCHEME_PREFIX_RE.match(norm_head)
+    if scheme_match is not None:
+        loc_scheme = scheme_match.group(1).casefold()
+        after_colon = scheme_match.group(2)
+        if loc_scheme in {"http", "https"}:
+            if after_colon.startswith("//") or loc_scheme != base_scheme:
+                return f"{loc_scheme}://{after_colon.lstrip('/')}{tail}"
+            return urljoin(base_url, f"{loc_scheme}:{after_colon}{tail}")
+        return f"{norm_head}{tail}"
+
+    if norm_head.startswith("//"):
+        stripped = norm_head.lstrip("/")
+        if base_scheme in {"http", "https"}:
+            return f"{base_scheme}://{stripped}{tail}"
+        return f"//{stripped}{tail}"
+
+    return urljoin(base_url, f"{norm_head}{tail}")
+
+
 def is_allowed_egp_navigation_url(
     url: str | None,
     *,
@@ -2640,9 +2694,24 @@ def install_allowed_navigation_fence(
             if is_main_frame and status in {301, 302, 303, 307, 308} and location_values:
                 req_url = str(req_obj.get("url") or "")
                 for loc in location_values:
-                    next_url = urljoin(req_url, loc)
-                    if not _is_url_allowed(next_url):
-                        _notify_blocked(next_url)
+                    try:
+                        whatwg_url = _resolve_whatwg_redirect_url(req_url, loc)
+                        rfc_url = urljoin(req_url, loc.strip())
+                        whatwg_allowed = _is_url_allowed(whatwg_url)
+                        rfc_allowed = _is_url_allowed(rfc_url)
+                    except Exception:
+                        _notify_blocked(loc)
+                        try:
+                            cdp.send(
+                                "Fetch.failRequest",
+                                {"requestId": req_id, "errorReason": "BlockedByClient"},
+                            )
+                        except Exception:
+                            pass
+                        return
+                    if not whatwg_allowed or not rfc_allowed:
+                        blocked_target = whatwg_url if not whatwg_allowed else rfc_url
+                        _notify_blocked(blocked_target)
                         try:
                             cdp.send(
                                 "Fetch.failRequest",
@@ -2676,27 +2745,34 @@ def install_allowed_navigation_fence(
     browser_obj = getattr(context, "browser", None)
     new_browser_cdp = getattr(browser_obj, "new_browser_cdp_session", None)
     if callable(new_browser_cdp):
+        browser_cdp: Any = None
         try:
             browser_cdp = new_browser_cdp()
-            cdp_sessions.append(browser_cdp)
             _install_cdp_response_handler(browser_cdp, main_frame_id=None)
+            cdp_sessions.append(browser_cdp)
             browser_level_cdp_active = True
         except Exception:
+            if browser_cdp is not None:
+                try:
+                    browser_cdp.detach()
+                except Exception:
+                    pass
             browser_level_cdp_active = False
 
-    def _attach_cdp_redirect_fence(page_obj: Any) -> None:
-        if browser_level_cdp_active or page_obj is None or id(page_obj) in attached_pages:
-            return
+    def _attach_cdp_redirect_fence(page_obj: Any) -> bool:
+        if browser_level_cdp_active:
+            return True
+        if page_obj is None:
+            return False
+        if id(page_obj) in attached_pages:
+            return True
         new_cdp = getattr(context, "new_cdp_session", None)
         if not callable(new_cdp):
-            return
-        attached_pages.add(id(page_obj))
+            return False
         try:
             cdp = new_cdp(page_obj)
         except Exception:
-            attached_pages.discard(id(page_obj))
-            return
-        cdp_sessions.append(cdp)
+            return False
         main_frame_id: str | None = None
         try:
             tree = cdp.send("Page.getFrameTree")
@@ -2706,7 +2782,14 @@ def install_allowed_navigation_fence(
         try:
             _install_cdp_response_handler(cdp, main_frame_id=main_frame_id)
         except Exception:
-            pass
+            try:
+                cdp.detach()
+            except Exception:
+                pass
+            return False
+        cdp_sessions.append(cdp)
+        attached_pages.add(id(page_obj))
+        return True
 
     def _handle_route(route: Any) -> None:
         req = route.request
@@ -2733,8 +2816,17 @@ def install_allowed_navigation_fence(
                 except Exception:
                     pass
                 return
-            if page_obj is not None:
-                _attach_cdp_redirect_fence(page_obj)
+            if url.strip().casefold() != "about:blank":
+                redirect_fence_ready = browser_level_cdp_active or _attach_cdp_redirect_fence(
+                    page_obj
+                )
+                if not redirect_fence_ready:
+                    _notify_blocked(url)
+                    try:
+                        route.abort("blockedbyclient")
+                    except Exception:
+                        pass
+                    return
 
         try:
             route.continue_()
@@ -5047,6 +5139,7 @@ def search_keyword(
             _page_recovery_retries_remaining=page_recovery_budget - 1,
             _submission_retries_remaining=submission_budget,
             _clean_page_reloaded=True,
+            _original_same_scope_retry=_original_same_scope_retry,
         )
 
     if not cloudflare_ok:
@@ -5077,6 +5170,7 @@ def search_keyword(
             _page_recovery_retries_remaining=page_recovery_budget - 1,
             _submission_retries_remaining=submission_budget,
             _clean_page_reloaded=True,
+            _original_same_scope_retry=_original_same_scope_retry,
         )
     if not controls_settled or controls is None:
         reason, msg = _classify_unready_page_reason(page, require_search_controls=True)
