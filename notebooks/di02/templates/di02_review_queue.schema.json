@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://egp.local/schemas/di02_review_queue.v1.schema.json",
+  "title": "DI-02 Deduplicated Human-Review Queue Item",
+  "description": "Schema for each JSONL line in di02_review_queue.jsonl (schema_version = di02.v1).",
+  "type": "object",
+  "required": [
+    "record_type",
+    "schema_version",
+    "review_rank",
+    "sha256",
+    "sha256_prefix",
+    "priority_bucket",
+    "priority_rank",
+    "in_priority_review_sample",
+    "occurrence_count",
+    "unique_project_count",
+    "is_duplicate",
+    "representative_context",
+    "artifact_metadata",
+    "baselines",
+    "cross_occurrence_summary",
+    "has_baseline_disagreement",
+    "has_cross_occurrence_disagreement",
+    "failure_tags",
+    "saved_unclassified_candidate",
+    "review"
+  ],
+  "properties": {
+    "record_type": { "const": "review_item" },
+    "schema_version": { "const": "di02.v1" },
+    "review_rank": { "type": "integer", "minimum": 1 },
+    "sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+    "sha256_prefix": { "type": "string", "minLength": 12, "maxLength": 12 },
+    "priority_bucket": {
+      "enum": [
+        "P1_label_context_conflict",
+        "P2_generic_zip_or_no_evidence_valid",
+        "P3_other_unknown_artifacts",
+        "P4_stratified_classified_sample",
+        "P5_classified_remaining"
+      ]
+    },
+    "priority_rank": { "type": "integer", "minimum": 1, "maximum": 5 },
+    "in_priority_review_sample": { "type": "boolean" },
+    "occurrence_count": { "type": "integer", "minimum": 1 },
+    "unique_project_count": { "type": "integer", "minimum": 1 },
+    "is_duplicate": { "type": "boolean" },
+    "representative_context": {
+      "type": "object",
+      "required": [
+        "project_canonical_id",
+        "project_number",
+        "section",
+        "target_key",
+        "filename",
+        "original_nested_filename",
+        "parent_archive_path",
+        "nesting_depth"
+      ]
+    },
+    "artifact_metadata": {
+      "type": "object",
+      "required": [
+        "validated_format",
+        "validation_status",
+        "validation_reason",
+        "size_bytes",
+        "pdf_page_count",
+        "nested_member_count",
+        "nested_member_types_summary"
+      ]
+    },
+    "baselines": {
+      "type": "object",
+      "required": [
+        "baseline_1_label_only",
+        "baseline_2_context_aware",
+        "baseline_3_nested_zip_aggregation"
+      ]
+    },
+    "cross_occurrence_summary": { "type": "object" },
+    "has_baseline_disagreement": { "type": "boolean" },
+    "has_cross_occurrence_disagreement": { "type": "boolean" },
+    "failure_tags": { "type": "array", "items": { "type": "string" } },
+    "saved_unclassified_candidate": { "type": "boolean" },
+    "review": {
+      "type": "object",
+      "required": [
+        "review_status",
+        "human_document_type",
+        "human_document_phase",
+        "reviewer_notes"
+      ],
+      "properties": {
+        "review_status": { "enum": ["unreviewed", "reviewed", "ambiguous"] },
+        "human_document_type": { "enum": ["", "tor", "mid_price", "invitation", "other"] },
+        "human_document_phase": { "enum": ["", "public_hearing", "final", "unknown"] },
+        "reviewer_notes": { "type": "string" }
+      }
+    }
+  }
+}

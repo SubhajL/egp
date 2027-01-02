@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://egp.local/schemas/di03_policy_comparison.v1.schema.json",
+  "title": "DI-03 Policy A / B / C / D Opportunity-Loss Comparison Report",
+  "description": "Schema for di03_policy_comparison.json (schema_version = di03.v1).",
+  "type": "object",
+  "required": [
+    "record_type",
+    "schema_version",
+    "tool_version",
+    "input_counts",
+    "snapshot_diagnostics",
+    "policy_definitions",
+    "workload_baseline",
+    "population_summary",
+    "sample_limit_warnings",
+    "policy_comparison_by_stratum",
+    "keyword_effectiveness",
+    "keyword_overlap",
+    "agency_distribution",
+    "budget_band_distribution",
+    "procurement_method_breakdown",
+    "relevance_review_summary",
+    "sanitization_stats"
+  ],
+  "properties": {
+    "record_type": { "const": "di03_policy_comparison" },
+    "schema_version": { "const": "di03.v1" },
+    "tool_version": { "type": "string" },
+    "input_counts": { "type": "object" },
+    "snapshot_diagnostics": { "type": "array", "items": { "type": "object" } },
+    "policy_definitions": {
+      "type": "object",
+      "required": ["base_exclusion_rules", "it_data_markers", "policy_d_profiles"]
+    },
+    "workload_baseline": {
+      "type": "object",
+      "required": [
+        "avg_top_level_files_per_project",
+        "avg_total_occurrences_per_project",
+        "avg_download_mb_per_project",
+        "sample_project_count",
+        "source"
+      ]
+    },
+    "population_summary": {
+      "type": "object",
+      "required": [
+        "total_unique_projects",
+        "stage_eligible_projects",
+        "projects_with_budget",
+        "total_budget_thb",
+        "malformed_rows_skipped_count",
+        "by_data_origin",
+        "stage_eligibility_counts"
+      ]
+    },
+    "sample_limit_warnings": { "type": "array", "items": { "type": "string" } },
+    "policy_comparison_by_stratum": {
+      "type": "object",
+      "required": [
+        "pre_filter_stage_eligible",
+        "pre_filter_all_rows",
+        "post_filter_index",
+        "combined_evaluable"
+      ]
+    },
+    "keyword_effectiveness": { "type": "array", "items": { "type": "object" } },
+    "keyword_overlap": {
+      "type": "object",
+      "required": ["keywords", "multi_keyword_project_count", "overlapping_pairs", "matrix"]
+    },
+    "agency_distribution": { "type": "array", "items": { "type": "object" } },
+    "budget_band_distribution": { "type": "array", "items": { "type": "object" } },
+    "procurement_method_breakdown": { "type": "array", "items": { "type": "object" } },
+    "relevance_review_summary": {
+      "type": "object",
+      "required": [
+        "relevance_csv_provided",
+        "labeled_projects_matched",
+        "label_counts",
+        "review_sheet_row_count"
+      ]
+    },
+    "sanitization_stats": { "type": "object" }
+  }
+}

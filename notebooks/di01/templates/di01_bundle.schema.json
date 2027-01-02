@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://egp.local/schemas/di01_bundle.v1.schema.json",
+  "title": "DI-01 Sanitized Historical Procurement Evaluation Bundle Record",
+  "description": "Schema for each JSONL line in di01_bundle.jsonl (schema_version = di01.v1).",
+  "oneOf": [
+    {
+      "title": "bundle_metadata",
+      "type": "object",
+      "required": [
+        "record_type",
+        "schema_version",
+        "tool_version",
+        "policy",
+        "exclusion_rules",
+        "input_counts",
+        "counts",
+        "counts_by_failure_category",
+        "counts_by_file_type",
+        "counts_by_validation_reason",
+        "counts_by_stage_eligibility",
+        "counts_by_exclusion_rule",
+        "sanitization_stats"
+      ],
+      "properties": {
+        "record_type": { "const": "bundle_metadata" },
+        "schema_version": { "const": "di01.v1" },
+        "tool_version": { "type": "string" },
+        "policy": { "type": "object" },
+        "exclusion_rules": { "type": "array", "items": { "type": "string" } },
+        "input_counts": { "type": "object" },
+        "counts": { "type": "object" },
+        "counts_by_failure_category": { "type": "object" },
+        "counts_by_file_type": { "type": "object" },
+        "counts_by_validation_reason": { "type": "object" },
+        "counts_by_stage_eligibility": { "type": "object" },
+        "counts_by_exclusion_rule": { "type": "object" },
+        "sanitization_stats": { "type": "object" }
+      }
+    },
+    {
+      "title": "project",
+      "type": "object",
+      "required": [
+        "record_type",
+        "schema_version",
+        "canonical_id",
+        "canonical_fingerprint",
+        "project_number",
+        "aliases",
+        "project_name",
+        "keyword",
+        "keywords",
+        "declared_site_year",
+        "agency",
+        "procurement_method",
+        "budget_thb",
+        "stage_eligibility",
+        "exclusion",
+        "artifact_bucket_reported",
+        "artifact_bucket_recomputed",
+        "known_failure_tags",
+        "artifact_sha256s"
+      ],
+      "properties": {
+        "record_type": { "const": "project" },
+        "schema_version": { "const": "di01.v1" },
+        "canonical_id": { "type": "string" },
+        "canonical_fingerprint": { "type": "string" },
+        "project_number": { "type": ["string", "null"] },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["alias_type", "alias_value"],
+            "properties": {
+              "alias_type": { "type": "string" },
+              "alias_value": { "type": "string" }
+            }
+          }
+        },
+        "project_name": { "type": ["string", "null"] },
+        "keyword": { "type": ["string", "null"] },
+        "keywords": { "type": "array", "items": { "type": "string" } },
+        "declared_site_year": { "type": ["integer", "null"] },
+        "agency": { "type": ["string", "null"] },
+        "procurement_method": { "type": ["string", "null"] },
+        "budget_thb": { "type": ["number", "null"] },
+        "proposal_submission_date": { "type": ["string", "null"] },
+        "source_status_text": { "type": ["string", "null"] },
+        "tracking_status": { "type": ["string", "null"] },
+        "stage_eligibility": {
+          "type": "object",
+          "required": ["eligible", "outcome", "is_invitation_stage", "is_discoverable_stage", "is_preliminary_pricing"]
+        },
+        "exclusion": {
+          "type": "object",
+          "required": ["excluded", "outcome", "matched_rules", "matched_fields"]
+        },
+        "artifact_bucket_reported": { "type": ["string", "null"] },
+        "artifact_bucket_recomputed": { "type": "string" },
+        "top_level_artifact_count": { "type": "integer" },
+        "total_artifact_occurrence_count": { "type": "integer" },
+        "valid_artifact_count": { "type": "integer" },
+        "invalid_artifact_count": { "type": "integer" },
+        "artifact_sha256s": { "type": "array", "items": { "type": "string" } },
+        "known_failure_tags": { "type": "array", "items": { "type": "string" } },
+        "source_inputs": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    {
+      "title": "artifact_occurrence",
+      "type": "object",
+      "required": [
+        "record_type",
+        "schema_version",
+        "canonical_id",
+        "project_number",
+        "source_section",
+        "target_key",
+        "file_name",
+        "original_nested_filename",
+        "parent_archive_path",
+        "parent_archive_sha256",
+        "nesting_depth",
+        "sha256",
+        "size_bytes",
+        "validation_status",
+        "validated_format",
+        "validation_reason",
+        "classification_label_only",
+        "classification_context_aware",
+        "known_failure_tags"
+      ],
+      "properties": {
+        "record_type": { "const": "artifact_occurrence" },
+        "schema_version": { "const": "di01.v1" },
+        "canonical_id": { "type": "string" },
+        "project_number": { "type": ["string", "null"] },
+        "source_section": { "type": "string" },
+        "target_key": { "type": "string" },
+        "file_name": { "type": "string" },
+        "original_nested_filename": { "type": ["string", "null"] },
+        "parent_archive_path": { "type": "array", "items": { "type": "string" } },
+        "parent_archive_sha256": { "type": ["string", "null"] },
+        "nesting_depth": { "type": "integer", "minimum": 0 },
+        "sha256": { "type": ["string", "null"] },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "validation_status": { "enum": ["valid", "invalid", "limit_exceeded", "skipped"] },
+        "validated_format": { "type": ["string", "null"] },
+        "validation_reason": { "type": ["string", "null"] },
+        "pdf_page_count": { "type": ["integer", "null"] },
+        "classification_label_only": { "type": "object" },
+        "classification_context_aware": { "type": "object" },
+        "known_failure_tags": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    {
+      "title": "deduplicated_content",
+      "type": "object",
+      "required": [
+        "record_type",
+        "schema_version",
+        "sha256",
+        "size_bytes",
+        "validation_status",
+        "validated_format",
+        "validation_reason",
+        "occurrence_count",
+        "unique_project_count",
+        "is_duplicate",
+        "sources"
+      ],
+      "properties": {
+        "record_type": { "const": "deduplicated_content" },
+        "schema_version": { "const": "di01.v1" },
+        "sha256": { "type": "string" },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "validation_status": { "type": "string" },
+        "validated_format": { "type": ["string", "null"] },
+        "validation_reason": { "type": ["string", "null"] },
+        "occurrence_count": { "type": "integer", "minimum": 1 },
+        "unique_project_count": { "type": "integer", "minimum": 1 },
+        "is_duplicate": { "type": "boolean" },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "project_canonical_id",
+              "project_number",
+              "section",
+              "target_key",
+              "filename",
+              "original_nested_filename",
+              "parent_archive_path",
+              "nesting_depth"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
