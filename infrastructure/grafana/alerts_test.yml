@@ -1,0 +1,797 @@
+# Declarative Prometheus alerting unit tests for all 22 canonical rules (PR-4B-L).
+# Executed via: promtool test rules /etc/prometheus/alerts_test.yml
+
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  # ---------------------------------------------------------------------------
+  # 1. Healthy baseline, active draining (with profile_busy), and expected==0
+  #    executors MUST NEVER fire any of the 22 rules.
+  # ---------------------------------------------------------------------------
+  - name: healthy_idle_draining_and_unexpected_executors_never_fire
+    interval: 1m
+    input_series:
+      - series: 'up{job="egp_api", instance="api:8000", service="api"}'
+        values: "1+0x30"
+      - series: 'up{job="alertmanager", instance="alertmanager:9093"}'
+        values: "1+0x30"
+      - series: 'egp_executor_drain_health_unavailable{job="egp_api", instance="api:8000", service="api"}'
+        values: "0+0x30"
+      - series: 'egp_executor_drain_health_scrape_duration_seconds{job="egp_api", instance="api:8000", service="api"}'
+        values: "0.2+0x30"
+      # Expected draining discovery_legacy with legitimate profile_busy + active run
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", topology_profile="supervised_legacy"}'
+        values: "1+0x30"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", state="draining"}'
+        values: "1+0x30"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", state="healthy_idle"}'
+        values: "0+0x30"
+      - series: 'egp_executor_heartbeat_usable{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel"}'
+        values: "1+0x30"
+      - series: 'egp_executor_queue_backlog{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", kind="due"}'
+        values: "2+0x30"
+      - series: 'egp_executor_stale_leases{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel"}'
+        values: "0+0x30"
+      - series: 'egp_executor_terminalization_imbalance{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel"}'
+        values: "0+0x30"
+      - series: 'egp_executor_queue_count_truncated{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel"}'
+        values: "0+0x30"
+      - series: 'egp_discovery_native_blocker_active{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", blocker="profile_busy"}'
+        values: "1+0x30"
+      - series: 'egp_discovery_durable_active_runs{job="egp_api", instance="api:8000", service="api", status="running"}'
+        values: "1+0x30"
+      - series: 'egp_discovery_durable_active_runs{job="egp_api", instance="api:8000", service="api", status="queued"}'
+        values: "0+0x30"
+      - series: 'egp_discovery_durable_last_run_activity_timestamp_seconds{job="egp_api", instance="api:8000", service="api"}'
+        values: "0+60x30"
+      - series: 'egp_discovery_durable_runs_recent{job="egp_api", instance="api:8000", service="api", outcome="succeeded"}'
+        values: "3+0x30"
+      - series: 'egp_discovery_durable_runs_recent{job="egp_api", instance="api:8000", service="api", outcome="failed"}'
+        values: "1+0x30"
+      # Expected healthy_idle webhook_delivery
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker", topology_profile="supervised_legacy"}'
+        values: "1+0x30"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker", state="healthy_idle"}'
+        values: "1+0x30"
+      - series: 'egp_executor_heartbeat_usable{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker"}'
+        values: "1+0x30"
+      # Disabled-in-pilot executor (expected == 0) with dead/wedged/imbalance/truncated MUST NOT fire
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="disabled_in_pilot", topology_profile="supervised_legacy_pilot"}'
+        values: "0+0x30"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="disabled_in_pilot", state="wedged"}'
+        values: "1+0x30"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="disabled_in_pilot", state="dead_idle"}'
+        values: "1+0x30"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="disabled_in_pilot", state="stalled"}'
+        values: "1+0x30"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="disabled_in_pilot", state="unknown"}'
+        values: "1+0x30"
+      - series: 'egp_executor_heartbeat_usable{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="disabled_in_pilot"}'
+        values: "0+0x30"
+      - series: 'egp_executor_queue_backlog{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="disabled_in_pilot", kind="due"}'
+        values: "5+0x30"
+      - series: 'egp_executor_stale_leases{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="disabled_in_pilot"}'
+        values: "2+0x30"
+      - series: 'egp_executor_terminalization_imbalance{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="disabled_in_pilot"}'
+        values: "2+0x30"
+      - series: 'egp_executor_queue_count_truncated{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="disabled_in_pilot"}'
+        values: "1+0x30"
+      # High latency strictly on /metrics and /live probes MUST NOT fire API p99 or 5xx
+      - series: 'egp_api_http_request_duration_seconds_bucket{job="egp_api", instance="api:8000", path="/metrics", le="1.0"}'
+        values: "0+0x30"
+      - series: 'egp_api_http_request_duration_seconds_bucket{job="egp_api", instance="api:8000", path="/metrics", le="2.5"}'
+        values: "0+10x30"
+      - series: 'egp_api_http_request_duration_seconds_bucket{job="egp_api", instance="api:8000", path="/metrics", le="+Inf"}'
+        values: "0+10x30"
+      - series: 'egp_api_http_request_duration_seconds_count{job="egp_api", instance="api:8000", path="/metrics"}'
+        values: "0+10x30"
+      - series: 'egp_api_http_request_duration_seconds_bucket{job="egp_api", instance="api:8000", path="/live", le="1.0"}'
+        values: "0+0x30"
+      - series: 'egp_api_http_request_duration_seconds_bucket{job="egp_api", instance="api:8000", path="/live", le="2.5"}'
+        values: "0+10x30"
+      - series: 'egp_api_http_request_duration_seconds_bucket{job="egp_api", instance="api:8000", path="/live", le="+Inf"}'
+        values: "0+10x30"
+      - series: 'egp_api_http_request_duration_seconds_count{job="egp_api", instance="api:8000", path="/live"}'
+        values: "0+10x30"
+      - series: 'egp_api_http_requests_total{job="egp_api", instance="api:8000", path="/live", status_class="5xx"}'
+        values: "0+50x30"
+      - series: 'egp_api_http_requests_total{job="egp_api", instance="api:8000", path="/v1/projects", status_class="2xx"}'
+        values: "0+100x30"
+      - series: 'egp_api_http_requests_total{job="egp_api", instance="api:8000", path="/v1/projects", status_class="5xx"}'
+        values: "0+1x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: EGPMetricsScrapeFailures
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPExecutorDrainHealthMetricsMissing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPExecutorDrainHealthUnavailable
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPExecutorDrainHealthScrapeSlow
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPApiP99LatencyRegression
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPApiHigh5xxRate
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPAlertmanagerDown
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPExecutorDeadWithBacklog
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPExecutorWedged
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPExecutorDeadIdle
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPExecutorStalled
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPExecutorDrainStateUnknown
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPExecutorTerminalizationImbalance
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPExecutorQueueCountTruncated
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPDiscoveryNativeProfileStuckBusy
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPDiscoveryDurableRunProgressStalled
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPDiscoveryDurableRunsFailing
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # 2. Unexpected discovery topology (expected == 0) suppresses Rules 15-22,
+  #    including Rule 20 (EGPDiscoveryUnexpectedExternalHeartbeat).
+  # ---------------------------------------------------------------------------
+  - name: unexpected_discovery_topology_suppresses_all_discovery_rules
+    interval: 1m
+    input_series:
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="embedded_local", topology_profile="embedded_local"}'
+        values: "0+0x25"
+      - series: 'egp_discovery_native_database_status{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="embedded_local", status="unreachable"}'
+        values: "1+0x25"
+      - series: 'egp_discovery_native_blocker_active{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="embedded_local", blocker="correlation_mismatch"}'
+        values: "1+0x25"
+      - series: 'egp_discovery_native_blocker_active{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="embedded_local", blocker="profile_busy"}'
+        values: "1+0x25"
+      - series: 'egp_discovery_native_circuit_state{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="embedded_local", state="open"}'
+        values: "1+0x25"
+      - series: 'egp_discovery_native_profile_status{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="embedded_local", status="operator_action_required"}'
+        values: "1+0x25"
+      - series: 'egp_discovery_unexpected_external_heartbeat_active{job="egp_api", instance="api:8000", service="api"}'
+        values: "1+0x25"
+      - series: 'egp_discovery_durable_active_runs{job="egp_api", instance="api:8000", service="api", status="running"}'
+        values: "0+0x25"
+      - series: 'egp_discovery_durable_active_runs{job="egp_api", instance="api:8000", service="api", status="queued"}'
+        values: "0+0x25"
+      - series: 'egp_discovery_durable_runs_recent{job="egp_api", instance="api:8000", service="api", outcome="failed"}'
+        values: "3+0x25"
+      - series: 'egp_discovery_durable_runs_recent{job="egp_api", instance="api:8000", service="api", outcome="succeeded"}'
+        values: "0+0x25"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: EGPDiscoveryNativeDatabaseUnreachable
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPDiscoveryNativeBlockerActive
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPDiscoveryNativeProfileStuckBusy
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPDiscoveryNativeCircuitOpen
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPDiscoveryNativeProfileOperatorActionRequired
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPDiscoveryUnexpectedExternalHeartbeat
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EGPDiscoveryDurableRunsFailing
+        exp_alerts: []
+
+  - name: unexpected_discovery_topology_suppresses_progress_stalled_with_active_runs
+    interval: 1m
+    input_series:
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="embedded_local", topology_profile="embedded_local"}'
+        values: "0+0x12"
+      - series: 'egp_discovery_durable_active_runs{job="egp_api", instance="api:8000", service="api", status="running"}'
+        values: "1+0x12"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: EGPDiscoveryDurableRunProgressStalled
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # 3. Group 1 (egp-observability): Scrape down, Alertmanager down, Missing series
+  # ---------------------------------------------------------------------------
+  - name: scrape_down_alertmanager_down_and_missing_series
+    interval: 1m
+    input_series:
+      - series: 'up{job="egp_api", instance="api:8000", service="api"}'
+        values: "0 0 0 0 1 1 1 1"
+      - series: 'up{job="alertmanager", instance="alertmanager:9093"}'
+        values: "0 0 0 0 1 1 1 1"
+      # Missing until minute 5, then present
+      - series: 'egp_executor_drain_health_unavailable{job="egp_api", instance="api:8000", service="api"}'
+        values: "_ _ _ _ _ 0 0 0"
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel"}'
+        values: "_ _ _ _ _ 1 1 1"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", state="healthy_idle"}'
+        values: "_ _ _ _ _ 1 1 1"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: EGPMetricsScrapeFailures
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: egp_api
+              instance: api:8000
+              service: api
+            exp_annotations:
+              summary: "e-GP API /metrics scrape is failing"
+              description: "Prometheus cannot scrape job=egp_api for at least 2m. Verify api container health, Compose network, and scrape credential synchronization."
+      - eval_time: 6m
+        alertname: EGPMetricsScrapeFailures
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: EGPAlertmanagerDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: alertmanager
+              instance: alertmanager:9093
+            exp_annotations:
+              summary: "Alertmanager target is down or missing"
+              description: "Prometheus cannot scrape job=alertmanager for 2m. Note: while Alertmanager is down, external webhook delivery is unavailable; inspect locally via SSH tunnel."
+      - eval_time: 6m
+        alertname: EGPAlertmanagerDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: EGPExecutorDrainHealthMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: egp_api
+            exp_annotations:
+              summary: "Core executor drain-health metric families are missing from job=egp_api"
+              description: "One or more core PR-4A-L scrape-time drain-health metric families are absent from job=egp_api for 3m. Confirm ExecutorDrainHealthCollector registration on /metrics."
+      - eval_time: 7m
+        alertname: EGPExecutorDrainHealthMetricsMissing
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # 4. Group 1: Collector unavailable (suppressing DrainStateUnknown & ScrapeSlow
+  #    past their 5m hold!) and ScrapeSlow when available -> both recover
+  # ---------------------------------------------------------------------------
+  - name: collector_unavailable_and_scrape_slow
+    interval: 1m
+    input_series:
+      # Unavailable for 0..6m (past 5m hold of DrainStateUnknown & ScrapeSlow), recovers at 7m..16m
+      - series: 'egp_executor_drain_health_unavailable{job="egp_api", instance="api:8000", service="api"}'
+        values: "1 1 1 1 1 1 1 0 0 0 0 0 0 0 0 0 0"
+      # Slow during outage (must NOT fire ScrapeSlow even at 6m), still slow at 7..13m (fires at 13m), fast at 14..16m (resolves)
+      - series: 'egp_executor_drain_health_scrape_duration_seconds{job="egp_api", instance="api:8000", service="api"}'
+        values: "1.4 1.4 1.4 1.4 1.4 1.4 1.4 1.4 1.4 1.4 1.4 1.4 1.4 1.4 0.3 0.3 0.3"
+      # Unknown state only during DB outage (must NOT fire DrainStateUnknown even at 6m)
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel"}'
+        values: "1+0x16"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", state="unknown"}'
+        values: "1 1 1 1 1 1 1 0 0 0 0 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: EGPExecutorDrainHealthUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: egp_api
+              instance: api:8000
+              service: api
+            exp_annotations:
+              summary: "Scrape-time executor drain-health collector is unavailable"
+              description: "The read-only drain-health collector on api:8000 failed closed for 2m (check egp_executor_drain_health_scrape_error for closed-vocabulary reason)."
+      - eval_time: 6m
+        alertname: EGPExecutorDrainStateUnknown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: EGPExecutorDrainHealthScrapeSlow
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: EGPExecutorDrainHealthUnavailable
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: EGPExecutorDrainHealthScrapeSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+              service: api
+            exp_annotations:
+              summary: "Scrape-time executor drain-health collector is approaching its 1.5s deadline"
+              description: "Drain-health collection on api:8000 exceeded 1.2s for 5m while available. Inspect PostgreSQL query latency and index health."
+      - eval_time: 15m
+        alertname: EGPExecutorDrainHealthScrapeSlow
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # 5. Group 1: API p99 latency regression and high 5xx rate -> recover
+  # ---------------------------------------------------------------------------
+  - name: api_p99_latency_and_high_5xx_rate
+    interval: 1m
+    input_series:
+      # High latency on /v1/projects for minutes 0..14 (fires at 12m), fast from 15..25
+      - series: 'egp_api_http_request_duration_seconds_bucket{job="egp_api", instance="api:8000", path="/v1/projects", le="1.0"}'
+        values: "0+0x14 0+100x12"
+      - series: 'egp_api_http_request_duration_seconds_bucket{job="egp_api", instance="api:8000", path="/v1/projects", le="2.5"}'
+        values: "0+10x14 140+100x12"
+      - series: 'egp_api_http_request_duration_seconds_bucket{job="egp_api", instance="api:8000", path="/v1/projects", le="+Inf"}'
+        values: "0+10x14 140+100x12"
+      - series: 'egp_api_http_request_duration_seconds_count{job="egp_api", instance="api:8000", path="/v1/projects"}'
+        values: "0+10x14 140+100x12"
+      # 20% 5xx ratio for minutes 0..10 (fires at 7m), then 0 new 5xx from 11..25 (resolves)
+      - series: 'egp_api_http_requests_total{job="egp_api", instance="api:8000", path="/v1/projects", status_class="2xx"}'
+        values: "0+80x26"
+      - series: 'egp_api_http_requests_total{job="egp_api", instance="api:8000", path="/v1/projects", status_class="5xx"}'
+        values: "0+20x10 200+0x16"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: EGPApiP99LatencyRegression
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+            exp_annotations:
+              summary: "e-GP API p99 request latency exceeds 2s"
+              description: "Non-probe HTTP p99 latency (interpolated across the (1.0s, 2.5s] bucket) on job=egp_api exceeded 2s for 10m."
+      - eval_time: 22m
+        alertname: EGPApiP99LatencyRegression
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: EGPApiHigh5xxRate
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+            exp_annotations:
+              summary: "e-GP API 5xx error ratio exceeds 5%"
+              description: "Non-probe HTTP 5xx ratio on job=egp_api exceeded 5% over a 5m window for 5m."
+      - eval_time: 20m
+        alertname: EGPApiHigh5xxRate
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # 6. Group 2: DeadWithBacklog (independent due, leased, and stale_leases
+  #    branches across 3 expected executors) and Wedged -> recover
+  # ---------------------------------------------------------------------------
+  - name: executor_dead_with_backlog_and_wedged
+    interval: 1m
+    input_series:
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel"}'
+        values: "1+0x10"
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker"}'
+        values: "1+0x10"
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="compose_worker"}'
+        values: "1+0x10"
+      # discovery_legacy: unusable heartbeat + due backlog ONLY -> recovers at 5m
+      - series: 'egp_executor_heartbeat_usable{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel"}'
+        values: "0 0 0 0 0 1 1 1 1 1 1"
+      - series: 'egp_executor_queue_backlog{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", kind="due"}'
+        values: "2 2 2 2 2 0 0 0 0 0 0"
+      - series: 'egp_executor_queue_backlog{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", kind="leased"}'
+        values: "0+0x10"
+      - series: 'egp_executor_stale_leases{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel"}'
+        values: "0+0x10"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", state="wedged"}'
+        values: "1 1 1 1 1 0 0 0 0 0 0"
+      # webhook_delivery: unusable heartbeat + leased backlog ONLY (due=0, stale_leases=0) -> recovers at 5m
+      - series: 'egp_executor_heartbeat_usable{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker"}'
+        values: "0 0 0 0 0 1 1 1 1 1 1"
+      - series: 'egp_executor_queue_backlog{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker", kind="due"}'
+        values: "0+0x10"
+      - series: 'egp_executor_queue_backlog{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker", kind="leased"}'
+        values: "1 1 1 1 1 0 0 0 0 0 0"
+      - series: 'egp_executor_stale_leases{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker"}'
+        values: "0+0x10"
+      # crawler_agent_inbox: unusable heartbeat + stale_leases ONLY (due=0, leased=0) -> recovers at 5m
+      - series: 'egp_executor_heartbeat_usable{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="compose_worker"}'
+        values: "0 0 0 0 0 1 1 1 1 1 1"
+      - series: 'egp_executor_queue_backlog{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="compose_worker", kind="due"}'
+        values: "0+0x10"
+      - series: 'egp_executor_queue_backlog{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="compose_worker", kind="leased"}'
+        values: "0+0x10"
+      - series: 'egp_executor_stale_leases{job="egp_api", instance="api:8000", service="api", executor="crawler_agent_inbox", topology_role="compose_worker"}'
+        values: "1 1 1 1 1 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: EGPExecutorDeadWithBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: discovery_legacy
+              topology_role: native_tunnel
+            exp_annotations:
+              summary: "Expected executor discovery_legacy is dead with active backlog"
+              description: "Executor discovery_legacy (role=native_tunnel) has an unusable heartbeat while due/leased backlog or stale leases remain for 1m."
+          - exp_labels:
+              severity: critical
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: webhook_delivery
+              topology_role: compose_worker
+            exp_annotations:
+              summary: "Expected executor webhook_delivery is dead with active backlog"
+              description: "Executor webhook_delivery (role=compose_worker) has an unusable heartbeat while due/leased backlog or stale leases remain for 1m."
+          - exp_labels:
+              severity: critical
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: crawler_agent_inbox
+              topology_role: compose_worker
+            exp_annotations:
+              summary: "Expected executor crawler_agent_inbox is dead with active backlog"
+              description: "Executor crawler_agent_inbox (role=compose_worker) has an unusable heartbeat while due/leased backlog or stale leases remain for 1m."
+      - eval_time: 6m
+        alertname: EGPExecutorDeadWithBacklog
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: EGPExecutorWedged
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: discovery_legacy
+              topology_role: native_tunnel
+              state: wedged
+            exp_annotations:
+              summary: "Expected executor discovery_legacy is wedged"
+              description: "Executor discovery_legacy (role=native_tunnel) remained in drain state wedged for 2m."
+      - eval_time: 6m
+        alertname: EGPExecutorWedged
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # 7. Group 2: DeadIdle, Stalled, DrainStateUnknown (DB available),
+  #    TerminalizationImbalance, QueueCountTruncated -> recover
+  # ---------------------------------------------------------------------------
+  - name: executor_dead_idle_stalled_unknown_imbalance_and_truncated
+    interval: 1m
+    input_series:
+      - series: 'egp_executor_drain_health_unavailable{job="egp_api", instance="api:8000", service="api"}'
+        values: "0+0x12"
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker"}'
+        values: "1+0x12"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker", state="dead_idle"}'
+        values: "1 1 1 1 1 0 0 0 0 0 0 0 0"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker", state="stalled"}'
+        values: "1 1 1 1 1 1 1 0 0 0 0 0 0"
+      - series: 'egp_executor_drain_state{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker", state="unknown"}'
+        values: "1 1 1 1 1 1 1 0 0 0 0 0 0"
+      - series: 'egp_executor_terminalization_imbalance{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker"}'
+        values: "2 2 2 2 0 0 0 0 0 0 0 0 0"
+      - series: 'egp_executor_queue_count_truncated{job="egp_api", instance="api:8000", service="api", executor="webhook_delivery", topology_role="compose_worker"}'
+        values: "1 1 1 1 1 1 1 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: EGPExecutorDeadIdle
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: webhook_delivery
+              topology_role: compose_worker
+              state: dead_idle
+            exp_annotations:
+              summary: "Expected executor webhook_delivery is dead while idle"
+              description: "Executor webhook_delivery (role=compose_worker) has an unusable heartbeat with no due backlog (dead_idle) for 3m."
+      - eval_time: 6m
+        alertname: EGPExecutorDeadIdle
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: EGPExecutorStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: webhook_delivery
+              topology_role: compose_worker
+              state: stalled
+            exp_annotations:
+              summary: "Expected executor webhook_delivery is stalled"
+              description: "Executor webhook_delivery (role=compose_worker) has a usable heartbeat but failed to clear aged due work, stale leases, or imbalance for 5m."
+      - eval_time: 9m
+        alertname: EGPExecutorStalled
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: EGPExecutorDrainStateUnknown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: webhook_delivery
+              topology_role: compose_worker
+              state: unknown
+            exp_annotations:
+              summary: "Expected executor webhook_delivery drain state is unknown"
+              description: "Executor webhook_delivery (role=compose_worker) reported drain state unknown for 5m while the collector DB was available (no heartbeat ever recorded)."
+      - eval_time: 9m
+        alertname: EGPExecutorDrainStateUnknown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: EGPExecutorTerminalizationImbalance
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: webhook_delivery
+              topology_role: compose_worker
+            exp_annotations:
+              summary: "Expected executor webhook_delivery has durable terminalization imbalance"
+              description: "Executor webhook_delivery (role=compose_worker) reported non-zero durable queue/run/inbox terminalization invariant violations for 2m."
+      - eval_time: 6m
+        alertname: EGPExecutorTerminalizationImbalance
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: EGPExecutorQueueCountTruncated
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: webhook_delivery
+              topology_role: compose_worker
+            exp_annotations:
+              summary: "Bounded drain-health queue or run-history query truncated for webhook_delivery"
+              description: "Executor webhook_delivery (role=compose_worker) hit the bounded scrape-time scan cap for 5m; observed backlog/imbalance counts are lower bounds."
+      - eval_time: 9m
+        alertname: EGPExecutorQueueCountTruncated
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # 8. Group 3: Native discovery diagnostics (Rules 15-20) -> recover
+  # ---------------------------------------------------------------------------
+  - name: discovery_native_diagnostics_fire_and_recover
+    interval: 1m
+    input_series:
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel"}'
+        values: "1+0x22"
+      - series: 'egp_discovery_native_database_status{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", status="unreachable"}'
+        values: "1 1 1 1 0+0x18"
+      - series: 'egp_discovery_native_blocker_active{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", blocker="correlation_mismatch"}'
+        values: "1+0x11 0+0x10"
+      - series: 'egp_discovery_native_blocker_active{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", blocker="profile_busy"}'
+        values: "1+0x16 0+0x5"
+      - series: 'egp_discovery_durable_active_runs{job="egp_api", instance="api:8000", service="api", status="running"}'
+        values: "0+0x22"
+      - series: 'egp_discovery_durable_active_runs{job="egp_api", instance="api:8000", service="api", status="queued"}'
+        values: "0+0x22"
+      - series: 'egp_discovery_native_circuit_state{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", state="open"}'
+        values: "1 1 1 1 1 0+0x17"
+      - series: 'egp_discovery_native_profile_status{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel", status="operator_action_required"}'
+        values: "1 1 1 1 0+0x18"
+      - series: 'egp_discovery_unexpected_external_heartbeat_active{job="egp_api", instance="api:8000", service="api"}'
+        values: "1 1 1 1 0+0x18"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: EGPDiscoveryNativeDatabaseUnreachable
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: discovery_legacy
+              topology_role: native_tunnel
+              status: unreachable
+            exp_annotations:
+              summary: "Expected discovery agent cannot reach the database"
+              description: "Expected discovery_legacy agent (role=native_tunnel) reported database_status=unreachable for 2m. Check the native SSH DB tunnel and PostgreSQL reachability."
+      - eval_time: 6m
+        alertname: EGPDiscoveryNativeDatabaseUnreachable
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: EGPDiscoveryNativeBlockerActive
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: discovery_legacy
+              topology_role: native_tunnel
+              blocker: correlation_mismatch
+            exp_annotations:
+              summary: "Expected discovery agent has persistent blocker correlation_mismatch"
+              description: "Expected discovery_legacy agent (role=native_tunnel) reported blocker=correlation_mismatch continuously for 10m."
+      - eval_time: 14m
+        alertname: EGPDiscoveryNativeBlockerActive
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: EGPDiscoveryNativeProfileStuckBusy
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: discovery_legacy
+              topology_role: native_tunnel
+              blocker: profile_busy
+            exp_annotations:
+              summary: "Discovery browser profile is stuck busy with zero active durable runs"
+              description: "Expected discovery_legacy agent (role=native_tunnel) reported blocker=profile_busy for 15m while zero correlated durable runs were queued or running."
+      - eval_time: 19m
+        alertname: EGPDiscoveryNativeProfileStuckBusy
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: EGPDiscoveryNativeCircuitOpen
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: discovery_legacy
+              topology_role: native_tunnel
+              state: open
+            exp_annotations:
+              summary: "Discovery e-GP circuit breaker is open"
+              description: "Expected discovery_legacy agent (role=native_tunnel) reported circuit_state=open for 3m (default reset cooldown is 300s)."
+      - eval_time: 7m
+        alertname: EGPDiscoveryNativeCircuitOpen
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: EGPDiscoveryNativeProfileOperatorActionRequired
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: egp_api
+              instance: api:8000
+              service: api
+              executor: discovery_legacy
+              topology_role: native_tunnel
+              status: operator_action_required
+            exp_annotations:
+              summary: "Discovery browser profile requires operator intervention"
+              description: "Expected discovery_legacy agent (role=native_tunnel) reported profile_status=operator_action_required for 2m (re-warm persistent profile / clear challenge)."
+      - eval_time: 6m
+        alertname: EGPDiscoveryNativeProfileOperatorActionRequired
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: EGPDiscoveryUnexpectedExternalHeartbeat
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+              service: api
+            exp_annotations:
+              summary: "Unexpected external discovery agent heartbeat detected"
+              description: "A fresh external discovery heartbeat was observed for a non-expected agent identity while discovery_legacy is expected. Check for stray crawler processes or EGP_CRAWLER_AGENT_ID mismatch."
+      - eval_time: 6m
+        alertname: EGPDiscoveryUnexpectedExternalHeartbeat
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # 9. Group 3: Durable run progress stalled (stale & missing activity branches)
+  #    and durable runs failing (zero-success & >=50% branches) -> recover
+  # ---------------------------------------------------------------------------
+  - name: discovery_durable_progress_stalled_and_runs_failing
+    interval: 1m
+    input_series:
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel"}'
+        values: "1+0x45"
+      # Active run present for 0..45m; activity ts = 0 until minute 38 (at t=31m age > 1800s -> fires at 36m),
+      # updated to fresh 2340 at minute 39..45 -> recovers at 41m.
+      - series: 'egp_discovery_durable_active_runs{job="egp_api", instance="api:8000", service="api", status="running"}'
+        values: "1+0x45"
+      - series: 'egp_discovery_durable_active_runs{job="egp_api", instance="api:8000", service="api", status="queued"}'
+        values: "0+0x45"
+      - series: 'egp_discovery_durable_last_run_activity_timestamp_seconds{job="egp_api", instance="api:8000", service="api"}'
+        values: "0+0x38 2340+0x7"
+      # Branch 1 (0..6m): failed=1, succeeded=0 -> fires at 6m;
+      # Branch 2 (7..13m): failed=2, succeeded=2 (>=50% with >=2 failures) -> stays firing at 12m;
+      # Recovery (14..20m): failed=1, succeeded=3 (<50% with >0 successes) -> resolves at 16m.
+      - series: 'egp_discovery_durable_runs_recent{job="egp_api", instance="api:8000", service="api", outcome="failed"}'
+        values: "1 1 1 1 1 1 1 2 2 2 2 2 2 2 1+0x31"
+      - series: 'egp_discovery_durable_runs_recent{job="egp_api", instance="api:8000", service="api", outcome="succeeded"}'
+        values: "0 0 0 0 0 0 0 2 2 2 2 2 2 2 3+0x31"
+      - series: 'egp_discovery_durable_runs_recent{job="egp_api", instance="api:8000", service="api", outcome="partial"}'
+        values: "0+0x45"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: EGPDiscoveryDurableRunsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+            exp_annotations:
+              summary: "Recent correlated legacy discovery runs are failing"
+              description: "Correlated legacy discovery runs over the last hour have failures with zero successes, or at least 2 failures with >=50% failure rate, for 5m."
+      - eval_time: 12m
+        alertname: EGPDiscoveryDurableRunsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+            exp_annotations:
+              summary: "Recent correlated legacy discovery runs are failing"
+              description: "Correlated legacy discovery runs over the last hour have failures with zero successes, or at least 2 failures with >=50% failure rate, for 5m."
+      - eval_time: 16m
+        alertname: EGPDiscoveryDurableRunsFailing
+        exp_alerts: []
+      - eval_time: 37m
+        alertname: EGPDiscoveryDurableRunProgressStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+            exp_annotations:
+              summary: "Fleet-wide durable discovery progress stalled while runs remain active"
+              description: "Correlated legacy discovery runs remain queued/running while fleet-wide latest durable activity is missing or older than 30m for 5m."
+      - eval_time: 41m
+        alertname: EGPDiscoveryDurableRunProgressStalled
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # 10. Group 3: Missing activity timestamp while active run exists -> recovers
+  # ---------------------------------------------------------------------------
+  - name: discovery_durable_progress_missing_activity_fires_and_recovers
+    interval: 1m
+    input_series:
+      - series: 'egp_executor_expected{job="egp_api", instance="api:8000", service="api", executor="discovery_legacy", topology_role="native_tunnel"}'
+        values: "1+0x12"
+      - series: 'egp_discovery_durable_active_runs{job="egp_api", instance="api:8000", service="api", status="running"}'
+        values: "1+0x12"
+      - series: 'egp_discovery_durable_last_run_activity_timestamp_seconds{job="egp_api", instance="api:8000", service="api"}'
+        values: "_ _ _ _ _ _ _ _ 480 540 600 660 720"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: EGPDiscoveryDurableRunProgressStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: egp_api
+              instance: api:8000
+            exp_annotations:
+              summary: "Fleet-wide durable discovery progress stalled while runs remain active"
+              description: "Correlated legacy discovery runs remain queued/running while fleet-wide latest durable activity is missing or older than 30m for 5m."
+      - eval_time: 10m
+        alertname: EGPDiscoveryDurableRunProgressStalled
+        exp_alerts: []

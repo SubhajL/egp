@@ -1,18 +1,24 @@
-# Prometheus scrape configuration for the e-GP Intelligence Platform.
+# Prometheus scrape & alerting configuration for the e-GP Intelligence Platform.
 # Loaded by the docker-compose.monitoring.yml overlay.
 #
 # Scrape targets resolve via Compose service-name DNS (default bridge network):
-#   api:8000   — FastAPI /metrics endpoint
-#   localhost  — Prometheus self-scrape
-#
-# Worker scrape is intentionally NOT included in PR-E; workers update
-# in-process counters but do not yet expose an HTTP /metrics listener.
-# Track at docs/OBSERVABILITY.md "Follow-up: worker metrics".
+#   api:8000          — FastAPI /metrics endpoint (Bearer auth via /run/secrets/egp_metrics_token)
+#   alertmanager:9093 — Alertmanager self-metrics & alert push sink
+#   localhost:9090    — Prometheus self-scrape
 
 global:
   scrape_interval: 15s
   scrape_timeout: 10s
   evaluation_interval: 15s
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - alertmanager:9093
+
+rule_files:
+  - /etc/prometheus/alerts.yml
 
 scrape_configs:
   - job_name: egp_api
@@ -25,6 +31,11 @@ scrape_configs:
           - api:8000
         labels:
           service: api
+
+  - job_name: alertmanager
+    static_configs:
+      - targets:
+          - alertmanager:9093
 
   - job_name: prometheus
     static_configs:
