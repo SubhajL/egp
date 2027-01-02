@@ -1739,7 +1739,10 @@ def test_bt9_metrics_token_isolated_to_api_metrics_and_scrubbed_from_child_env(
     token_file.write_text(f"{secret_token}\n", encoding="utf-8")
 
     # 1. Both shell wrapper and python CLI reject --metrics-token on argv (exit 2)
-    for bad_flag in (["--metrics-token", secret_token], [f"--metrics-token={secret_token}"]):
+    for bad_flag in (
+        ["--metrics-token", secret_token],
+        [f"--metrics-token={secret_token}"],
+    ):
         p_sh = subprocess.run(
             ["bash", str(SCRIPT_PATH), *bad_flag],
             capture_output=True,
@@ -1751,7 +1754,11 @@ def test_bt9_metrics_token_isolated_to_api_metrics_and_scrubbed_from_child_env(
         assert secret_token not in p_sh.stderr
 
         p_py = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "scripts/launch_gate_oracles.py"), *bad_flag],
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts/launch_gate_oracles.py"),
+                *bad_flag,
+            ],
             capture_output=True,
             text=True,
         )

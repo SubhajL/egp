@@ -356,10 +356,7 @@ def validate_metrics_scrape_authorization(
     """
 
     configured_token = getattr(request.app.state, "metrics_scrape_token", None)
-    if (
-        not isinstance(configured_token, str)
-        or not _is_strict_ascii_bearer_token(configured_token)
-    ):
+    if not isinstance(configured_token, str) or not _is_strict_ascii_bearer_token(configured_token):
         return 503, "metrics scrape auth not configured"
 
     auth_values = request.headers.getlist("authorization")
@@ -369,8 +366,10 @@ def validate_metrics_scrape_authorization(
         return 401, "invalid metrics scrape bearer token"
 
     raw_header = auth_values[0]
-    if not raw_header.isascii() or "," in raw_header or any(
-        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_header
+    if (
+        not raw_header.isascii()
+        or "," in raw_header
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_header)
     ):
         return 401, "invalid metrics scrape bearer token"
 

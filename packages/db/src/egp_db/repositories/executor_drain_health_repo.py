@@ -816,7 +816,9 @@ def _extract_sqlite_ro_uri(database_url: str) -> str:
         if database_url.startswith(prefix):
             raw_path = database_url.removeprefix(prefix)
             if raw_path == ":memory:" or raw_path == "":
-                raise ValueError("in-memory SQLite URL is not supported for read-only URI")
+                raise ValueError(
+                    "in-memory SQLite URL is not supported for read-only URI"
+                )
             path_part = raw_path.split("?", 1)[0]
             encoded_path = quote(path_part, safe="/:")
             return f"file:{encoded_path}?mode=ro"
@@ -865,7 +867,8 @@ class _QueryRunner:
         dialect: Literal["postgresql", "sqlite"],
         deadline: float,
         cancel_event: threading.Event | None = None,
-        on_row_fetched: Callable[[tuple[str, ...], tuple[Any, ...]], None] | None = None,
+        on_row_fetched: Callable[[tuple[str, ...], tuple[Any, ...]], None]
+        | None = None,
     ) -> None:
         self._cursor = cursor
         self._dialect = dialect
@@ -1054,7 +1057,9 @@ def _collect_with_runner(
         SQL_DISCOVERY_LAST_RUN_ACTIVITY,
         (bounded_max, bounded_max),
     )
-    durable_last_activity = _parse_db_datetime(act_row[0]) if act_row is not None else None
+    durable_last_activity = (
+        _parse_db_datetime(act_row[0]) if act_row is not None else None
+    )
     last_activity_trunc = bool(act_row[1]) if act_row is not None else False
 
     recent_cutoff = now - timedelta(seconds=_RECENT_RUN_WINDOW_SECONDS)
@@ -1212,9 +1217,7 @@ def _collect_with_runner(
     wh_hb_max_success_row = runner.fetchone(SQL_WEBHOOK_HEARTBEAT_LAST_SUCCESS_AT)
     wh_hb_max_error_row = runner.fetchone(SQL_WEBHOOK_HEARTBEAT_LAST_ERROR_AT)
     wh_hb_max_success = (
-        _parse_db_datetime(wh_hb_max_success_row[0])
-        if wh_hb_max_success_row
-        else None
+        _parse_db_datetime(wh_hb_max_success_row[0]) if wh_hb_max_success_row else None
     )
     wh_hb_max_error = (
         _parse_db_datetime(wh_hb_max_error_row[0]) if wh_hb_max_error_row else None

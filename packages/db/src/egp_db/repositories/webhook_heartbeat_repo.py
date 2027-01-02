@@ -162,7 +162,9 @@ class SqlWebhookHeartbeatRepository:
                 monotonic_success = case(
                     (tbl.c.last_success_at.is_(None), excluded.last_success_at),
                     (excluded.last_success_at.is_(None), tbl.c.last_success_at),
-                    else_=func.greatest(tbl.c.last_success_at, excluded.last_success_at),
+                    else_=func.greatest(
+                        tbl.c.last_success_at, excluded.last_success_at
+                    ),
                 )
                 monotonic_error = case(
                     (tbl.c.last_error_at.is_(None), excluded.last_error_at),

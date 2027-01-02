@@ -59,6 +59,9 @@ ALERTMANAGER_CONFIG = REPO_ROOT / "deploy" / "alertmanager.yml"
 
 PROMETHEUS_IMAGE = "prom/prometheus:v3.11.3"
 ALERTMANAGER_IMAGE = "prom/alertmanager:v0.31.1"
+_ALLOWED_STARTUP_BOOT_ALERTS: frozenset[str] = frozenset(
+    {"EGPExecutorDrainHealthMetricsMissing"}
+)
 
 _MONOTONIC_DURATION_MAP: dict[str, str] = {
     "1m": "2s",
@@ -354,7 +357,10 @@ def _build_drill_configs(
     am_doc = yaml.safe_load(ALERTMANAGER_CONFIG.read_text(encoding="utf-8"))
     am_doc["global"]["resolve_timeout"] = "5s"
     am_doc["route"]["group_wait"] = "1s"
-    am_doc["route"]["group_interval"] = "1s"
+    # Keep group_interval > group_wait (matching production 5m > 30s) so
+    # Alertmanager's suppressed-group recheck does not phase-lock 1:1 with
+    # Prometheus's 1s evaluation_interval during simultaneous recovery.
+    am_doc["route"]["group_interval"] = "4s"
     am_doc["route"]["repeat_interval"] = "5m"
 
     prom_doc = yaml.safe_load(PROMETHEUS_CONFIG.read_text(encoding="utf-8"))
@@ -438,6 +444,104 @@ def _assert_sanitized_payload(
 def _http_get_json(url: str, *, timeout: float = 3.0) -> Any:
     with urllib.request.urlopen(url, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _wait_for_startup_boot_drain(
+    *,
+    fetch_am_alerts: Any,
+    received: list[_ReceivedWebhook],
+    received_lock: threading.Lock,
+    expected_webhook_path: str,
+    forbidden_strings: Sequence[str],
+    timeout_seconds: float = 15.0,
+    quiet_window_seconds: float = 2.0,
+    interval_seconds: float = 0.25,
+) -> int:
+    """Drain and validate any pre-first-scrape startup boot webhooks.
+
+    Only ``EGPExecutorDrainHealthMetricsMissing`` (from Prometheus evaluating
+    ``absent(...)`` before the first scrape of ``egp_api`` completes) is
+    permitted during startup, and every firing delivery must have its matching
+    resolved delivery before steady-state observation starts. Any unexpected
+    alertname, missing alerts payload, unknown alert status, or forbidden
+    secret/sentinel leak fails immediately.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    last_count = -1
+    last_change_at = time.monotonic()
+    firing_count = 0
+    resolved_count = 0
+    last_am_error: Exception | None = None
+
+    while time.monotonic() < deadline:
+        with received_lock:
+            items = list(received)
+
+        if len(items) != last_count:
+            last_count = len(items)
+            last_change_at = time.monotonic()
+
+        firing_count = 0
+        resolved_count = 0
+        for item in items:
+            assert item.path == expected_webhook_path, "unexpected startup webhook path"
+            _assert_sanitized_payload(item.payload, forbidden_strings=forbidden_strings)
+            alerts = item.payload.get("alerts") or []
+            assert alerts, "received startup webhook with empty alerts list"
+            for alert in alerts:
+                alertname = alert.get("labels", {}).get("alertname")
+                alert_status = alert.get("status")
+                assert alertname in _ALLOWED_STARTUP_BOOT_ALERTS, (
+                    f"unexpected alert fired during container startup: "
+                    f"alertname={alertname!r}, status={alert_status!r}"
+                )
+                assert alert_status in {"firing", "resolved"}, (
+                    f"unexpected startup alert status for {alertname!r}: "
+                    f"{alert_status!r}"
+                )
+                if alert_status == "firing":
+                    firing_count += 1
+                else:
+                    resolved_count += 1
+
+        try:
+            am_alerts = fetch_am_alerts()
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+            last_am_error = exc
+            last_change_at = time.monotonic()
+            time.sleep(interval_seconds)
+            continue
+
+        for am_alert in am_alerts:
+            am_alertname = am_alert.get("labels", {}).get("alertname")
+            assert am_alertname in _ALLOWED_STARTUP_BOOT_ALERTS, (
+                f"unexpected active alert in Alertmanager during container startup: "
+                f"alertname={am_alertname!r}"
+            )
+
+        if am_alerts or resolved_count < firing_count:
+            last_change_at = time.monotonic()
+            time.sleep(interval_seconds)
+            continue
+
+        if (time.monotonic() - last_change_at) >= quiet_window_seconds:
+            with received_lock:
+                if len(received) == len(items):
+                    return len(items)
+            continue
+
+        time.sleep(interval_seconds)
+
+    detail = (
+        f" (last Alertmanager error: {type(last_am_error).__name__}: {last_am_error})"
+        if last_am_error
+        else ""
+    )
+    raise AssertionError(
+        f"timed out after {timeout_seconds}s waiting for startup boot webhooks to "
+        f"drain (received={last_count}, firing={firing_count}, "
+        f"resolved={resolved_count}){detail}"
+    )
 
 
 def _poll_until(
@@ -764,7 +868,12 @@ def test_end_to_end_alert_routing_inhibition_and_db_unavailable_drill(
             description="prometheus /-/ready",
         )
 
-        # Wait until both targets are UP, Alertmanager is active, and all 22 rules are healthy.
+        # Refresh healthy timestamps before awaiting readiness so slow container
+        # image pulls cannot age out heartbeats during boot.
+        _seed_drill_sqlite_db(db_path, state="healthy_idle", sentinel_ids=sentinel_ids)
+
+        # Wait until both targets are UP, Alertmanager is active with zero active
+        # alerts, and all 22 rules are healthy and inactive.
         def _stack_ready() -> bool:
             targets_resp = _http_get_json(
                 f"http://127.0.0.1:{prom_host_port}/api/v1/targets"
@@ -792,20 +901,53 @@ def test_end_to_end_alert_routing_inhibition_and_db_unavailable_drill(
             ]
             if len(all_rules) != 22:
                 return False
-            return all(
-                r.get("health") == "ok" and r.get("lastEvaluation") for r in all_rules
-            )
+            if not all(
+                r.get("health") == "ok"
+                and r.get("lastEvaluation")
+                and r.get("state") == "inactive"
+                for r in all_rules
+            ):
+                return False
+
+            am_alerts = _http_get_json(f"http://127.0.0.1:{am_host_port}/api/v2/alerts")
+            return am_alerts == []
 
         _poll_until(
             _stack_ready,
-            timeout_seconds=25.0,
+            timeout_seconds=30.0,
             interval_seconds=0.5,
-            description="prometheus targets UP, alertmanager discovered, and 22 rules evaluated",
+            description=(
+                "prometheus targets UP, alertmanager discovered with zero active "
+                "alerts, and all 22 rules evaluated inactive"
+            ),
         )
 
-        # 4. Refresh healthy timestamps after container startup so slow image pulls
-        # cannot age out heartbeats, then wait past the longest scaled `for` window
-        # (8s) and confirm all 22 rules stay inactive with zero webhooks.
+        forbidden_strings = (
+            metrics_token,
+            secret_path_token,
+            sentinel_ids.tenant_id,
+            sentinel_ids.pending_job_id,
+            sentinel_ids.terminal_job_id,
+            sentinel_ids.run_id,
+            "host.docker.internal",
+        )
+
+        # Drain any startup-only EGPExecutorDrainHealthMetricsMissing firing/resolved
+        # webhooks from pre-first-scrape Prometheus boot before step 4 begins; fail
+        # immediately if any unexpected alert fired during startup.
+        steady_state_start_idx = _wait_for_startup_boot_drain(
+            fetch_am_alerts=lambda: _http_get_json(
+                f"http://127.0.0.1:{am_host_port}/api/v2/alerts"
+            ),
+            received=received,
+            received_lock=received_lock,
+            expected_webhook_path=expected_webhook_path,
+            forbidden_strings=forbidden_strings,
+        )
+
+        # 4. Refresh healthy timestamps after container startup settles, then wait
+        # past the longest scaled `for` window (8s) and confirm all 22 rules stay
+        # inactive with zero webhooks arriving during the healthy_idle window.
         _seed_drill_sqlite_db(db_path, state="healthy_idle", sentinel_ids=sentinel_ids)
         time.sleep(8.5)
         rules_resp = _http_get_json(f"http://127.0.0.1:{prom_host_port}/api/v1/rules")
@@ -819,18 +961,10 @@ def test_end_to_end_alert_routing_inhibition_and_db_unavailable_drill(
             f"expected all rules inactive in healthy_idle, got {non_inactive}"
         )
         with received_lock:
-            assert received == [], (
-                f"expected zero webhooks in healthy_idle, got {len(received)}"
-            )
-
-        forbidden_strings = (
-            metrics_token,
-            secret_path_token,
-            sentinel_ids.tenant_id,
-            sentinel_ids.pending_job_id,
-            sentinel_ids.terminal_job_id,
-            sentinel_ids.run_id,
-            "host.docker.internal",
+            steady_state_webhooks = list(received[steady_state_start_idx:])
+        assert steady_state_webhooks == [], (
+            f"expected zero webhooks in healthy_idle, got {len(steady_state_webhooks)}: "
+            f"{[(w.payload.get('status'), [a.get('labels', {}).get('alertname') for a in (w.payload.get('alerts') or [])]) for w in steady_state_webhooks]}"
         )
 
         # Verify Alertmanager /api/v2/status discloses zero forbidden tokens/sentinels.
@@ -869,7 +1003,7 @@ def test_end_to_end_alert_routing_inhibition_and_db_unavailable_drill(
 
         def _find_webhook(alertname: str, status: str) -> dict[str, Any] | None:
             with received_lock:
-                for item in received:
+                for item in received[steady_state_start_idx:]:
                     if item.payload.get("status") != status:
                         continue
                     alerts = item.payload.get("alerts") or []
@@ -918,6 +1052,11 @@ def test_end_to_end_alert_routing_inhibition_and_db_unavailable_drill(
             interval_seconds=0.5,
             description="EGPExecutorWedged suppressed by EGPExecutorDeadWithBacklog in Alertmanager",
         )
+
+        # Wait past group_wait (1s) while DeadWithBacklog is still active so
+        # Alertmanager genuinely evaluates and suppresses Wedged's first flush
+        # before simultaneous recovery begins (well before the 4s group_interval).
+        time.sleep(1.5)
 
         # Verify suppressed EGPExecutorWedged was never delivered to webhook receiver.
         assert _find_webhook("EGPExecutorWedged", "firing") is None
@@ -983,10 +1122,11 @@ def test_end_to_end_alert_routing_inhibition_and_db_unavailable_drill(
             unavail_resolved_payload, forbidden_strings=forbidden_strings
         )
 
-        # Sanitize EVERY captured webhook payload and verify suppressed Wedged never leaked.
+        # Sanitize EVERY captured webhook payload (including any startup boot drain)
+        # and verify at least 4 post-boot incident webhooks arrived without Wedged leaking.
         with received_lock:
             all_received = list(received)
-        assert len(all_received) >= 4
+        assert len(all_received) - steady_state_start_idx >= 4
         for item in all_received:
             assert item.path == expected_webhook_path
             _assert_sanitized_payload(item.payload, forbidden_strings=forbidden_strings)
@@ -1019,3 +1159,178 @@ def test_end_to_end_alert_routing_inhibition_and_db_unavailable_drill(
         if webhook_thread is not None:
             webhook_thread.join(timeout=5.0)
         reset_metrics_for_tests()
+
+
+def _make_sample_webhook(
+    *,
+    path: str,
+    alertname: str,
+    status: str,
+    extra_annotation: str = "",
+) -> _ReceivedWebhook:
+    return _ReceivedWebhook(
+        path=path,
+        payload={
+            "status": status,
+            "externalURL": "http://127.0.0.1:9093",
+            "alerts": [
+                {
+                    "status": status,
+                    "labels": {
+                        "alertname": alertname,
+                        "job": "egp_api",
+                        "severity": "critical",
+                    },
+                    "annotations": {"summary": extra_annotation or alertname},
+                    "generatorURL": "http://127.0.0.1:9090/graph?g0.expr=absent",
+                }
+            ],
+        },
+    )
+
+
+def test_startup_boot_drain_accepts_clean_boot_and_resolved_metrics_missing() -> None:
+    lock = threading.Lock()
+    path = "/hooks/unit-secret-token"
+    forbidden = ("unit-secret-token", "host.docker.internal")
+
+    # Clean boot: zero webhooks -> settles at index 0.
+    assert (
+        _wait_for_startup_boot_drain(
+            fetch_am_alerts=lambda: [],
+            received=[],
+            received_lock=lock,
+            expected_webhook_path=path,
+            forbidden_strings=forbidden,
+            timeout_seconds=2.0,
+            quiet_window_seconds=0.1,
+            interval_seconds=0.02,
+        )
+        == 0
+    )
+
+    # Pre-first-scrape boot race: EGPExecutorDrainHealthMetricsMissing fired and
+    # its matching resolved webhook arrives asynchronously during drain.
+    received = [
+        _make_sample_webhook(
+            path=path,
+            alertname="EGPExecutorDrainHealthMetricsMissing",
+            status="firing",
+        )
+    ]
+
+    def _deliver_resolved() -> None:
+        time.sleep(0.08)
+        with lock:
+            received.append(
+                _make_sample_webhook(
+                    path=path,
+                    alertname="EGPExecutorDrainHealthMetricsMissing",
+                    status="resolved",
+                )
+            )
+
+    deliverer = threading.Thread(target=_deliver_resolved, daemon=True)
+    deliverer.start()
+    try:
+        settled_idx = _wait_for_startup_boot_drain(
+            fetch_am_alerts=lambda: [],
+            received=received,
+            received_lock=lock,
+            expected_webhook_path=path,
+            forbidden_strings=forbidden,
+            timeout_seconds=2.0,
+            quiet_window_seconds=0.1,
+            interval_seconds=0.02,
+        )
+        assert settled_idx == 2
+    finally:
+        deliverer.join(timeout=2.0)
+
+
+def test_startup_boot_drain_fails_loudly_on_unexpected_or_unresolved_boot_alerts() -> (
+    None
+):
+    lock = threading.Lock()
+    path = "/hooks/unit-secret-token"
+    forbidden = ("unit-secret-token", "host.docker.internal")
+
+    # Unexpected alert webhook during boot fails immediately.
+    with pytest.raises(
+        AssertionError, match="unexpected alert fired during container startup"
+    ):
+        _wait_for_startup_boot_drain(
+            fetch_am_alerts=lambda: [],
+            received=[
+                _make_sample_webhook(
+                    path=path,
+                    alertname="EGPExecutorDeadWithBacklog",
+                    status="firing",
+                )
+            ],
+            received_lock=lock,
+            expected_webhook_path=path,
+            forbidden_strings=forbidden,
+            timeout_seconds=2.0,
+            quiet_window_seconds=0.05,
+            interval_seconds=0.02,
+        )
+
+    # Unexpected active alert in Alertmanager during boot fails immediately.
+    with pytest.raises(
+        AssertionError,
+        match="unexpected active alert in Alertmanager during container startup",
+    ):
+        _wait_for_startup_boot_drain(
+            fetch_am_alerts=lambda: [
+                {"labels": {"alertname": "EGPExecutorDrainHealthUnavailable"}}
+            ],
+            received=[],
+            received_lock=lock,
+            expected_webhook_path=path,
+            forbidden_strings=forbidden,
+            timeout_seconds=2.0,
+            quiet_window_seconds=0.05,
+            interval_seconds=0.02,
+        )
+
+    # Forbidden secret/host leak in startup webhook fails immediately.
+    with pytest.raises(AssertionError, match="leaked forbidden string"):
+        _wait_for_startup_boot_drain(
+            fetch_am_alerts=lambda: [],
+            received=[
+                _make_sample_webhook(
+                    path=path,
+                    alertname="EGPExecutorDrainHealthMetricsMissing",
+                    status="firing",
+                    extra_annotation="leaked host.docker.internal",
+                )
+            ],
+            received_lock=lock,
+            expected_webhook_path=path,
+            forbidden_strings=forbidden,
+            timeout_seconds=2.0,
+            quiet_window_seconds=0.05,
+            interval_seconds=0.02,
+        )
+
+    # Unresolved EGPExecutorDrainHealthMetricsMissing fails on timeout.
+    with pytest.raises(
+        AssertionError, match="waiting for startup boot webhooks to drain"
+    ):
+        _wait_for_startup_boot_drain(
+            fetch_am_alerts=lambda: [],
+            received=[
+                _make_sample_webhook(
+                    path=path,
+                    alertname="EGPExecutorDrainHealthMetricsMissing",
+                    status="firing",
+                )
+            ],
+            received_lock=lock,
+            expected_webhook_path=path,
+            forbidden_strings=forbidden,
+            timeout_seconds=0.15,
+            quiet_window_seconds=0.05,
+            interval_seconds=0.02,
+        )

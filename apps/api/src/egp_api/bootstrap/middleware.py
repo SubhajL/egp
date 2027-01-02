@@ -545,15 +545,11 @@ def _register_auth_middleware(
         raw_routing_path = _raw_routing_path(request)
         normalized_path = _normalize_request_path(raw_routing_path)
         collapsed_segments = [
-            segment
-            for segment in raw_routing_path.split("/")
-            if segment and segment != "."
+            segment for segment in raw_routing_path.split("/") if segment and segment != "."
         ]
         if collapsed_segments and collapsed_segments[0] == "metrics":
             request.state.auth_context = None
-            if raw_routing_path != "/metrics" or _has_unsafe_path_syntax(
-                raw_routing_path
-            ):
+            if raw_routing_path != "/metrics" or _has_unsafe_path_syntax(raw_routing_path):
                 return JSONResponse(
                     status_code=404,
                     content={"detail": "Not Found"},

@@ -159,9 +159,7 @@ def resolve_executor_topology_contract(
         )
 
     normalized_agent_id = (
-        str(expected_discovery_agent_id).strip()
-        if expected_discovery_agent_id is not None
-        else ""
+        str(expected_discovery_agent_id).strip() if expected_discovery_agent_id is not None else ""
     )
     if not normalized_agent_id:
         normalized_agent_id = (
@@ -178,10 +176,7 @@ def resolve_executor_topology_contract(
                 f"EGP_CRAWLER_AGENT_ID={RESERVED_CONTAINER_AGENT_ID!r} is reserved for "
                 "container_local and cannot be bound to a native_tunnel topology"
             )
-        if (
-            profile == "container_local"
-            and normalized_agent_id == RESERVED_NATIVE_AGENT_ID
-        ):
+        if profile == "container_local" and normalized_agent_id == RESERVED_NATIVE_AGENT_ID:
             raise RuntimeError(
                 f"EGP_CRAWLER_AGENT_ID={RESERVED_NATIVE_AGENT_ID!r} is reserved for "
                 "native_tunnel topologies and cannot be bound to container_local"
@@ -488,11 +483,7 @@ class ExecutorDrainHealthCollector:
             labels=["reason"],
         )
         for reason in SCRAPE_ERROR_REASONS:
-            val = (
-                1.0
-                if (not snapshot.available and snapshot.error_reason == reason)
-                else 0.0
-            )
+            val = 1.0 if (not snapshot.available and snapshot.error_reason == reason) else 0.0
             scrape_error.add_metric([reason], val)
         yield scrape_error
 
@@ -627,23 +618,15 @@ class ExecutorDrainHealthCollector:
             q_backlog.add_metric([exec_name, role, "total"], float(q.total))
             q_backlog.add_metric([exec_name, role, "due"], float(q.due))
             q_backlog.add_metric([exec_name, role, "leased"], float(q.leased))
-            q_backlog.add_metric(
-                [exec_name, role, "retry_scheduled"], float(q.retry_scheduled)
-            )
+            q_backlog.add_metric([exec_name, role, "retry_scheduled"], float(q.retry_scheduled))
             q_truncated.add_metric([exec_name, role], 1.0 if q.truncated else 0.0)
             q_oldest_due.add_metric([exec_name, role], float(q.oldest_due_age_seconds))
             q_stale_leases.add_metric([exec_name, role], float(q.stale_leases))
-            q_imbalance.add_metric(
-                [exec_name, role], float(q.terminalization_imbalance)
-            )
+            q_imbalance.add_metric([exec_name, role], float(q.terminalization_imbalance))
             if q.last_success_at is not None:
-                q_last_success.add_metric(
-                    [exec_name, role], float(q.last_success_at.timestamp())
-                )
+                q_last_success.add_metric([exec_name, role], float(q.last_success_at.timestamp()))
             if q.last_error_at is not None:
-                q_last_error.add_metric(
-                    [exec_name, role], float(q.last_error_at.timestamp())
-                )
+                q_last_error.add_metric([exec_name, role], float(q.last_error_at.timestamp()))
 
         yield hb_present
         yield hb_usable
@@ -767,7 +750,5 @@ class ExecutorDrainHealthCollector:
         yield GaugeMetricFamily(
             DISCOVERY_INFLIGHT_RUNS,
             "Discovery runs currently in flight.",
-            value=float(
-                native.durable_active_runs_queued + native.durable_active_runs_running
-            ),
+            value=float(native.durable_active_runs_queued + native.durable_active_runs_running),
         )

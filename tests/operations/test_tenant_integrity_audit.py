@@ -507,10 +507,7 @@ def test_catalog_drift_and_audit_reject_unexpected_columns_on_global_heartbeat_t
 
     report = audit_tenant_integrity(database_url=migrated_db_url)
     assert report.status == "fail"
-    assert (
-        f"{table_name}.{extra_col}"
-        in report.catalog_drift.unexpected_global_columns
-    )
+    assert f"{table_name}.{extra_col}" in report.catalog_drift.unexpected_global_columns
 
 
 def test_catalog_drift_and_audit_reject_missing_timestamp_on_global_heartbeat_table(
@@ -525,7 +522,9 @@ def test_catalog_drift_and_audit_reject_missing_timestamp_on_global_heartbeat_ta
 
     report = audit_tenant_integrity(database_url=migrated_db_url)
     assert report.status == "fail"
-    assert "crawler_runtime_heartbeats.reported_at" in report.catalog_drift.missing_columns
+    assert (
+        "crawler_runtime_heartbeats.reported_at" in report.catalog_drift.missing_columns
+    )
 
 
 def test_classified_shared_enums_match_live_postgres_check_constraints(

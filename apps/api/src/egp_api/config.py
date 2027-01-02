@@ -404,18 +404,12 @@ def get_metrics_scrape_token(override: str | None = None) -> str | None:
     startup so template placeholders can never become live credentials.
     """
 
-    raw = (
-        override
-        if override is not None
-        else os.getenv("EGP_METRICS_SCRAPE_TOKEN", "")
-    )
+    raw = override if override is not None else os.getenv("EGP_METRICS_SCRAPE_TOKEN", "")
     value = str(raw).strip()
     if not value:
         return None
     if value.upper().startswith("CHANGE_ME"):
-        raise RuntimeError(
-            "EGP_METRICS_SCRAPE_TOKEN must not use a CHANGE_ME placeholder value"
-        )
+        raise RuntimeError("EGP_METRICS_SCRAPE_TOKEN must not use a CHANGE_ME placeholder value")
     if any(not (0x21 <= ord(ch) <= 0x7E) or ch == "," for ch in value):
         raise RuntimeError(
             "EGP_METRICS_SCRAPE_TOKEN must use printable ASCII characters "
@@ -429,11 +423,7 @@ def get_expected_executor_topology(
 ) -> ExpectedExecutorTopologyProfile | None:
     """Resolve the explicit expected executor topology profile if configured."""
 
-    raw = (
-        override
-        if override is not None
-        else os.getenv("EGP_EXPECTED_EXECUTOR_TOPOLOGY", "")
-    )
+    raw = override if override is not None else os.getenv("EGP_EXPECTED_EXECUTOR_TOPOLOGY", "")
     normalized = str(raw).strip().lower()
     if not normalized:
         return None
@@ -481,9 +471,7 @@ def get_metrics_collector_timeout_seconds(
         override=override,
     )
     if value < 0.1 or value > 10.0:
-        raise RuntimeError(
-            "EGP_METRICS_COLLECTOR_TIMEOUT_SECONDS must be between 0.1 and 10.0"
-        )
+        raise RuntimeError("EGP_METRICS_COLLECTOR_TIMEOUT_SECONDS must be between 0.1 and 10.0")
     return value
 
 
