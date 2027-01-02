@@ -1,108 +1,313 @@
-{
-  "groups": [
-    {
-      "name": "egp-observability",
-      "rules": [
-        {
-          "alert": "EGPMetricsScrapeFailures",
-          "expr": "up{job=\"egp-api\"} == 0 or absent(egp_api_http_requests_total)",
-          "for": "5m",
-          "labels": {
-            "severity": "warning"
-          },
-          "annotations": {
-            "summary": "e-GP API metrics scrape is failing"
-          }
-        },
-        {
-          "alert": "EGPApiP99LatencyRegression",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(egp_api_http_request_duration_seconds_bucket[5m]))) > 2",
-          "for": "10m",
-          "labels": {
-            "severity": "warning"
-          },
-          "annotations": {
-            "summary": "e-GP API p99 latency is elevated"
-          }
-        },
-        {
-          "alert": "EGPWorkerJobErrors",
-          "expr": "sum(rate(egp_worker_jobs_total{outcome!=\"success\"}[5m])) > 0",
-          "for": "10m",
-          "labels": {
-            "severity": "warning"
-          },
-          "annotations": {
-            "summary": "e-GP worker jobs are failing"
-          }
-        },
-        {
-          "alert": "EGPWorkerSubprocessCountHigh",
-          "expr": "egp_worker_subprocess_count > 1",
-          "for": "5m",
-          "labels": {
-            "severity": "warning"
-          },
-          "annotations": {
-            "summary": "Discovery subprocess count exceeds PR-00 safe operating point"
-          }
-        },
-        {
-          "alert": "EGPEGP429Responses",
-          "expr": "sum(rate(egp_egp_request_total{outcome=\"429\"}[5m])) > 0",
-          "for": "5m",
-          "labels": {
-            "severity": "warning"
-          },
-          "annotations": {
-            "summary": "e-GP is returning 429 responses"
-          }
-        },
-        {
-          "alert": "EGPDocumentCaptureNonSuccessRate",
-          "expr": "sum(rate(egp_document_capture_attempts_total{outcome=\"non_success\"}[15m])) > 0",
-          "for": "15m",
-          "labels": {
-            "severity": "warning"
-          },
-          "annotations": {
-            "summary": "Document capture attempts are not succeeding"
-          }
-        },
-        {
-          "alert": "EGPDiscoveryEligibilityRateCollapsed",
-          "expr": "sum(rate(egp_discovery_rows_scanned_total[1h])) > 0 and (sum(rate(egp_discovery_eligible_rows_total[1h])) / clamp_min(sum(rate(egp_discovery_rows_scanned_total[1h])), 1)) < 0.01",
-          "for": "30m",
-          "labels": {
-            "severity": "critical"
-          },
-          "annotations": {
-            "summary": "Discovery scanned rows but almost none are eligible (possible results-table drift / status-vocabulary gap)"
-          }
-        },
-        {
-          "alert": "EGPDiscoveryZeroEligibleScans",
-          "expr": "sum(rate(egp_discovery_anomalies_total{reason=\"no_eligible_rows\"}[1h])) > 0",
-          "for": "15m",
-          "labels": {
-            "severity": "warning"
-          },
-          "annotations": {
-            "summary": "A keyword scan found rows but zero eligible projects (canary)"
-          }
-        },
-        {
-          "alert": "EGPDiscoveryHeaderSignatureDrift",
-          "expr": "sum(rate(egp_discovery_header_signature_drift_total[1h])) > 0",
-          "for": "5m",
-          "labels": {
-            "severity": "warning"
-          },
-          "annotations": {
-            "summary": "e-GP results-table header signature changed (early warning for the next column drift)"
-          }
-        }
-      ]
-    }
-  ]
-}
+# Canonical Prometheus alerting rules for the e-GP Intelligence Platform (PR-4B-L).
+# Mounted into Prometheus at /etc/prometheus/alerts.yml via docker-compose.monitoring.yml.
+#
+# Invariants:
+#   - Every API metric selector pins job="egp_api" (never job="egp-api").
+#   - Zero rules target unexported worker/process-local counters.
+#   - Per-executor and discovery rules gate on egp_executor_expected == 1 so
+#     disabled_in_pilot / embedded_local executors never page.
+#   - Zero PII, tenant IDs, job IDs, run IDs, tokens, or webhook URLs in labels/annotations.
+
+groups:
+  - name: egp-observability
+    rules:
+      - alert: EGPMetricsScrapeFailures
+        expr: up{job="egp_api"} == 0 or absent(up{job="egp_api"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "e-GP API /metrics scrape is failing"
+          description: "Prometheus cannot scrape job=egp_api for at least 2m. Verify api container health, Compose network, and scrape credential synchronization."
+
+      - alert: EGPExecutorDrainHealthMetricsMissing
+        expr: >-
+          absent(egp_executor_drain_health_unavailable{job="egp_api"})
+          or absent(egp_executor_expected{job="egp_api"})
+          or absent(egp_executor_drain_state{job="egp_api"})
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Core executor drain-health metric families are missing from job=egp_api"
+          description: "One or more core PR-4A-L scrape-time drain-health metric families are absent from job=egp_api for 3m. Confirm ExecutorDrainHealthCollector registration on /metrics."
+
+      - alert: EGPExecutorDrainHealthUnavailable
+        expr: egp_executor_drain_health_unavailable{job="egp_api"} == 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Scrape-time executor drain-health collector is unavailable"
+          description: "The read-only drain-health collector on {{ $labels.instance }} failed closed for 2m (check egp_executor_drain_health_scrape_error for closed-vocabulary reason)."
+
+      - alert: EGPExecutorDrainHealthScrapeSlow
+        expr: >-
+          egp_executor_drain_health_scrape_duration_seconds{job="egp_api"} > 1.2
+          and on(job, instance) (egp_executor_drain_health_unavailable{job="egp_api"} == 0)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Scrape-time executor drain-health collector is approaching its 1.5s deadline"
+          description: "Drain-health collection on {{ $labels.instance }} exceeded 1.2s for 5m while available. Inspect PostgreSQL query latency and index health."
+
+      - alert: EGPApiP99LatencyRegression
+        expr: >-
+          histogram_quantile(
+            0.99,
+            sum by (job, le) (
+              rate(egp_api_http_request_duration_seconds_bucket{job="egp_api", path!~"/metrics|/ready|/health|/live"}[5m])
+            )
+          ) > 2
+          and on(job) (
+            sum by (job) (
+              rate(egp_api_http_request_duration_seconds_count{job="egp_api", path!~"/metrics|/ready|/health|/live"}[5m])
+            ) > 0
+          )
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "e-GP API p99 request latency exceeds 2s"
+          description: "Non-probe HTTP p99 latency (interpolated across the (1.0s, 2.5s] bucket) on job=egp_api exceeded 2s for 10m."
+
+      - alert: EGPApiHigh5xxRate
+        expr: >-
+          (
+            sum by (job) (
+              rate(egp_api_http_requests_total{job="egp_api", status_class="5xx", path!~"/metrics|/ready|/health|/live"}[5m])
+            )
+            / clamp_min(
+              sum by (job) (
+                rate(egp_api_http_requests_total{job="egp_api", path!~"/metrics|/ready|/health|/live"}[5m])
+              ),
+              0.001
+            )
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "e-GP API 5xx error ratio exceeds 5%"
+          description: "Non-probe HTTP 5xx ratio on job=egp_api exceeded 5% over a 5m window for 5m."
+
+      - alert: EGPAlertmanagerDown
+        expr: up{job="alertmanager"} == 0 or absent(up{job="alertmanager"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Alertmanager target is down or missing"
+          description: "Prometheus cannot scrape job=alertmanager for 2m. Note: while Alertmanager is down, external webhook delivery is unavailable; inspect locally via SSH tunnel."
+
+  - name: egp-executor-drain-health
+    rules:
+      # Inhibited target rules (Wedged/DeadIdle/Stalled/DrainStateUnknown) are
+      # ordered before their inhibitors (DeadWithBacklog/TerminalizationImbalance)
+      # so simultaneous recovery queues target resolutions first while the
+      # inhibitor is still active in Alertmanager (preventing un-inhibited
+      # recovery flaps). On onset, DeadWithBacklog (1m) leads Wedged/DeadIdle/
+      # DrainStateUnknown (2m/3m/5m), while TerminalizationImbalance (2m) leads
+      # Stalled (5m) and shares a 2m hold with Wedged.
+      - alert: EGPExecutorWedged
+        expr: >-
+          egp_executor_drain_state{job="egp_api", state="wedged"} == 1
+          and on(job, instance, executor, topology_role) (egp_executor_expected{job="egp_api"} == 1)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Expected executor {{ $labels.executor }} is wedged"
+          description: "Executor {{ $labels.executor }} (role={{ $labels.topology_role }}) remained in drain state wedged for 2m."
+
+      - alert: EGPExecutorDeadIdle
+        expr: >-
+          egp_executor_drain_state{job="egp_api", state="dead_idle"} == 1
+          and on(job, instance, executor, topology_role) (egp_executor_expected{job="egp_api"} == 1)
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Expected executor {{ $labels.executor }} is dead while idle"
+          description: "Executor {{ $labels.executor }} (role={{ $labels.topology_role }}) has an unusable heartbeat with no due backlog (dead_idle) for 3m."
+
+      - alert: EGPExecutorStalled
+        expr: >-
+          egp_executor_drain_state{job="egp_api", state="stalled"} == 1
+          and on(job, instance, executor, topology_role) (egp_executor_expected{job="egp_api"} == 1)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Expected executor {{ $labels.executor }} is stalled"
+          description: "Executor {{ $labels.executor }} (role={{ $labels.topology_role }}) has a usable heartbeat but failed to clear aged due work, stale leases, or imbalance for 5m."
+
+      - alert: EGPExecutorDrainStateUnknown
+        expr: >-
+          egp_executor_drain_state{job="egp_api", state="unknown"} == 1
+          and on(job, instance, executor, topology_role) (egp_executor_expected{job="egp_api"} == 1)
+          and on(job, instance) (egp_executor_drain_health_unavailable{job="egp_api"} == 0)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Expected executor {{ $labels.executor }} drain state is unknown"
+          description: "Executor {{ $labels.executor }} (role={{ $labels.topology_role }}) reported drain state unknown for 5m while the collector DB was available (no heartbeat ever recorded)."
+
+      - alert: EGPExecutorDeadWithBacklog
+        expr: >-
+          (
+            egp_executor_heartbeat_usable{job="egp_api"} == 0
+            and on(job, instance, executor, topology_role) (
+              (
+                sum by (job, instance, executor, topology_role) (
+                  egp_executor_queue_backlog{job="egp_api", kind=~"due|leased"}
+                ) > 0
+              )
+              or (egp_executor_stale_leases{job="egp_api"} > 0)
+            )
+          )
+          and on(job, instance, executor, topology_role) (egp_executor_expected{job="egp_api"} == 1)
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Expected executor {{ $labels.executor }} is dead with active backlog"
+          description: "Executor {{ $labels.executor }} (role={{ $labels.topology_role }}) has an unusable heartbeat while due/leased backlog or stale leases remain for 1m."
+
+      - alert: EGPExecutorTerminalizationImbalance
+        expr: >-
+          egp_executor_terminalization_imbalance{job="egp_api"} > 0
+          and on(job, instance, executor, topology_role) (egp_executor_expected{job="egp_api"} == 1)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Expected executor {{ $labels.executor }} has durable terminalization imbalance"
+          description: "Executor {{ $labels.executor }} (role={{ $labels.topology_role }}) reported non-zero durable queue/run/inbox terminalization invariant violations for 2m."
+
+      - alert: EGPExecutorQueueCountTruncated
+        expr: >-
+          egp_executor_queue_count_truncated{job="egp_api"} == 1
+          and on(job, instance, executor, topology_role) (egp_executor_expected{job="egp_api"} == 1)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Bounded drain-health queue or run-history query truncated for {{ $labels.executor }}"
+          description: "Executor {{ $labels.executor }} (role={{ $labels.topology_role }}) hit the bounded scrape-time scan cap for 5m; observed backlog/imbalance counts are lower bounds."
+
+  - name: egp-discovery-native-tunnel
+    rules:
+      - alert: EGPDiscoveryNativeDatabaseUnreachable
+        expr: >-
+          egp_discovery_native_database_status{job="egp_api", executor="discovery_legacy", status="unreachable"} == 1
+          and on(job, instance, executor, topology_role) (egp_executor_expected{job="egp_api", executor="discovery_legacy"} == 1)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Expected discovery agent cannot reach the database"
+          description: "Expected discovery_legacy agent (role={{ $labels.topology_role }}) reported database_status=unreachable for 2m. Check the native SSH DB tunnel and PostgreSQL reachability."
+
+      - alert: EGPDiscoveryNativeBlockerActive
+        expr: >-
+          egp_discovery_native_blocker_active{job="egp_api", executor="discovery_legacy", blocker=~"correlation_mismatch|profile_warm_retry"} == 1
+          and on(job, instance, executor, topology_role) (egp_executor_expected{job="egp_api", executor="discovery_legacy"} == 1)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Expected discovery agent has persistent blocker {{ $labels.blocker }}"
+          description: "Expected discovery_legacy agent (role={{ $labels.topology_role }}) reported blocker={{ $labels.blocker }} continuously for 10m."
+
+      - alert: EGPDiscoveryNativeProfileStuckBusy
+        expr: >-
+          egp_discovery_native_blocker_active{job="egp_api", executor="discovery_legacy", blocker="profile_busy"} == 1
+          and on(job, instance) (sum by (job, instance) (egp_discovery_durable_active_runs{job="egp_api"}) == 0)
+          and on(job, instance, executor, topology_role) (egp_executor_expected{job="egp_api", executor="discovery_legacy"} == 1)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Discovery browser profile is stuck busy with zero active durable runs"
+          description: "Expected discovery_legacy agent (role={{ $labels.topology_role }}) reported blocker=profile_busy for 15m while zero correlated durable runs were queued or running."
+
+      - alert: EGPDiscoveryNativeCircuitOpen
+        expr: >-
+          egp_discovery_native_circuit_state{job="egp_api", executor="discovery_legacy", state="open"} == 1
+          and on(job, instance, executor, topology_role) (egp_executor_expected{job="egp_api", executor="discovery_legacy"} == 1)
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Discovery e-GP circuit breaker is open"
+          description: "Expected discovery_legacy agent (role={{ $labels.topology_role }}) reported circuit_state=open for 3m (default reset cooldown is 300s)."
+
+      - alert: EGPDiscoveryNativeProfileOperatorActionRequired
+        expr: >-
+          egp_discovery_native_profile_status{job="egp_api", executor="discovery_legacy", status="operator_action_required"} == 1
+          and on(job, instance, executor, topology_role) (egp_executor_expected{job="egp_api", executor="discovery_legacy"} == 1)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Discovery browser profile requires operator intervention"
+          description: "Expected discovery_legacy agent (role={{ $labels.topology_role }}) reported profile_status=operator_action_required for 2m (re-warm persistent profile / clear challenge)."
+
+      - alert: EGPDiscoveryUnexpectedExternalHeartbeat
+        expr: >-
+          egp_discovery_unexpected_external_heartbeat_active{job="egp_api"} == 1
+          and on(job, instance) (egp_executor_expected{job="egp_api", executor="discovery_legacy"} == 1)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Unexpected external discovery agent heartbeat detected"
+          description: "A fresh external discovery heartbeat was observed for a non-expected agent identity while discovery_legacy is expected. Check for stray crawler processes or EGP_CRAWLER_AGENT_ID mismatch."
+
+      - alert: EGPDiscoveryDurableRunProgressStalled
+        expr: >-
+          (
+            (
+              ((time() - max by (job, instance) (egp_discovery_durable_last_run_activity_timestamp_seconds{job="egp_api"})) > 1800)
+              and on(job, instance) (sum by (job, instance) (egp_discovery_durable_active_runs{job="egp_api"}) > 0)
+            )
+            or (
+              sum by (job, instance) (egp_discovery_durable_active_runs{job="egp_api"}) > 0
+              unless on(job, instance) egp_discovery_durable_last_run_activity_timestamp_seconds{job="egp_api"}
+            )
+          )
+          and on(job, instance) (egp_executor_expected{job="egp_api", executor="discovery_legacy"} == 1)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Fleet-wide durable discovery progress stalled while runs remain active"
+          description: "Correlated legacy discovery runs remain queued/running while fleet-wide latest durable activity is missing or older than 30m for 5m."
+
+      - alert: EGPDiscoveryDurableRunsFailing
+        expr: >-
+          (
+            (
+              (sum by (job, instance) (egp_discovery_durable_runs_recent{job="egp_api", outcome="failed"}) > 0)
+              and on(job, instance) (sum by (job, instance) (egp_discovery_durable_runs_recent{job="egp_api", outcome="succeeded"}) == 0)
+            )
+            or (
+              (sum by (job, instance) (egp_discovery_durable_runs_recent{job="egp_api", outcome="failed"}) >= 2)
+              and on(job, instance) (
+                (
+                  sum by (job, instance) (egp_discovery_durable_runs_recent{job="egp_api", outcome="failed"})
+                  / clamp_min(sum by (job, instance) (egp_discovery_durable_runs_recent{job="egp_api"}), 1)
+                ) >= 0.5
+              )
+            )
+          )
+          and on(job, instance) (egp_executor_expected{job="egp_api", executor="discovery_legacy"} == 1)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Recent correlated legacy discovery runs are failing"
+          description: "Correlated legacy discovery runs over the last hour have failures with zero successes, or at least 2 failures with >=50% failure rate, for 5m."

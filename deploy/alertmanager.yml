@@ -1,0 +1,79 @@
+# Alertmanager routing and inhibition configuration for the e-GP Intelligence Platform (PR-4B-L).
+# Mounted into Alertmanager at /etc/alertmanager/alertmanager.yml via docker-compose.monitoring.yml.
+#
+# Security contract:
+#   - Private webhook URL is read solely from Docker Compose secret url_file
+#     (/run/secrets/egp_alert_webhook_url <- EGP_ALERT_WEBHOOK_URL).
+#   - Zero plaintext webhook URLs or credentials appear in this file.
+#   - follow_redirects: false prevents accidental secret-path forwarding.
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: egp-ops-webhook
+  group_by:
+    - alertname
+    - executor
+    - severity
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: egp-ops-webhook
+    webhook_configs:
+      - url_file: /run/secrets/egp_alert_webhook_url
+        send_resolved: true
+        max_alerts: 20
+        timeout: 10s
+        http_config:
+          follow_redirects: false
+
+inhibit_rules:
+  # 1. API scrape outage suppresses downstream API/drain/discovery alerts on the same job.
+  - source_matchers:
+      - 'alertname="EGPMetricsScrapeFailures"'
+    target_matchers:
+      - 'alertname!="EGPMetricsScrapeFailures"'
+    equal:
+      - job
+
+  # 2. Collector DB outage suppresses per-executor and discovery alerts on the same instance.
+  - source_matchers:
+      - 'alertname="EGPExecutorDrainHealthUnavailable"'
+    target_matchers:
+      - 'alertname=~"EGPExecutor(DeadWithBacklog|Wedged|DeadIdle|Stalled|DrainStateUnknown|TerminalizationImbalance|QueueCountTruncated|DrainHealthScrapeSlow)|EGPDiscovery.*"'
+    equal:
+      - job
+      - instance
+
+  # 3. DeadWithBacklog supersedes redundant Wedged / DeadIdle / DrainStateUnknown for the same executor.
+  - source_matchers:
+      - 'alertname="EGPExecutorDeadWithBacklog"'
+    target_matchers:
+      - 'alertname=~"EGPExecutor(Wedged|DeadIdle|DrainStateUnknown)"'
+    equal:
+      - job
+      - instance
+      - executor
+
+  # 4. TerminalizationImbalance supersedes redundant Stalled / Wedged for the same executor.
+  - source_matchers:
+      - 'alertname="EGPExecutorTerminalizationImbalance"'
+    target_matchers:
+      - 'alertname=~"EGPExecutor(Stalled|Wedged)"'
+    equal:
+      - job
+      - instance
+      - executor
+
+  # 5. Native database unreachable supersedes redundant DeadIdle / Wedged for discovery_legacy.
+  - source_matchers:
+      - 'alertname="EGPDiscoveryNativeDatabaseUnreachable"'
+    target_matchers:
+      - 'alertname=~"EGPExecutor(DeadIdle|Wedged)"'
+    equal:
+      - job
+      - instance
+      - executor

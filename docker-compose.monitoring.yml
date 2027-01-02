@@ -1,14 +1,14 @@
-# Observability overlay (PR-E)
+# Observability overlay (PR-E / PR-4A-L / PR-4B-L)
 #
-# Bring up Prometheus + Grafana alongside the base stack:
+# Bring up Prometheus + Alertmanager + Grafana alongside the running base stack
+# without modifying or rebuilding promoted base-stack services:
 #   docker compose --env-file /etc/egp/egp.env \
 #       -f docker-compose.yml \
 #       -f docker-compose.monitoring.yml \
-#       up -d
+#       up -d --no-deps prometheus alertmanager grafana
 #
-# Both services bind to 127.0.0.1 only. Access Grafana via SSH tunnel:
-#   ssh -L 3001:127.0.0.1:3000 user@lightsail-host
-#   → open http://localhost:3001 in your browser
+# All services bind to 127.0.0.1 only. Access UIs via SSH tunnel:
+#   ssh -L 3001:127.0.0.1:3000 -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 user@lightsail-host
 #
 # Full operator runbook: docs/OBSERVABILITY.md
 # Secret rotation:       docs/SECRET_ROTATION.md §10
@@ -21,6 +21,7 @@ services:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/grafana/alerts.yml:/etc/prometheus/alerts.yml:ro
       - egp_prometheus_data:/prometheus
     secrets:
       - egp_metrics_token
@@ -28,6 +29,23 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=14d
+      - --web.external-url=http://127.0.0.1:9090
+
+  alertmanager:
+    image: prom/alertmanager:v0.31.1
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - ./deploy/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - egp_alertmanager_data:/alertmanager
+    secrets:
+      - egp_alert_webhook_url
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --cluster.listen-address=
+      - --web.external-url=http://127.0.0.1:9093
 
   grafana:
     image: grafana/grafana:11.4.0
@@ -39,6 +57,7 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${EGP_GRAFANA_ADMIN_PASSWORD:?set EGP_GRAFANA_ADMIN_PASSWORD in your environment}
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_UNIFIED_ALERTING_ENABLED: "false"
     volumes:
       - egp_grafana_data:/var/lib/grafana
       - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
@@ -47,9 +66,13 @@ services:
 volumes:
   egp_prometheus_data:
     name: egp_prometheus_data
+  egp_alertmanager_data:
+    name: egp_alertmanager_data
   egp_grafana_data:
     name: egp_grafana_data
 
 secrets:
   egp_metrics_token:
     environment: EGP_METRICS_SCRAPE_TOKEN
+  egp_alert_webhook_url:
+    environment: EGP_ALERT_WEBHOOK_URL

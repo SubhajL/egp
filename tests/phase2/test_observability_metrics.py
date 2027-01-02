@@ -4,15 +4,11 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from tests.support.app_factory import create_test_app as create_app
 from egp_worker import main as worker_main
-
-try:
-    import yaml
-except ModuleNotFoundError:  # pragma: no cover - CI can validate JSON-subset YAML.
-    yaml = None
 
 
 EXPECTED_METRIC_NAMES = {
@@ -124,7 +120,9 @@ def test_metrics_endpoint_requires_scrape_token_and_rejects_unauthenticated(
     client = _create_client(tmp_path / "configured", auth_required=True)
     assert client.get("/metrics").status_code == 401
     assert (
-        client.get("/metrics", headers={"Authorization": "Bearer wrong-token"}).status_code
+        client.get(
+            "/metrics", headers={"Authorization": "Bearer wrong-token"}
+        ).status_code
         == 403
     )
     assert client.options("/metrics").status_code == 405
@@ -365,28 +363,146 @@ def test_grafana_dashboard_json_validates(repo_root: Path) -> None:
 
 def test_grafana_alert_rules_yaml_validates(repo_root: Path) -> None:
     alerts_path = repo_root / "infrastructure" / "grafana" / "alerts.yml"
-    raw_alerts = alerts_path.read_text()
-    alerts = yaml.safe_load(raw_alerts) if yaml is not None else json.loads(raw_alerts)
-    serialized = json.dumps(alerts)
+    raw_alerts = alerts_path.read_text(encoding="utf-8")
+    alerts = yaml.safe_load(raw_alerts)
+    assert isinstance(alerts, dict) and isinstance(alerts.get("groups"), list)
 
-    assert alerts["groups"][0]["name"] == "egp-observability"
-    assert "EGPMetricsScrapeFailures" in serialized
-    for metric_name in (
-        "egp_api_http_requests_total",
+    group_names = [group["name"] for group in alerts["groups"]]
+    assert group_names == [
+        "egp-observability",
+        "egp-executor-drain-health",
+        "egp-discovery-native-tunnel",
+    ]
+
+    rules_by_name: dict[str, dict[str, object]] = {}
+    for group in alerts["groups"]:
+        for rule in group.get("rules", []):
+            name = rule["alert"]
+            assert name not in rules_by_name, f"duplicate alert rule name: {name}"
+            rules_by_name[name] = rule
+
+    expected_alerts = {
+        # Group 1: egp-observability
+        "EGPMetricsScrapeFailures",
+        "EGPExecutorDrainHealthMetricsMissing",
+        "EGPExecutorDrainHealthUnavailable",
+        "EGPExecutorDrainHealthScrapeSlow",
+        "EGPApiP99LatencyRegression",
+        "EGPApiHigh5xxRate",
+        "EGPAlertmanagerDown",
+        # Group 2: egp-executor-drain-health
+        "EGPExecutorDeadWithBacklog",
+        "EGPExecutorWedged",
+        "EGPExecutorDeadIdle",
+        "EGPExecutorStalled",
+        "EGPExecutorDrainStateUnknown",
+        "EGPExecutorTerminalizationImbalance",
+        "EGPExecutorQueueCountTruncated",
+        # Group 3: egp-discovery-native-tunnel
+        "EGPDiscoveryNativeDatabaseUnreachable",
+        "EGPDiscoveryNativeBlockerActive",
+        "EGPDiscoveryNativeProfileStuckBusy",
+        "EGPDiscoveryNativeCircuitOpen",
+        "EGPDiscoveryNativeProfileOperatorActionRequired",
+        "EGPDiscoveryUnexpectedExternalHeartbeat",
+        "EGPDiscoveryDurableRunProgressStalled",
+        "EGPDiscoveryDurableRunsFailing",
+    }
+    assert set(rules_by_name.keys()) == expected_alerts
+
+    forbidden_unexported_counters = (
         "egp_worker_jobs_total",
         "egp_worker_subprocess_count",
         "egp_egp_request_total",
         "egp_document_capture_attempts_total",
+        "egp_discovery_keyword_scans_total",
         "egp_discovery_rows_scanned_total",
         "egp_discovery_eligible_rows_total",
         "egp_discovery_anomalies_total",
         "egp_discovery_header_signature_drift_total",
+    )
+    forbidden_annotation_tokens = (
+        "tenant_id",
+        "job_id",
+        "run_id",
+        "webhook_url",
+        "metrics_token",
+        "password",
+        "authorization",
+    )
+
+    all_exprs: list[str] = []
+    for alert_name, rule in rules_by_name.items():
+        expr = str(rule.get("expr", ""))
+        assert expr.strip(), f"{alert_name} missing expr"
+        assert rule.get("for"), f"{alert_name} missing for duration"
+        labels = rule.get("labels") or {}
+        assert isinstance(labels, dict)
+        assert labels.get("severity") in {"critical", "warning"}, (
+            f"{alert_name} invalid severity: {labels.get('severity')!r}"
+        )
+        annotations = rule.get("annotations") or {}
+        assert isinstance(annotations, dict)
+        assert str(annotations.get("summary", "")).strip(), (
+            f"{alert_name} missing summary"
+        )
+        assert str(annotations.get("description", "")).strip(), (
+            f"{alert_name} missing description"
+        )
+        assert 'job="egp-api"' not in expr, (
+            f"{alert_name} uses broken job='egp-api' selector"
+        )
+        if alert_name == "EGPAlertmanagerDown":
+            assert 'job="alertmanager"' in expr
+        else:
+            assert 'job="egp_api"' in expr, f"{alert_name} must pin job='egp_api'"
+        for forbidden in forbidden_unexported_counters:
+            assert forbidden not in expr, (
+                f"{alert_name} must not alert on unexported worker/process counter {forbidden}"
+            )
+        metadata_blob = json.dumps(
+            {"labels": labels, "annotations": annotations}
+        ).lower()
+        for sensitive in forbidden_annotation_tokens:
+            assert sensitive not in metadata_blob, (
+                f"{alert_name} labels/annotations must not reference {sensitive!r}"
+            )
+        all_exprs.append(expr)
+
+    combined_exprs = "\n".join(all_exprs)
+    for required_metric in (
+        "egp_api_http_requests_total",
+        "egp_api_http_request_duration_seconds_bucket",
+        "egp_executor_drain_health_unavailable",
+        "egp_executor_drain_health_scrape_duration_seconds",
+        "egp_executor_expected",
+        "egp_executor_drain_state",
+        "egp_executor_heartbeat_usable",
+        "egp_executor_queue_backlog",
+        "egp_executor_stale_leases",
+        "egp_executor_terminalization_imbalance",
+        "egp_executor_queue_count_truncated",
+        "egp_discovery_native_database_status",
+        "egp_discovery_native_blocker_active",
+        "egp_discovery_native_circuit_state",
+        "egp_discovery_native_profile_status",
+        "egp_discovery_unexpected_external_heartbeat_active",
+        "egp_discovery_durable_active_runs",
+        "egp_discovery_durable_last_run_activity_timestamp_seconds",
+        "egp_discovery_durable_runs_recent",
     ):
-        assert metric_name in serialized
-    # WS2 discovery anomaly alert rules must be wired.
-    for alert_name in (
-        "EGPDiscoveryEligibilityRateCollapsed",
-        "EGPDiscoveryZeroEligibleScans",
-        "EGPDiscoveryHeaderSignatureDrift",
+        assert required_metric in combined_exprs, (
+            f"rebased alerts.yml must evaluate exported metric {required_metric}"
+        )
+
+    # All discovery-scoped rules must respect egp_executor_expected == 1.
+    for discovery_rule in (
+        "EGPDiscoveryUnexpectedExternalHeartbeat",
+        "EGPDiscoveryDurableRunProgressStalled",
+        "EGPDiscoveryDurableRunsFailing",
     ):
-        assert alert_name in serialized
+        expr = str(rules_by_name[discovery_rule]["expr"])
+        assert (
+            'egp_executor_expected{job="egp_api", executor="discovery_legacy"} == 1'
+            in expr
+        ), f"{discovery_rule} must gate on expected discovery_legacy executor"

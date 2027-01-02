@@ -553,32 +553,83 @@ safety) and exits 0.
 
 ## 12. Bring up the observability overlay (optional but recommended)
 
-After the base stack is healthy, add Prometheus + Grafana via the
-opt-in monitoring overlay. Both services bind to `127.0.0.1` only;
-operators access them via SSH tunnel.
+After the promoted base stack is healthy, add Prometheus + Alertmanager +
+Grafana via the opt-in monitoring overlay. All three services bind to
+`127.0.0.1` only (`9090`, `9093`, `3000`); operators access them via SSH
+tunnel.
 
 ```bash
-# Write EGP_GRAFANA_ADMIN_PASSWORD and EGP_METRICS_SCRAPE_TOKEN without stdout disclosure
+# 1. Write EGP_METRICS_SCRAPE_TOKEN and validate/write private EGP_ALERT_WEBHOOK_URL without echo/disclosure
 sudo install -m 0600 /dev/null /etc/egp/metrics-scrape.token
 openssl rand -hex 32 | sudo tee /etc/egp/metrics-scrape.token >/dev/null
-sudo sed -i '/^EGP_GRAFANA_ADMIN_PASSWORD=/d; /^EGP_METRICS_SCRAPE_TOKEN=/d' /etc/egp/egp.env
-{
-  printf 'EGP_GRAFANA_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 24)"
-  printf 'EGP_METRICS_SCRAPE_TOKEN=%s\n' "$(sudo cat /etc/egp/metrics-scrape.token)"
-} | sudo tee -a /etc/egp/egp.env >/dev/null
 
-# Bring up Prometheus + Grafana and recreate api so both consumers share the token
+sudo python3 -c '
+import getpass, os, sys
+from pathlib import Path
+from urllib.parse import urlparse
+
+def fail() -> None:
+    sys.exit("alert webhook URL preflight failed (input redacted)")
+
+url = getpass.getpass("Enter private HTTPS alert webhook URL (hidden): ")
+if not url or any(not (33 <= ord(c) <= 126) for c in url):
+    fail()
+if any(tok in url for tok in ("{{", "\x27", "$", "CHANGE_ME_")):
+    fail()
+try:
+    u = urlparse(url)
+    _ = u.port
+except ValueError:
+    fail()
+if u.scheme != "https" or not u.hostname or "@" in u.netloc:
+    fail()
+if u.hostname.rstrip(".").lower().endswith(".invalid"):
+    fail()
+tmp = Path("/etc/egp/.alert-webhook.url.tmp")
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(url + "\n")
+os.replace(tmp, Path("/etc/egp/alert-webhook.url"))
+print("alert webhook URL preflight + write OK")
+' && {
+  sudo sed -i '/^EGP_GRAFANA_ADMIN_PASSWORD=/d; /^EGP_METRICS_SCRAPE_TOKEN=/d; /^EGP_ALERT_WEBHOOK_URL=/d' /etc/egp/egp.env
+  {
+    printf 'EGP_GRAFANA_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 24)"
+    printf 'EGP_METRICS_SCRAPE_TOKEN=%s\n' "$(sudo cat /etc/egp/metrics-scrape.token)"
+    printf "EGP_ALERT_WEBHOOK_URL='%s'\n" "$(sudo cat /etc/egp/alert-webhook.url)"
+  } | sudo tee -a /etc/egp/egp.env >/dev/null
+}
+
+# 2. If EGP_METRICS_SCRAPE_TOKEN was newly added or rotated, recreate ONLY api (--no-deps)
+#    through the promoted release wrapper (include --with-pg-tunnel if running Track C):
+./scripts/release_compose.sh \
+  --release-manifest /path/to/release-manifest.json \
+  --promotion-receipt /path/to/promotion-receipt.json \
+  --promotion-authority /path/to/promotion-authority.json \
+  --env-file /etc/egp/egp.env \
+  up -d --no-deps --force-recreate api
+
+# 3. Start ONLY the monitoring services (--no-deps) so promoted base services are never rebuilt/mutated:
 docker compose --env-file /etc/egp/egp.env \
     -f docker-compose.yml \
     -f docker-compose.monitoring.yml \
-    up -d api prometheus grafana
+    up -d --no-deps prometheus alertmanager grafana
+
+# 4. Verify Prometheus and Alertmanager readiness (live external delivery is verified separately under OP-3)
+docker compose --env-file /etc/egp/egp.env -f docker-compose.yml -f docker-compose.monitoring.yml \
+    exec prometheus wget -qO- http://localhost:9090/-/ready
+docker compose --env-file /etc/egp/egp.env -f docker-compose.yml -f docker-compose.monitoring.yml \
+    exec alertmanager wget -qO- http://localhost:9093/-/ready
 ```
 
-Reach Grafana from your laptop: `ssh -L 3001:127.0.0.1:3000 user@host`,
-then open `http://localhost:3001` (login `admin` / your password).
+Reach Grafana, Prometheus, and Alertmanager from your laptop:
+`ssh -L 3001:127.0.0.1:3000 -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 user@host`,
+then open `http://localhost:3001` (Grafana), `http://localhost:9090`
+(Prometheus), or `http://localhost:9093` (Alertmanager).
 
-Full runbook: [`docs/OBSERVABILITY.md`](./OBSERVABILITY.md). Resource
-budget on a 4 GB Lightsail is ~500 MB extra. Drop retention to 7d if
+Full runbook: [`docs/OBSERVABILITY.md`](./OBSERVABILITY.md). Secret
+rotation: [`docs/SECRET_ROTATION.md`](./SECRET_ROTATION.md) §10. Resource
+budget on a 4 GB Lightsail is ~450–625 MB extra. Drop retention to 7d if
 needed; or use Grafana Cloud Free as an alternative (see runbook §4).
 
 ---

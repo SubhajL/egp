@@ -300,6 +300,107 @@ must go through the Grafana UI or `grafana cli admin reset-admin-password`.
 > The Grafana admin user has full read/write access to all dashboards
 > and data sources. Treat this password as a launch-critical secret.
 
+### 10.1 `EGP_METRICS_SCRAPE_TOKEN` — Prometheus `/metrics` Bearer token
+
+Mounted into `prometheus` as a Docker Compose `environment:`-backed secret
+(`/run/secrets/egp_metrics_token`) and read by `api` via environment
+variable. Because `docker compose restart` and `/-/reload` do **not**
+refresh Compose `environment:`-backed secrets, you **must** recreate both
+consumers cleanly:
+
+- **Generate**: `openssl rand -hex 32` written to mode-`0600`
+  `/etc/egp/metrics-scrape.token` without stdout disclosure:
+  ```bash
+  sudo install -m 0600 /dev/null /etc/egp/metrics-scrape.token
+  openssl rand -hex 32 | sudo tee /etc/egp/metrics-scrape.token >/dev/null
+  sudo sed -i '/^EGP_METRICS_SCRAPE_TOKEN=/d' /etc/egp/egp.env
+  printf 'EGP_METRICS_SCRAPE_TOKEN=%s\n' "$(sudo cat /etc/egp/metrics-scrape.token)" \
+    | sudo tee -a /etc/egp/egp.env >/dev/null
+  ```
+- **Roll (promoted-release safe)**:
+  1. Recreate **only** `api` (`--no-deps`) through `scripts/release_compose.sh`
+     so promoted digest-pinned image provenance stays intact and the
+     PostgreSQL tunnel overlay is not disturbed (include `--with-pg-tunnel`
+     when running Track C):
+     ```bash
+     ./scripts/release_compose.sh \
+       --release-manifest /path/to/release-manifest.json \
+       --promotion-receipt /path/to/promotion-receipt.json \
+       --promotion-authority /path/to/promotion-authority.json \
+       --env-file /etc/egp/egp.env \
+       up -d --no-deps --force-recreate api
+     ```
+  2. Recreate `prometheus` immediately so `/run/secrets/egp_metrics_token`
+     is re-mounted with the new token:
+     ```bash
+     docker compose --env-file /etc/egp/egp.env \
+       -f docker-compose.yml -f docker-compose.monitoring.yml \
+       up -d --no-deps --force-recreate prometheus
+     ```
+- **Verify**: confirm `egp_api` target reports `"health": "up"` in
+  Prometheus `/api/v1/targets` (SSH tunnel `127.0.0.1:9090`).
+- **Frequency**: quarterly, or immediately if leaked.
+
+### 10.2 `EGP_ALERT_WEBHOOK_URL` — Alertmanager private webhook URL
+
+Mounted exclusively into `alertmanager` as a Docker Compose
+`environment:`-backed secret (`/run/secrets/egp_alert_webhook_url`, read
+via `url_file:` in `deploy/alertmanager.yml`). Neither `docker compose restart`
+nor `/-/reload` refreshes the mounted secret file — `--force-recreate` is
+required.
+
+- **Roll**:
+  1. Provision the new private HTTPS webhook URL at your receiver, capture it
+     without terminal echo, validate it (HTTPS, non-empty, no `.invalid`,
+     `CHANGE_ME_`, userinfo, `{{`, `'`, `$`, or control characters), write
+     mode-`0600` `/etc/egp/alert-webhook.url`, and sync single-quoted
+     `EGP_ALERT_WEBHOOK_URL` into `/etc/egp/egp.env` ONLY on preflight pass:
+     ```bash
+     sudo python3 -c '
+     import getpass, os, sys
+     from pathlib import Path
+     from urllib.parse import urlparse
+
+     def fail() -> None:
+         sys.exit("alert webhook URL preflight failed (input redacted)")
+
+     url = getpass.getpass("Enter private HTTPS alert webhook URL (hidden): ")
+     if not url or any(not (33 <= ord(c) <= 126) for c in url):
+         fail()
+     if any(tok in url for tok in ("{{", "\x27", "$", "CHANGE_ME_")):
+         fail()
+     try:
+         u = urlparse(url)
+         _ = u.port
+     except ValueError:
+         fail()
+     if u.scheme != "https" or not u.hostname or "@" in u.netloc:
+         fail()
+     if u.hostname.rstrip(".").lower().endswith(".invalid"):
+         fail()
+     tmp = Path("/etc/egp/.alert-webhook.url.tmp")
+     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+     with os.fdopen(fd, "w", encoding="utf-8") as fh:
+         fh.write(url + "\n")
+     os.replace(tmp, Path("/etc/egp/alert-webhook.url"))
+     print("alert webhook URL preflight + write OK")
+     ' && {
+       sudo sed -i '/^EGP_ALERT_WEBHOOK_URL=/d' /etc/egp/egp.env
+       printf "EGP_ALERT_WEBHOOK_URL='%s'\n" "$(sudo cat /etc/egp/alert-webhook.url)" \
+         | sudo tee -a /etc/egp/egp.env >/dev/null
+     }
+     ```
+  2. Recreate `alertmanager` (leaving promoted base services untouched):
+     ```bash
+     docker compose --env-file /etc/egp/egp.env \
+       -f docker-compose.yml -f docker-compose.monitoring.yml \
+       up -d --no-deps --force-recreate alertmanager
+     ```
+- **Verify**: confirm `alertmanager` `/-/ready` returns HTTP 200 and
+  `alertmanager_notifications_failed_total` does not climb; perform an
+  authorized live receiver check (`OP-3`) when changing receiver endpoints.
+- **Frequency**: quarterly, or immediately if leaked.
+
 ---
 
 ## 11. Operator-level credentials (not in env)

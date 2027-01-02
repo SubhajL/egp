@@ -61,9 +61,10 @@ TEMPLATE_ONLY_VARS: frozenset[str] = frozenset(
         # rclone artifact-mirror script reads these via bash `: ${VAR:?}`
         "EGP_ARTIFACT_BACKUP_SRC_REMOTE",
         "EGP_ARTIFACT_BACKUP_DEST_REMOTE",
-        # monitoring overlay (PR-E) — referenced via ${VAR:?} in
-        # docker-compose.monitoring.yml; not read by any Python runtime
+        # monitoring overlay (PR-E / PR-4B-L) — referenced via ${VAR:?} or
+        # secrets.*.environment in docker-compose.monitoring.yml; not read by Python
         "EGP_GRAFANA_ADMIN_PASSWORD",
+        "EGP_ALERT_WEBHOOK_URL",
         # docker-compose-only vars (referenced via ${VAR:?} in docker-compose.yml)
         "EGP_API_DOMAIN",
         "EGP_APP_DOMAIN",
@@ -653,6 +654,60 @@ def test_env_template_covers_all_compose_required_vars() -> None:
         "classify trusted-entrypoint-derived values in COMPOSE_DERIVED_VARS so "
         "`docker compose --env-file ... config -q` does not fail at deploy time."
     )
+
+
+def test_env_template_covers_monitoring_overlay_vars_and_secrets() -> None:
+    """Every `${VAR}` interpolation and `secrets.*.environment` var in
+    `docker-compose.monitoring.yml` must exist in `deploy/.env.production.example`,
+    with safe placeholders and strict per-service secret isolation.
+    """
+    monitoring_path = REPO_ROOT / "docker-compose.monitoring.yml"
+    raw = monitoring_path.read_text(encoding="utf-8")
+    overlay = yaml.safe_load(raw)
+
+    interpolated = set(re.findall(r"\$\{([A-Z_][A-Z0-9_]*)", raw))
+    secret_env_vars = {
+        str(secret_cfg["environment"])
+        for secret_cfg in (overlay.get("secrets") or {}).values()
+        if isinstance(secret_cfg, dict) and secret_cfg.get("environment")
+    }
+    referenced = interpolated | secret_env_vars
+    template = _parse_env_template(TEMPLATE_PATH)
+    missing = referenced - set(template.keys())
+    assert missing == set(), (
+        "docker-compose.monitoring.yml references vars missing from "
+        f"deploy/.env.production.example: {sorted(missing)}"
+    )
+
+    assert "EGP_ALERT_WEBHOOK_URL" in template
+    webhook_entry = template["EGP_ALERT_WEBHOOK_URL"]
+    assert webhook_entry.section == "optional"
+    assert (
+        webhook_entry.placeholder.strip()
+        == "https://alerts.example.invalid/CHANGE_ME_ALERT_WEBHOOK"
+    )
+
+    services = overlay.get("services") or {}
+    for svc_name, svc_cfg in services.items():
+        svc_secrets = set(svc_cfg.get("secrets") or [])
+        if svc_name == "alertmanager":
+            assert svc_secrets == {"egp_alert_webhook_url"}
+        elif svc_name == "prometheus":
+            assert svc_secrets == {"egp_metrics_token"}
+        else:
+            assert svc_secrets == set(), (
+                f"{svc_name} should not mount monitoring secrets"
+            )
+
+        env_blob = yaml.safe_dump(svc_cfg.get("environment", {}))
+        cmd_blob = yaml.safe_dump(svc_cfg.get("command", []))
+        for secret_var in ("EGP_ALERT_WEBHOOK_URL", "EGP_METRICS_SCRAPE_TOKEN"):
+            assert secret_var not in env_blob, (
+                f"{svc_name} must not expose {secret_var} via service environment"
+            )
+            assert secret_var not in cmd_blob, (
+                f"{svc_name} must not expose {secret_var} via service command"
+            )
 
 
 def test_env_template_is_compose_env_compatible() -> None:

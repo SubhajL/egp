@@ -1,9 +1,9 @@
 {
   "title": "e-GP Observability Baseline",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
-  "tags": ["egp", "observability", "baseline"],
+  "tags": ["egp", "observability", "baseline", "drain-health"],
   "time": {
     "from": "now-6h",
     "to": "now"
@@ -33,7 +33,7 @@
     },
     {
       "id": 3,
-      "title": "Worker jobs",
+      "title": "Worker jobs (process-local; requires worker scrape)",
       "type": "timeseries",
       "targets": [
         {
@@ -44,7 +44,7 @@
     },
     {
       "id": 4,
-      "title": "Worker job duration",
+      "title": "Worker job duration (process-local; requires worker scrape)",
       "type": "timeseries",
       "targets": [
         {
@@ -55,7 +55,7 @@
     },
     {
       "id": 5,
-      "title": "Discovery dispatch duration",
+      "title": "Discovery dispatch duration (process-local)",
       "type": "timeseries",
       "targets": [
         {
@@ -66,7 +66,7 @@
     },
     {
       "id": 6,
-      "title": "Worker subprocess count",
+      "title": "Worker subprocess count (process-local)",
       "type": "stat",
       "targets": [
         {
@@ -77,7 +77,7 @@
     },
     {
       "id": 7,
-      "title": "e-GP request outcomes",
+      "title": "e-GP request outcomes (process-local)",
       "type": "timeseries",
       "targets": [
         {
@@ -88,7 +88,7 @@
     },
     {
       "id": 8,
-      "title": "Rate limiter wait p99",
+      "title": "Rate limiter wait p99 (process-local)",
       "type": "timeseries",
       "targets": [
         {
@@ -133,7 +133,7 @@
     },
     {
       "id": 11,
-      "title": "Document capture attempts",
+      "title": "Document capture attempts (process-local)",
       "type": "timeseries",
       "targets": [
         {
@@ -144,7 +144,7 @@
     },
     {
       "id": 12,
-      "title": "Discovery eligibility rate",
+      "title": "Discovery eligibility rate (WS2 API-side)",
       "type": "timeseries",
       "targets": [
         {
@@ -159,7 +159,7 @@
     },
     {
       "id": 13,
-      "title": "Discovery anomalies and header drift",
+      "title": "Discovery anomalies and header drift (WS2 API-side)",
       "type": "timeseries",
       "targets": [
         {
@@ -169,6 +169,132 @@
         {
           "expr": "sum(rate(egp_discovery_header_signature_drift_total[1h]))",
           "legendFormat": "header signature drift"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Executor drain states & expected topology (PR-4A-L)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "egp_executor_drain_state{job=\"egp_api\"}",
+          "legendFormat": "{{executor}} ({{topology_role}}) state={{state}}"
+        },
+        {
+          "expr": "egp_executor_expected{job=\"egp_api\"}",
+          "legendFormat": "{{executor}} expected ({{topology_profile}})"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "Drain-health collector availability & latency (PR-4A-L)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "egp_executor_drain_health_unavailable{job=\"egp_api\"}",
+          "legendFormat": "collector unavailable"
+        },
+        {
+          "expr": "egp_executor_drain_health_scrape_error{job=\"egp_api\"}",
+          "legendFormat": "scrape error={{reason}}"
+        },
+        {
+          "expr": "egp_executor_drain_health_scrape_duration_seconds{job=\"egp_api\"}",
+          "legendFormat": "scrape duration (s)"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "title": "Executor heartbeats (PR-4A-L)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "egp_executor_heartbeat_age_seconds{job=\"egp_api\"}",
+          "legendFormat": "{{executor}} heartbeat age (s)"
+        },
+        {
+          "expr": "egp_executor_heartbeat_usable{job=\"egp_api\"}",
+          "legendFormat": "{{executor}} heartbeat usable"
+        },
+        {
+          "expr": "egp_executor_heartbeat_stale{job=\"egp_api\"}",
+          "legendFormat": "{{executor}} heartbeat stale"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "title": "Executor durable queue backlog, leases & invariants (PR-4A-L)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "egp_executor_queue_backlog{job=\"egp_api\"}",
+          "legendFormat": "{{executor}} backlog={{kind}}"
+        },
+        {
+          "expr": "egp_executor_oldest_due_work_age_seconds{job=\"egp_api\"}",
+          "legendFormat": "{{executor}} oldest due age (s)"
+        },
+        {
+          "expr": "egp_executor_stale_leases{job=\"egp_api\"}",
+          "legendFormat": "{{executor}} stale leases"
+        },
+        {
+          "expr": "egp_executor_terminalization_imbalance{job=\"egp_api\"}",
+          "legendFormat": "{{executor}} imbalance"
+        },
+        {
+          "expr": "egp_executor_queue_count_truncated{job=\"egp_api\"}",
+          "legendFormat": "{{executor}} truncated"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "title": "Discovery native/tunnel diagnostics (PR-4A-L)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "egp_discovery_native_database_status{job=\"egp_api\"}",
+          "legendFormat": "native db={{status}}"
+        },
+        {
+          "expr": "egp_discovery_native_blocker_active{job=\"egp_api\"}",
+          "legendFormat": "native blocker={{blocker}}"
+        },
+        {
+          "expr": "egp_discovery_native_circuit_state{job=\"egp_api\"}",
+          "legendFormat": "native circuit={{state}}"
+        },
+        {
+          "expr": "egp_discovery_native_profile_status{job=\"egp_api\"}",
+          "legendFormat": "native profile={{status}}"
+        },
+        {
+          "expr": "egp_discovery_unexpected_external_heartbeat_active{job=\"egp_api\"}",
+          "legendFormat": "unexpected external heartbeat"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "title": "Correlated durable discovery runs & activity (PR-4A-L)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "egp_discovery_durable_active_runs{job=\"egp_api\"}",
+          "legendFormat": "active runs={{status}}"
+        },
+        {
+          "expr": "egp_discovery_durable_runs_recent{job=\"egp_api\"}",
+          "legendFormat": "recent 1h runs={{outcome}}"
+        },
+        {
+          "expr": "time() - egp_discovery_durable_last_run_activity_timestamp_seconds{job=\"egp_api\"}",
+          "legendFormat": "seconds since last durable activity"
         }
       ]
     }
