@@ -558,14 +558,20 @@ opt-in monitoring overlay. Both services bind to `127.0.0.1` only;
 operators access them via SSH tunnel.
 
 ```bash
-# Add EGP_GRAFANA_ADMIN_PASSWORD to /etc/egp/egp.env
-echo "EGP_GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 24)" | sudo tee -a /etc/egp/egp.env
+# Write EGP_GRAFANA_ADMIN_PASSWORD and EGP_METRICS_SCRAPE_TOKEN without stdout disclosure
+sudo install -m 0600 /dev/null /etc/egp/metrics-scrape.token
+openssl rand -hex 32 | sudo tee /etc/egp/metrics-scrape.token >/dev/null
+sudo sed -i '/^EGP_GRAFANA_ADMIN_PASSWORD=/d; /^EGP_METRICS_SCRAPE_TOKEN=/d' /etc/egp/egp.env
+{
+  printf 'EGP_GRAFANA_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 24)"
+  printf 'EGP_METRICS_SCRAPE_TOKEN=%s\n' "$(sudo cat /etc/egp/metrics-scrape.token)"
+} | sudo tee -a /etc/egp/egp.env >/dev/null
 
-# Bring up Prometheus + Grafana alongside the base stack
+# Bring up Prometheus + Grafana and recreate api so both consumers share the token
 docker compose --env-file /etc/egp/egp.env \
     -f docker-compose.yml \
     -f docker-compose.monitoring.yml \
-    up -d prometheus grafana
+    up -d api prometheus grafana
 ```
 
 Reach Grafana from your laptop: `ssh -L 3001:127.0.0.1:3000 user@host`,
@@ -598,6 +604,10 @@ gate checker before exposing the URL publicly:
 # Point at your running API; requires DATABASE_URL, authoritative runtime evidence,
 # worker-originated metrics (--worker-metrics-url or --worker-metrics-file),
 # explicit aggregate inflight cap, and a GC-C1 receipt.
+# Because Caddy blocks public /metrics with HTTP 403, keep --live-url / --ready-url
+# on the public API origin and pass a private Compose or SSH-tunneled --metrics-url
+# together with --metrics-token-file (or EGP_METRICS_SCRAPE_TOKEN; never --metrics-token
+# on argv).
 # For warmed persistent crawler profiles (supervised-legacy), pass --profile-mode persistent
 # and point EGP_BROWSER_PROFILE_ROOT / --profile-root at the persistent profile directory.
 API_URL=https://api.yourdomain.com \
@@ -607,6 +617,8 @@ EGP_DISCOVERY_WORKER_COUNT=1 \
   ./scripts/check_launch_gates.sh \
     --profile supervised-legacy \
     --profile-mode persistent \
+    --metrics-url http://127.0.0.1:8000/metrics \
+    --metrics-token-file /etc/egp/metrics-scrape.token \
     --expected-release-sha <40-hex-release-sha> \
     --release-manifest /var/lib/egp/release-manifest.json \
     --runtime-evidence /var/lib/egp/runtime-evidence.json \

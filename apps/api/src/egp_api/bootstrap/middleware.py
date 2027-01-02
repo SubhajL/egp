@@ -20,6 +20,7 @@ from egp_api.auth import (
     AuthContext,
     authenticate_request,
     authenticate_request_async,
+    validate_metrics_scrape_authorization,
 )
 from egp_api.config import (
     DEFAULT_LOCAL_WEB_ALLOW_ORIGIN_REGEX,
@@ -116,7 +117,6 @@ _PUBLIC_READONLY_PATHS = frozenset(
         "/health",
         "/live",
         "/ready",
-        "/metrics",
         "/openapi.json",
         "/docs",
         "/docs/oauth2-redirect",
@@ -542,6 +542,52 @@ def _register_auth_middleware(
 ) -> None:
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
+        raw_routing_path = _raw_routing_path(request)
+        normalized_path = _normalize_request_path(raw_routing_path)
+        collapsed_segments = [
+            segment
+            for segment in raw_routing_path.split("/")
+            if segment and segment != "."
+        ]
+        if collapsed_segments and collapsed_segments[0] == "metrics":
+            request.state.auth_context = None
+            if raw_routing_path != "/metrics" or _has_unsafe_path_syntax(
+                raw_routing_path
+            ):
+                return JSONResponse(
+                    status_code=404,
+                    content={"detail": "Not Found"},
+                    headers={"Cache-Control": "no-store"},
+                )
+            method = request.method.upper()
+            if method not in {"GET", "HEAD"}:
+                return JSONResponse(
+                    status_code=405,
+                    content={"detail": "Method Not Allowed"},
+                    headers={
+                        "Allow": "GET, HEAD",
+                        "Cache-Control": "no-store",
+                    },
+                )
+            metrics_auth_error = validate_metrics_scrape_authorization(request)
+            if metrics_auth_error is not None:
+                status_code, detail = metrics_auth_error
+                return JSONResponse(
+                    status_code=status_code,
+                    content={"detail": detail},
+                    headers={"Cache-Control": "no-store"},
+                )
+            response = await call_next(request)
+            response.headers["Cache-Control"] = "no-store"
+            for cors_header in (
+                "access-control-allow-origin",
+                "access-control-allow-credentials",
+                "access-control-expose-headers",
+            ):
+                if cors_header in response.headers:
+                    del response.headers[cors_header]
+            return response
+
         if request.method == "OPTIONS":
             request.state.auth_context = None
             headers = origin_policy.cors_headers_for_request(
@@ -560,8 +606,6 @@ def _register_auth_middleware(
                     headers["Access-Control-Allow-Headers"] = requested_headers
             return Response(status_code=200, headers=headers)
 
-        raw_routing_path = _raw_routing_path(request)
-        normalized_path = _normalize_request_path(raw_routing_path)
         method = request.method.upper()
         is_unsafe_method = method not in _SAFE_HTTP_METHODS
         session_token = request.cookies.get(app.state.session_cookie_name)

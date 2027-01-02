@@ -228,6 +228,7 @@ class LaunchGateConfig:
     probe_bearer_token: str | None
     python_bin: str
     repo_root: Path
+    metrics_scrape_token: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,6 +254,12 @@ def _scrubbed_child_env(*, path_override: str | None = None) -> dict[str, str]:
         if key.startswith("PG") or key == "DATABASE_URL":
             continue
         if key == "LAUNCH_GATE_PROBE_BEARER" or key.endswith("_PROBE_BEARER"):
+            continue
+        if (
+            key == "EGP_METRICS_SCRAPE_TOKEN"
+            or key.endswith("_METRICS_TOKEN")
+            or key.endswith("_SCRAPE_TOKEN")
+        ):
             continue
         cleaned[key] = val
     if path_override is not None:
@@ -696,6 +703,7 @@ def fetch_prometheus_metrics(
     *,
     url: str | None = None,
     file_path: Path | None = None,
+    bearer_token: str | None = None,
 ) -> tuple[ParsedExposition | None, str | None, list[str]]:
     header_shas: list[str] = []
     if file_path is not None:
@@ -703,8 +711,11 @@ def fetch_prometheus_metrics(
         if raw_text is None:
             return None, f"unable to read metrics file: {read_err}", []
     elif url is not None:
+        request_headers: dict[str, str] | None = None
+        if bearer_token is not None and bearer_token.strip():
+            request_headers = {"Authorization": f"Bearer {bearer_token.strip()}"}
         try:
-            status, headers, body = _http_request(url)
+            status, headers, body = _http_request(url, headers=request_headers)
         except (ConnectionError, ValueError) as exc:
             return None, f"metrics request failed: {exc}", []
         header_shas = _extract_header_release_shas(headers)
@@ -2322,7 +2333,10 @@ def run_launch_gates(config: LaunchGateConfig) -> LaunchGateSummary:
     results["migration_manifest"] = manifest_res
 
     api_metrics_parsed, api_metrics_err, api_metrics_header_shas = (
-        fetch_prometheus_metrics(url=config.metrics_url)
+        fetch_prometheus_metrics(
+            url=config.metrics_url,
+            bearer_token=config.metrics_scrape_token,
+        )
     )
     observed_header_shas.extend(api_metrics_header_shas)
     results.update(
@@ -2469,6 +2483,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--live-url", default=None)
     parser.add_argument("--ready-url", default=None)
     parser.add_argument("--metrics-url", default=None)
+    parser.add_argument("--metrics-token-file", type=Path, default=None)
     parser.add_argument("--migrations-dir", type=Path, default=DEFAULT_MIGRATIONS_DIR)
     parser.add_argument(
         "--profile-root",
@@ -2543,9 +2558,24 @@ def _resolve_bearer_token(args: argparse.Namespace) -> str | None:
     return env_token or None
 
 
+def _resolve_metrics_scrape_token(args: argparse.Namespace) -> str | None:
+    if args.metrics_token_file is not None:
+        raw, err = _read_bounded_text_file(args.metrics_token_file, max_bytes=64 * 1024)
+        return raw.strip() if err is None and raw is not None else None
+    env_token = os.environ.get("EGP_METRICS_SCRAPE_TOKEN", "").strip()
+    return env_token or None
+
+
 def _contains_forbidden_bearer_flag(raw_argv: Sequence[str]) -> bool:
     for arg in raw_argv:
         if arg == "--bearer" or arg.startswith("--bearer="):
+            return True
+    return False
+
+
+def _contains_forbidden_metrics_token_flag(raw_argv: Sequence[str]) -> bool:
+    for arg in raw_argv:
+        if arg == "--metrics-token" or arg.startswith("--metrics-token="):
             return True
     return False
 
@@ -2559,15 +2589,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if _contains_forbidden_metrics_token_flag(raw_argv):
+        print(
+            "error: --metrics-token on argv is forbidden (leaks via ps/history); "
+            "use --metrics-token-file or EGP_METRICS_SCRAPE_TOKEN",
+            file=sys.stderr,
+        )
+        return 2
 
     parser = _build_parser()
     args = parser.parse_args(raw_argv)
 
     bearer_token = _resolve_bearer_token(args) if args.probe_admission else None
+    metrics_scrape_token = _resolve_metrics_scrape_token(args)
     for secret_key in [
         k
         for k in list(os.environ)
-        if k == "LAUNCH_GATE_PROBE_BEARER" or k.endswith("_PROBE_BEARER")
+        if k == "LAUNCH_GATE_PROBE_BEARER"
+        or k.endswith("_PROBE_BEARER")
+        or k == "EGP_METRICS_SCRAPE_TOKEN"
+        or k.endswith("_METRICS_TOKEN")
+        or k.endswith("_SCRAPE_TOKEN")
     ]:
         os.environ.pop(secret_key, None)
 
@@ -2601,6 +2643,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         probe_admission=bool(args.probe_admission),
         probe_tenant_id=args.tenant_id,
         probe_bearer_token=bearer_token,
+        metrics_scrape_token=metrics_scrape_token,
         python_bin=sys.executable,
         repo_root=REPO_ROOT,
     )

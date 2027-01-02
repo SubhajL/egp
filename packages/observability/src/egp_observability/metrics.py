@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
@@ -16,7 +16,7 @@ from prometheus_client import (
 from prometheus_client import generate_latest
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 
     from fastapi import FastAPI, Request
 
@@ -286,6 +286,44 @@ def render_prometheus_metrics() -> tuple[bytes, str]:
     return generate_latest(get_metrics_registry()), CONTENT_TYPE
 
 
+class _AppCompositeCollector:
+    """App-local composite collector avoiding global registry cross-contamination."""
+
+    def __init__(
+        self,
+        *,
+        extra_collectors: "Sequence[Any]",
+        suppressed_process_metric_names: "Collection[str]",
+    ) -> None:
+        self._extra_collectors = tuple(extra_collectors)
+        self._suppressed = frozenset(suppressed_process_metric_names)
+
+    def describe(self) -> list[Any]:
+        return []
+
+    def collect(self) -> "Iterator[Any]":
+        for metric in get_metrics_registry().collect():
+            if metric.name in self._suppressed:
+                continue
+            yield metric
+        for collector in self._extra_collectors:
+            yield from collector.collect()
+
+
+def render_prometheus_metrics_for_collectors(
+    *,
+    extra_collectors: "Sequence[Any]" = (),
+    suppressed_process_metric_names: "Collection[str]" = (),
+) -> tuple[bytes, str]:
+    """Serialize process metrics filtered by suppression plus app-scoped collectors."""
+
+    composite = _AppCompositeCollector(
+        extra_collectors=extra_collectors,
+        suppressed_process_metric_names=suppressed_process_metric_names,
+    )
+    return generate_latest(composite), CONTENT_TYPE
+
+
 def observe_api_request(
     *,
     method: str,
@@ -424,14 +462,22 @@ def record_discovery_keyword_scan(scan: "Mapping[str, object]") -> None:
         record_discovery_anomaly(reason="header_signature_drift")
 
 
-def instrument_fastapi_app(app: "FastAPI") -> None:
+def instrument_fastapi_app(
+    app: "FastAPI",
+    *,
+    extra_collectors: "Sequence[Any]" = (),
+    suppressed_process_metric_names: "Collection[str]" = (),
+    auth_guard: "Callable[[Request], None] | None" = None,
+) -> None:
     """Register Prometheus middleware and the `/metrics` scrape endpoint."""
 
-    from fastapi import Response
+    from fastapi import Request, Response
 
     if getattr(app.state, "egp_metrics_instrumented", False):
         return
     initialize_metrics()
+    resolved_extra = tuple(extra_collectors)
+    resolved_suppressed = frozenset(suppressed_process_metric_names)
 
     @app.middleware("http")
     async def prometheus_http_metrics(request: Request, call_next):
@@ -449,10 +495,32 @@ def instrument_fastapi_app(app: "FastAPI") -> None:
                 duration_seconds=time.perf_counter() - started_at,
             )
 
-    @app.get("/metrics", include_in_schema=False)
-    def metrics() -> Response:
-        payload, content_type = render_prometheus_metrics()
-        return Response(content=payload, headers={"Content-Type": content_type})
+    def metrics(request):
+        if auth_guard is not None:
+            auth_guard(request)
+        if resolved_extra or resolved_suppressed:
+            payload, content_type = render_prometheus_metrics_for_collectors(
+                extra_collectors=resolved_extra,
+                suppressed_process_metric_names=resolved_suppressed,
+            )
+        else:
+            payload, content_type = render_prometheus_metrics()
+        body = b"" if request.method.upper() == "HEAD" else payload
+        return Response(
+            content=body,
+            headers={
+                "Content-Type": content_type,
+                "Cache-Control": "no-store",
+            },
+        )
+
+    metrics.__annotations__ = {"request": Request, "return": Response}
+    app.add_api_route(
+        "/metrics",
+        metrics,
+        methods=["GET", "HEAD"],
+        include_in_schema=False,
+    )
 
     app.state.egp_metrics_instrumented = True
 

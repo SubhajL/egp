@@ -380,6 +380,11 @@ def _seed_two_tenants_baseline(database_url: str) -> dict[str, str]:
             "(processor_id, status, backlog_depth, last_outcome, reported_at, updated_at) "
             "VALUES ('proc-1', 'running', 0, 'idle', NOW(), NOW())"
         )
+        cur.execute(
+            "INSERT INTO webhook_executor_heartbeats "
+            "(processor_id, status, backlog_depth, last_outcome, reported_at, updated_at) "
+            "VALUES ('webhook-1', 'running', 0, 'idle', NOW(), NOW())"
+        )
         conn.commit()
     return ids
 
@@ -398,7 +403,7 @@ def _snapshot_table_rows(
 def test_registry_covers_all_required_categories_and_exports_clean_inventory() -> None:
     payload = export_inventory_payload()
     assert payload["schema_version"] == 1
-    assert len(TENANT_TABLE_INVENTORY) == 47
+    assert len(TENANT_TABLE_INVENTORY) == 48
     assert len(PHYSICAL_FOREIGN_KEYS) == 91
     assert len(PARTIAL_UNIQUE_INDEXES) == 4
 
@@ -448,6 +453,7 @@ def test_catalog_matches_declarative_registry_bidirectionally(
     )
     assert drift.unregistered_tables == ()
     assert drift.missing_tables == ()
+    assert drift.unexpected_global_columns == ()
     assert drift.unregistered_fks == ()
     assert drift.missing_fks == ()
     assert drift.mismatched_fks == ()
@@ -476,6 +482,50 @@ def test_catalog_matches_declarative_registry_bidirectionally(
     assert report.status == "fail"
     assert report.unregistered_table_count == 1
     assert report.missing_fk_count == 1
+
+
+@pytest.mark.parametrize(
+    ("table_name", "extra_col"),
+    [
+        ("webhook_executor_heartbeats", "tenant_id"),
+        ("webhook_executor_heartbeats", "error_message"),
+        ("crawler_runtime_heartbeats", "error_message"),
+        ("crawler_agent_inbox_heartbeats", "url"),
+    ],
+)
+def test_catalog_drift_and_audit_reject_unexpected_columns_on_global_heartbeat_tables(
+    migrated_db_url: str,
+    table_name: str,
+    extra_col: str,
+) -> None:
+    with connect(migrated_db_url) as conn, conn.cursor() as cur:
+        cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {extra_col} TEXT")
+        conn.commit()
+        drift = check_catalog_drift(cur)
+    assert not drift.is_clean
+    assert f"{table_name}.{extra_col}" in drift.unexpected_global_columns
+
+    report = audit_tenant_integrity(database_url=migrated_db_url)
+    assert report.status == "fail"
+    assert (
+        f"{table_name}.{extra_col}"
+        in report.catalog_drift.unexpected_global_columns
+    )
+
+
+def test_catalog_drift_and_audit_reject_missing_timestamp_on_global_heartbeat_table(
+    migrated_db_url: str,
+) -> None:
+    with connect(migrated_db_url) as conn, conn.cursor() as cur:
+        cur.execute("ALTER TABLE crawler_runtime_heartbeats DROP COLUMN reported_at")
+        conn.commit()
+        drift = check_catalog_drift(cur)
+    assert not drift.is_clean
+    assert "crawler_runtime_heartbeats.reported_at" in drift.missing_columns
+
+    report = audit_tenant_integrity(database_url=migrated_db_url)
+    assert report.status == "fail"
+    assert "crawler_runtime_heartbeats.reported_at" in report.catalog_drift.missing_columns
 
 
 def test_classified_shared_enums_match_live_postgres_check_constraints(
@@ -819,7 +869,7 @@ def test_audit_cli_env_only_credential_safety_and_exit_codes(
         )
         assert completed.returncode == 0, completed.stderr
         payload = json.loads(completed.stdout)
-        assert len(payload["tables"]) == 47
+        assert len(payload["tables"]) == 48
         assert len(payload["physical_foreign_keys"]) == 91
 
     # Reject --database-url flag so credentials cannot leak via process argv

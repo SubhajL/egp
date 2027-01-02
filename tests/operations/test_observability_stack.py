@@ -165,6 +165,98 @@ def test_prometheus_config_scrapes_api() -> None:
 def test_prometheus_config_scrape_interval_is_15s() -> None:
     parsed = yaml.safe_load(PROMETHEUS_CONFIG.read_text(encoding="utf-8"))
     assert parsed.get("global", {}).get("scrape_interval") == "15s"
+    assert parsed.get("global", {}).get("scrape_timeout") == "10s"
+
+
+def test_prometheus_config_authenticates_with_mounted_metrics_secret() -> None:
+    parsed = yaml.safe_load(PROMETHEUS_CONFIG.read_text(encoding="utf-8"))
+    api_jobs = [
+        job for job in parsed["scrape_configs"] if job.get("job_name") == "egp_api"
+    ]
+    assert len(api_jobs) == 1
+    auth = api_jobs[0].get("authorization") or {}
+    assert auth.get("type") == "Bearer"
+    assert auth.get("credentials_file") == "/run/secrets/egp_metrics_token"
+
+    overlay = _load_compose(COMPOSE_MONITORING)
+    prom_secrets = overlay["services"]["prometheus"].get("secrets", [])
+    assert "egp_metrics_token" in prom_secrets
+    top_secrets = overlay.get("secrets", {})
+    assert top_secrets.get("egp_metrics_token") == {
+        "environment": "EGP_METRICS_SCRAPE_TOKEN"
+    }
+
+
+def test_caddyfile_blocks_public_metrics_before_reverse_proxy() -> None:
+    caddyfile = REPO_ROOT / "deploy" / "caddy" / "Caddyfile"
+    text = caddyfile.read_text(encoding="utf-8")
+    deny_matcher = "@blocked_metrics path /metrics /metrics/*"
+    deny_rule = "respond @blocked_metrics 403"
+    proxy_rule = "reverse_proxy api:8000"
+    assert deny_matcher in text
+    assert deny_rule in text
+    assert text.index(deny_matcher) < text.index(deny_rule) < text.index(proxy_rule)
+
+
+def test_caddy_and_promtool_validate_configs_when_docker_daemon_available(
+    tmp_path: Path,
+) -> None:
+    if shutil.which("docker") is None:
+        pytest.skip("docker CLI not available")
+    info = subprocess.run(["docker", "info"], capture_output=True, text=True)
+    if info.returncode != 0:
+        pytest.skip("docker daemon not running")
+
+    caddy_check = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-e",
+            "EGP_API_DOMAIN=api.example.com",
+            "-e",
+            "EGP_APP_DOMAIN=app.example.com",
+            "-v",
+            f"{REPO_ROOT / 'deploy/caddy/Caddyfile'}:/etc/caddy/Caddyfile:ro",
+            "caddy:2-alpine",
+            "caddy",
+            "validate",
+            "--config",
+            "/etc/caddy/Caddyfile",
+            "--adapter",
+            "caddyfile",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert caddy_check.returncode == 0, (
+        f"caddy validate failed:\nstdout={caddy_check.stdout}\nstderr={caddy_check.stderr}"
+    )
+
+    dummy_secret = tmp_path / "egp_metrics_token"
+    dummy_secret.write_text("dummy-validation-token\n", encoding="utf-8")
+    prom_check = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--entrypoint",
+            "promtool",
+            "-v",
+            f"{PROMETHEUS_CONFIG}:/etc/prometheus/prometheus.yml:ro",
+            "-v",
+            f"{dummy_secret}:/run/secrets/egp_metrics_token:ro",
+            "prom/prometheus:v3.11.3",
+            "check",
+            "config",
+            "/etc/prometheus/prometheus.yml",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert prom_check.returncode == 0, (
+        f"promtool check config failed:\nstdout={prom_check.stdout}\nstderr={prom_check.stderr}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -282,3 +374,13 @@ def test_observability_doc_covers_ssh_tunnel_and_grafana_cloud() -> None:
     assert "127.0.0.1:3000" in text or "127.0.0.1:3001" in text, (
         "doc must show the loopback Grafana port for tunneling"
     )
+    assert "up -d api prometheus grafana" in text
+    for doc_path in (
+        OBSERVABILITY_DOC,
+        REPO_ROOT / "docs" / "LIGHTSAIL_LOW_COST_LAUNCH.md",
+    ):
+        for line in doc_path.read_text(encoding="utf-8").splitlines():
+            if "sudo tee -a /etc/egp/egp.env" in line or "sudo tee /etc/egp/metrics-scrape.token" in line:
+                assert ">/dev/null" in line, (
+                    f"{doc_path.name} secret-writing tee must suppress stdout: {line}"
+                )

@@ -97,10 +97,60 @@ The response also carries the agent-backed discovery queue depth
 Everything on this surface is counts only — no tenant ids, project names or
 envelope payloads.
 
-**Not yet a Prometheus metric.** A route-driven gauge would be stale between
-operator visits, so the correct shape is a scrape-time collector; that is deferred
-rather than faked. Until then this is a pull-based operator check, not an alert
-source.
+### Scrape-time executor drain health (PR-4A-L / #154)
+
+`/metrics` runs a bounded, strictly read-only (`REPEATABLE READ READ ONLY` on
+PostgreSQL 15; `?mode=ro` + `PRAGMA query_only = ON` on SQLite) scrape-time
+collector under an end-to-end monotonic deadline
+(`EGP_METRICS_COLLECTOR_TIMEOUT_SECONDS`, default `1.5s`) and concurrency cap
+(`BoundedSemaphore(2)`). It observes durable heartbeat and queue state directly
+at every scrape with zero route-visit staleness across all three legacy
+executors (`discovery_legacy`, `crawler_agent_inbox`, `webhook_delivery`):
+
+- **Drain states (`egp_executor_drain_state{executor,topology_role,state}`):**
+  one-hot across `{healthy_idle, draining, stalled, dead_idle, wedged, unknown}`
+  with explicit `egp_executor_expected{executor,topology_role,topology_profile}`
+  configured via `EGP_EXPECTED_EXECUTOR_TOPOLOGY` (`supervised_legacy`,
+  `supervised_legacy_pilot`, `container_local`, `embedded_local`).
+- **Identity-bound native/tunnel discovery:** `discovery_legacy` binds its
+  heartbeat lookup to `EGP_CRAWLER_AGENT_ID` (`primary-mac-crawler` for Track
+  B+C `native_tunnel`; `inbox-discovery-executor` for `container_local`), so a
+  stray container heartbeat cannot mask a dead Mac or broken SSH tunnel
+  (`egp_discovery_unexpected_external_heartbeat_active=1`).
+- **Track C durable progress vs process-local counters:** one-shot browser
+  workers do not expose a permanent HTTP `/metrics` listener. Track C durable
+  progress (`egp_discovery_durable_active_runs`,
+  `egp_discovery_durable_last_run_finished_timestamp_seconds`,
+  `egp_discovery_durable_last_run_activity_timestamp_seconds`,
+  `egp_discovery_durable_runs_recent`) and the compatibility gauges
+  `egp_discovery_queue_depth` / `egp_discovery_inflight_runs` are projected from
+  durable PostgreSQL state (strictly correlated to legacy non-fault-injection
+  jobs), while WS2 scan counters (`egp_discovery_keyword_scans_total`, etc.)
+  remain process-local API counters incremented once per completed run.
+- **Fail-closed DB outage reporting:** on any DB, timeout, schema, or
+  concurrency failure, `/metrics` returns HTTP 200 with
+  `egp_executor_drain_health_unavailable 1`, closed-vocabulary
+  `egp_executor_drain_health_scrape_error{reason}`, `egp_executor_expected`, and
+  `egp_executor_drain_state{...,state="unknown"} 1`, while omitting all
+  DB-derived numeric gauges (including `egp_discovery_queue_depth` and
+  `egp_discovery_inflight_runs`) so an outage never leaks fake healthy zeros.
+- **Monitoring-only `/metrics` access control:** `deploy/caddy/Caddyfile` blocks
+  public `/metrics` and `/metrics/*` with HTTP `403`, and the API requires a
+  dedicated Bearer token (`EGP_METRICS_SCRAPE_TOKEN`) with
+  `Cache-Control: no-store` and zero CORS headers. Prometheus reads the token
+  via Docker Compose secret `/run/secrets/egp_metrics_token`
+  (`scrape_timeout: 10s` < `scrape_interval: 15s`).
+
+**Rollout & compatible backout (migration 044):** Set `EGP_METRICS_SCRAPE_TOKEN`
+(`openssl rand -hex 32`) in `/etc/egp/egp.env` (without echoing it to terminal
+logs). Leave `EGP_EXPECTED_EXECUTOR_TOPOLOGY` unset in `docker-compose.yml` (or
+explicitly set `supervised_legacy_pilot` when `EGP_PILOT_EXPOSURE_MODE != off`),
+run `migrate` (applying `044_webhook_executor_heartbeats.sql`), and roll `api`,
+`webhook-executor`, `caddy`, and `prometheus` together so both `api` and
+`prometheus` share the same token. Because `/ready` enforces exact migration
+manifest parity, any post-044 application backout must deploy a compatible
+backout release retaining `044_webhook_executor_heartbeats.sql` and
+`manifest.sha256` rather than downgrading to a pre-044 image.
 
 ### What's NOT in PR-E
 
@@ -120,13 +170,33 @@ source.
 
 ### 2.1 One-time setup
 
-Add `EGP_GRAFANA_ADMIN_PASSWORD` to `/etc/egp/egp.env` (the env file
-created in [Lightsail §5](./LIGHTSAIL_LOW_COST_LAUNCH.md)):
+Set `EGP_GRAFANA_ADMIN_PASSWORD` and `EGP_METRICS_SCRAPE_TOKEN` in
+`/etc/egp/egp.env` (mode `0600`, updating existing keys in place to avoid
+duplicate lines and never printing secrets to stdout; see
+[Lightsail §5](./LIGHTSAIL_LOW_COST_LAUNCH.md)):
 
 ```bash
-echo "EGP_GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 24)" | \
-    sudo tee -a /etc/egp/egp.env
+# Write or sync the dedicated /metrics token (never echoed to stdout)
+sudo install -m 0600 /dev/null /etc/egp/metrics-scrape.token
+openssl rand -hex 32 | sudo tee /etc/egp/metrics-scrape.token >/dev/null
+sudo sed -i '/^EGP_GRAFANA_ADMIN_PASSWORD=/d; /^EGP_METRICS_SCRAPE_TOKEN=/d' /etc/egp/egp.env
+{
+  printf 'EGP_GRAFANA_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 24)"
+  printf 'EGP_METRICS_SCRAPE_TOKEN=%s\n' "$(sudo cat /etc/egp/metrics-scrape.token)"
+} | sudo tee -a /etc/egp/egp.env >/dev/null
 ```
+
+Whenever `EGP_METRICS_SCRAPE_TOKEN` is created or rotated, recreate **both**
+consumers (`api` and `prometheus`) together so they never desynchronize.
+
+Prometheus mounts `EGP_METRICS_SCRAPE_TOKEN` inside its container at
+`/run/secrets/egp_metrics_token` via `docker-compose.monitoring.yml` and
+authenticates to `http://api:8000/metrics` over the private Compose network.
+Public `/metrics` requests through Caddy are denied with HTTP `403`; on the
+host, run `scripts/check_launch_gates.sh` against a private Compose/tunnel
+`--metrics-url` using the host-side mode-`0600` `--metrics-token-file`
+(`/etc/egp/metrics-scrape.token`) or `EGP_METRICS_SCRAPE_TOKEN` (never
+`--metrics-token` on argv).
 
 (You can also use a passphrase; just make sure it's stored in a
 secret manager you control. Rotation procedure:
@@ -138,7 +208,7 @@ secret manager you control. Rotation procedure:
 docker compose --env-file /etc/egp/egp.env \
     -f docker-compose.yml \
     -f docker-compose.monitoring.yml \
-    up -d prometheus grafana
+    up -d api prometheus grafana
 ```
 
 The base stack (api, worker, postgres, caddy) stays running; the

@@ -513,3 +513,29 @@ class AgentInboxDrainStatus(StrEnum):
     IDLE = "idle"
     WEDGED = "wedged"
     UNKNOWN = "unknown"
+
+
+class WebhookExecutorStatus(StrEnum):
+    """Liveness reported by the standalone webhook delivery executor.
+
+    Kept in sync with ``webhook_executor_heartbeats.status`` (migration 044).
+    """
+
+    RUNNING = "running"
+    STOPPING = "stopping"
+    ERROR = "error"
+
+
+class WebhookExecutorDrainOutcome(StrEnum):
+    """Bounded outcome vocabulary for one webhook delivery iteration.
+
+    Kept in sync with ``webhook_executor_heartbeats.last_outcome`` (migration 044).
+    Deliberately excludes free-form exception strings so global operational state
+    cannot leak tenant or URL data.
+    """
+
+    IDLE = "idle"
+    DELIVERED = "delivered"
+    RETRIED = "retried"
+    FAILED = "failed"
+    ERROR = "error"

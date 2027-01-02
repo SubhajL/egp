@@ -61,6 +61,10 @@ while [[ $# -gt 0 ]]; do
             echo "error: --bearer on argv is forbidden (leaks via ps/history); use --bearer-file, EGP_PROBE_BEARER, or --bearer-stdin" >&2
             exit 2
             ;;
+        --metrics-token|--metrics-token=*)
+            echo "error: --metrics-token on argv is forbidden (leaks via ps/history); use --metrics-token-file or EGP_METRICS_SCRAPE_TOKEN" >&2
+            exit 2
+            ;;
         --api-url)
             if [[ $# -lt 2 ]]; then
                 echo "error: --api-url requires a value" >&2
@@ -147,6 +151,10 @@ while [[ $# -gt 0 ]]; do
             for rem in "$@"; do
                 if [[ "$rem" == "--bearer" || "$rem" == --bearer=* ]]; then
                     echo "error: --bearer on argv is forbidden (leaks via ps/history); use --bearer-file, EGP_PROBE_BEARER, or --bearer-stdin" >&2
+                    exit 2
+                fi
+                if [[ "$rem" == "--metrics-token" || "$rem" == --metrics-token=* ]]; then
+                    echo "error: --metrics-token on argv is forbidden (leaks via ps/history); use --metrics-token-file or EGP_METRICS_SCRAPE_TOKEN" >&2
                     exit 2
                 fi
                 FORWARD_ARGS+=("$rem")

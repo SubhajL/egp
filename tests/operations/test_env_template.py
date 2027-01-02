@@ -165,6 +165,7 @@ LAUNCH_CRITICAL_SECRETS: frozenset[str] = frozenset(
         "EGP_JWT_SECRET",
         "EGP_PAYMENT_CALLBACK_SECRET",
         "EGP_INTERNAL_WORKER_TOKEN",
+        "EGP_METRICS_SCRAPE_TOKEN",
     }
 )
 
@@ -538,6 +539,41 @@ def test_required_section_includes_launch_critical_secrets() -> None:
             f"{var} should be in the Required section, "
             f"found in {template[var].section!r}"
         )
+
+
+def test_metrics_scrape_token_relayed_to_api_only_and_fail_closed_in_localdev() -> None:
+    compose = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    api_env = compose["services"]["api"]["environment"]
+    assert api_env["EGP_METRICS_SCRAPE_TOKEN"] == (
+        "${EGP_METRICS_SCRAPE_TOKEN:?set EGP_METRICS_SCRAPE_TOKEN in your environment}"
+    )
+    assert api_env["EGP_EXPECTED_EXECUTOR_TOPOLOGY"] == (
+        "${EGP_EXPECTED_EXECUTOR_TOPOLOGY:-}"
+    )
+    assert api_env["EGP_CRAWLER_AGENT_ID"] == "${EGP_CRAWLER_AGENT_ID:-}"
+    for other_service in (
+        "webhook-executor",
+        "crawler-agent-inbox-executor",
+        "discovery-executor",
+        "web",
+        "caddy",
+    ):
+        other_env = compose["services"][other_service].get("environment", {})
+        assert "EGP_METRICS_SCRAPE_TOKEN" not in other_env, (
+            f"EGP_METRICS_SCRAPE_TOKEN must NOT be relayed to {other_service}"
+        )
+
+    local_compose = yaml.safe_load(LOCALDEV_COMPOSE_PATH.read_text(encoding="utf-8"))
+    local_api_env = local_compose["services"]["api"]["environment"]
+    assert local_api_env["EGP_METRICS_SCRAPE_TOKEN"] == (
+        "${EGP_METRICS_SCRAPE_TOKEN:-}"
+    )
+    assert local_api_env["EGP_EXPECTED_EXECUTOR_TOPOLOGY"] == (
+        "${EGP_EXPECTED_EXECUTOR_TOPOLOGY:-container_local}"
+    )
+    assert local_api_env["EGP_CRAWLER_AGENT_ID"] == (
+        "${EGP_CRAWLER_AGENT_ID:-inbox-discovery-executor}"
+    )
 
 
 def test_pr_a_backup_vars_appear_in_template() -> None:

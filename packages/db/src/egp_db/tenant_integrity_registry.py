@@ -101,6 +101,7 @@ class TableInventoryEntry:
     old_writer_compatibility: str
     producers: tuple[str, ...]
     composite_unique_key_plan: str
+    exact_allowed_columns: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1226,7 +1227,7 @@ TENANT_TABLE_INVENTORY: tuple[TableInventoryEntry, ...] = (
         producers=("egp_db.repositories.run_repo",),
         composite_unique_key_plan="Requires additive tenant_id + UNIQUE(tenant_id, id) expansion in PR-2F.",
     ),
-    # --- 9. global_operational (3) ---
+    # --- 9. global_operational (4) ---
     TableInventoryEntry(
         table_name="crawler_runtime_heartbeats",
         category="global_operational",
@@ -1242,6 +1243,9 @@ TENANT_TABLE_INVENTORY: tuple[TableInventoryEntry, ...] = (
             _col("blocker_code", True),
             _col("profile_status"),
             _col("circuit_state"),
+            _col("circuit_reset_at", True),
+            _col("reported_at"),
+            _col("updated_at"),
         ),
         nullable_pre_tenant_semantics="Intentionally global operational state (migration 033); MUST NOT carry tenant data.",
         actor_identifiers=(),
@@ -1249,6 +1253,18 @@ TENANT_TABLE_INVENTORY: tuple[TableInventoryEntry, ...] = (
         old_writer_compatibility="Must stay global non-tenant table.",
         producers=("egp_db.repositories.crawler_runtime_repo",),
         composite_unique_key_plan="Not applicable (global operational).",
+        exact_allowed_columns=(
+            "agent_id",
+            "runtime_mode",
+            "watcher_status",
+            "database_status",
+            "blocker_code",
+            "profile_status",
+            "circuit_state",
+            "circuit_reset_at",
+            "reported_at",
+            "updated_at",
+        ),
     ),
     TableInventoryEntry(
         table_name="crawler_agent_inbox_heartbeats",
@@ -1262,6 +1278,8 @@ TENANT_TABLE_INVENTORY: tuple[TableInventoryEntry, ...] = (
             _col("status"),
             _col("backlog_depth"),
             _col("last_outcome"),
+            _col("reported_at"),
+            _col("updated_at"),
         ),
         nullable_pre_tenant_semantics="Intentionally global operational state (migration 035); MUST NOT carry tenant data.",
         actor_identifiers=(),
@@ -1269,6 +1287,48 @@ TENANT_TABLE_INVENTORY: tuple[TableInventoryEntry, ...] = (
         old_writer_compatibility="Must stay global non-tenant table.",
         producers=("egp_db.repositories.crawler_agent_repo",),
         composite_unique_key_plan="Not applicable (global operational).",
+        exact_allowed_columns=(
+            "processor_id",
+            "status",
+            "backlog_depth",
+            "last_outcome",
+            "reported_at",
+            "updated_at",
+        ),
+    ),
+    TableInventoryEntry(
+        table_name="webhook_executor_heartbeats",
+        category="global_operational",
+        tenant_scope_model="global_operational",
+        tenant_column=None,
+        tenant_column_nullable=None,
+        primary_key=("processor_id",),
+        required_columns=(
+            _col("processor_id"),
+            _col("status"),
+            _col("backlog_depth", True),
+            _col("last_outcome"),
+            _col("last_success_at", True),
+            _col("last_error_at", True),
+            _col("reported_at"),
+            _col("updated_at"),
+        ),
+        nullable_pre_tenant_semantics="Intentionally global operational state (migration 044); MUST NOT carry tenant data.",
+        actor_identifiers=(),
+        delete_semantics="Global operational rows; no tenant cascade.",
+        old_writer_compatibility="Must stay global non-tenant table.",
+        producers=("egp_db.repositories.webhook_heartbeat_repo",),
+        composite_unique_key_plan="Not applicable (global operational).",
+        exact_allowed_columns=(
+            "processor_id",
+            "status",
+            "backlog_depth",
+            "last_outcome",
+            "last_success_at",
+            "last_error_at",
+            "reported_at",
+            "updated_at",
+        ),
     ),
     TableInventoryEntry(
         table_name="schema_migrations",
@@ -4043,6 +4103,28 @@ ENUM_VOCABULARY_INVENTORY: tuple[EnumVocabularyEntry, ...] = (
         enum_name="UserRole",
         classification="exact_sql_check",
         sql_bindings=(_chk("users", "users_role_check", "role"),),
+    ),
+    EnumVocabularyEntry(
+        enum_name="WebhookExecutorDrainOutcome",
+        classification="exact_sql_check",
+        sql_bindings=(
+            _chk(
+                "webhook_executor_heartbeats",
+                "webhook_executor_heartbeats_last_outcome_check",
+                "last_outcome",
+            ),
+        ),
+    ),
+    EnumVocabularyEntry(
+        enum_name="WebhookExecutorStatus",
+        classification="exact_sql_check",
+        sql_bindings=(
+            _chk(
+                "webhook_executor_heartbeats",
+                "webhook_executor_heartbeats_status_check",
+                "status",
+            ),
+        ),
     ),
 )
 

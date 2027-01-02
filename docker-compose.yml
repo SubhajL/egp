@@ -101,6 +101,7 @@ services:
       EGP_WEB_ALLOW_ORIGIN_REGEX: ${EGP_WEB_ALLOW_ORIGIN_REGEX:-}
       EGP_WEB_BASE_URL: ${EGP_WEB_BASE_URL:?set EGP_WEB_BASE_URL in your environment}
       EGP_INTERNAL_WORKER_TOKEN: ${EGP_INTERNAL_WORKER_TOKEN:?set EGP_INTERNAL_WORKER_TOKEN in your environment}
+      EGP_METRICS_SCRAPE_TOKEN: ${EGP_METRICS_SCRAPE_TOKEN:?set EGP_METRICS_SCRAPE_TOKEN in your environment}
       EGP_OPN_SECRET_KEY: ${EGP_OPN_SECRET_KEY:-}
       EGP_OPN_PUBLIC_KEY: ${EGP_OPN_PUBLIC_KEY:-}
       EGP_OPN_WEBHOOK_SECRET: ${EGP_OPN_WEBHOOK_SECRET:-}
@@ -122,9 +123,15 @@ services:
       EGP_SMTP_FROM: ${EGP_SMTP_FROM:-}
       EGP_SMTP_USE_TLS: ${EGP_SMTP_USE_TLS:-true}
       EGP_BACKGROUND_RUNTIME_MODE: ${EGP_BACKGROUND_RUNTIME_MODE:-external}
+      EGP_EXPECTED_EXECUTOR_TOPOLOGY: ${EGP_EXPECTED_EXECUTOR_TOPOLOGY:-}
+      EGP_CRAWLER_AGENT_ID: ${EGP_CRAWLER_AGENT_ID:-}
       EGP_CRAWLER_HEARTBEAT_STALE_AFTER_SECONDS: ${EGP_CRAWLER_HEARTBEAT_STALE_AFTER_SECONDS:-90}
       # U8b: how long before the inbox processor's heartbeat reads as wedged.
       EGP_CRAWLER_AGENT_INBOX_STALE_AFTER_SECONDS: ${EGP_CRAWLER_AGENT_INBOX_STALE_AFTER_SECONDS:-120}
+      EGP_WEBHOOK_EXECUTOR_STALE_AFTER_SECONDS: ${EGP_WEBHOOK_EXECUTOR_STALE_AFTER_SECONDS:-120}
+      EGP_METRICS_COLLECTOR_TIMEOUT_SECONDS: ${EGP_METRICS_COLLECTOR_TIMEOUT_SECONDS:-1.5}
+      EGP_EXECUTOR_WORK_STALL_AFTER_SECONDS: ${EGP_EXECUTOR_WORK_STALL_AFTER_SECONDS:-300}
+      EGP_CRAWL_RUN_STALE_AFTER_SECONDS: ${EGP_CRAWL_RUN_STALE_AFTER_SECONDS:-10800}
       # The API SERVES the agent endpoints and derives delivery_mode from
       # this, so it needs the flag as much as the executor does. Compose
       # does not pass the env file wholesale: without this line the API
@@ -165,6 +172,7 @@ services:
       - /tmp:rw,noexec,nosuid,size=64m,mode=1777
     environment:
       DATABASE_URL: postgresql://${EGP_POSTGRES_USER:-egp}:${EGP_POSTGRES_PASSWORD:?set EGP_POSTGRES_PASSWORD in your environment}@postgres:5432/${EGP_POSTGRES_DB:-egp}
+      EGP_WEBHOOK_EXECUTOR_PROCESSOR_ID: ${EGP_WEBHOOK_EXECUTOR_PROCESSOR_ID:-webhook-executor}
     depends_on:
       postgres:
         condition: service_healthy

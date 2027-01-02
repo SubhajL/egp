@@ -43,7 +43,15 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _create_client(tmp_path: Path, *, auth_required: bool = False) -> TestClient:
+METRICS_TEST_TOKEN = "observability-test-metrics-token-0123456789"
+
+
+def _create_client(
+    tmp_path: Path,
+    *,
+    auth_required: bool = False,
+    metrics_scrape_token: str | None = METRICS_TEST_TOKEN,
+) -> TestClient:
     return TestClient(
         create_app(
             artifact_root=tmp_path,
@@ -51,6 +59,7 @@ def _create_client(tmp_path: Path, *, auth_required: bool = False) -> TestClient
             jwt_secret="observability-test-secret",
             payment_callback_secret="observability-callback-secret",
             auth_required=auth_required,
+            metrics_scrape_token=metrics_scrape_token,
         )
     )
 
@@ -67,10 +76,14 @@ def test_metrics_endpoint_exposes_pr01_metric_names(tmp_path: Path) -> None:
     reset_metrics_for_tests()
     client = _create_client(tmp_path)
 
-    response = client.get("/metrics")
+    response = client.get(
+        "/metrics",
+        headers={"Authorization": f"Bearer {METRICS_TEST_TOKEN}"},
+    )
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain")
+    assert response.headers.get("cache-control") == "no-store"
     for metric_name in EXPECTED_METRIC_NAMES:
         assert metric_name in response.text
 
@@ -82,7 +95,10 @@ def test_metrics_endpoint_counts_api_requests(tmp_path: Path) -> None:
     client = _create_client(tmp_path)
 
     health_response = client.get("/health")
-    metrics_response = client.get("/metrics")
+    metrics_response = client.get(
+        "/metrics",
+        headers={"Authorization": f"Bearer {METRICS_TEST_TOKEN}"},
+    )
 
     assert health_response.status_code == 200
     assert metrics_response.status_code == 200
@@ -92,16 +108,40 @@ def test_metrics_endpoint_counts_api_requests(tmp_path: Path) -> None:
     )
 
 
-def test_metrics_endpoint_bypasses_auth_required(tmp_path: Path) -> None:
+def test_metrics_endpoint_requires_scrape_token_and_rejects_unauthenticated(
+    tmp_path: Path,
+) -> None:
     from egp_observability.metrics import reset_metrics_for_tests
 
     reset_metrics_for_tests()
-    client = _create_client(tmp_path, auth_required=True)
+    unconfigured = _create_client(
+        tmp_path / "unconfigured",
+        auth_required=True,
+        metrics_scrape_token="",
+    )
+    assert unconfigured.get("/metrics").status_code == 503
 
-    response = client.get("/metrics")
+    client = _create_client(tmp_path / "configured", auth_required=True)
+    assert client.get("/metrics").status_code == 401
+    assert (
+        client.get("/metrics", headers={"Authorization": "Bearer wrong-token"}).status_code
+        == 403
+    )
+    assert client.options("/metrics").status_code == 405
+    assert client.get("/metrics/").status_code == 404
 
-    assert response.status_code == 200
-    assert "egp_api_http_requests_total" in response.text
+    ok = client.get(
+        "/metrics",
+        headers={"Authorization": f"Bearer {METRICS_TEST_TOKEN}"},
+    )
+    assert ok.status_code == 200
+    assert "egp_api_http_requests_total" in ok.text
+    head_ok = client.head(
+        "/metrics",
+        headers={"Authorization": f"Bearer {METRICS_TEST_TOKEN}"},
+    )
+    assert head_ok.status_code == 200
+    assert head_ok.content == b""
 
 
 def test_worker_main_records_successful_command_metrics(

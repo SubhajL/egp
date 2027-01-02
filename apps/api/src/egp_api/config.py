@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 from pathlib import Path
 import re
@@ -363,8 +364,8 @@ def _get_positive_float_env(
         value = float(str(raw).strip())
     except (TypeError, ValueError) as exc:
         raise RuntimeError(f"{name} must be a positive number") from exc
-    if value <= 0:
-        raise RuntimeError(f"{name} must be a positive number")
+    if not math.isfinite(value) or value <= 0:
+        raise RuntimeError(f"{name} must be a positive finite number")
     return value
 
 
@@ -382,9 +383,132 @@ def _get_nonnegative_float_env(
         value = float(str(raw).strip())
     except (TypeError, ValueError) as exc:
         raise RuntimeError(f"{name} must be a non-negative number") from exc
-    if value < 0:
-        raise RuntimeError(f"{name} must be a non-negative number")
+    if not math.isfinite(value) or value < 0:
+        raise RuntimeError(f"{name} must be a non-negative finite number")
     return value
+
+
+ExpectedExecutorTopologyProfile = Literal[
+    "supervised_legacy",
+    "supervised_legacy_pilot",
+    "container_local",
+    "embedded_local",
+]
+
+
+def get_metrics_scrape_token(override: str | None = None) -> str | None:
+    """Resolve dedicated monitoring-only Bearer token for ``/metrics`` scrapes.
+
+    Returns ``None`` when unset/empty (endpoint fails closed with HTTP 503).
+    Rejects ``CHANGE_ME*`` placeholders or whitespace/control characters at
+    startup so template placeholders can never become live credentials.
+    """
+
+    raw = (
+        override
+        if override is not None
+        else os.getenv("EGP_METRICS_SCRAPE_TOKEN", "")
+    )
+    value = str(raw).strip()
+    if not value:
+        return None
+    if value.upper().startswith("CHANGE_ME"):
+        raise RuntimeError(
+            "EGP_METRICS_SCRAPE_TOKEN must not use a CHANGE_ME placeholder value"
+        )
+    if any(not (0x21 <= ord(ch) <= 0x7E) or ch == "," for ch in value):
+        raise RuntimeError(
+            "EGP_METRICS_SCRAPE_TOKEN must use printable ASCII characters "
+            "without whitespace, commas, or control characters"
+        )
+    return value
+
+
+def get_expected_executor_topology(
+    override: str | None = None,
+) -> ExpectedExecutorTopologyProfile | None:
+    """Resolve the explicit expected executor topology profile if configured."""
+
+    raw = (
+        override
+        if override is not None
+        else os.getenv("EGP_EXPECTED_EXECUTOR_TOPOLOGY", "")
+    )
+    normalized = str(raw).strip().lower()
+    if not normalized:
+        return None
+    if normalized in {
+        "supervised_legacy",
+        "supervised_legacy_pilot",
+        "container_local",
+        "embedded_local",
+    }:
+        return normalized  # type: ignore[return-value]
+    raise RuntimeError(
+        "EGP_EXPECTED_EXECUTOR_TOPOLOGY must be one of: "
+        "supervised_legacy, supervised_legacy_pilot, container_local, embedded_local"
+    )
+
+
+def get_crawler_agent_id(override: str | None = None) -> str | None:
+    """Resolve the expected external discovery agent_id for topology binding."""
+
+    raw = override if override is not None else os.getenv("EGP_CRAWLER_AGENT_ID", "")
+    normalized = str(raw).strip()
+    return normalized or None
+
+
+def get_webhook_executor_stale_after_seconds(
+    override: float | str | None = None,
+) -> float:
+    """Return when the webhook executor heartbeat is considered stale."""
+
+    return _get_positive_float_env(
+        name="EGP_WEBHOOK_EXECUTOR_STALE_AFTER_SECONDS",
+        default=120.0,
+        override=override,
+    )
+
+
+def get_metrics_collector_timeout_seconds(
+    override: float | str | None = None,
+) -> float:
+    """Return the end-to-end deadline (seconds) for scrape-time drain health."""
+
+    value = _get_positive_float_env(
+        name="EGP_METRICS_COLLECTOR_TIMEOUT_SECONDS",
+        default=1.5,
+        override=override,
+    )
+    if value < 0.1 or value > 10.0:
+        raise RuntimeError(
+            "EGP_METRICS_COLLECTOR_TIMEOUT_SECONDS must be between 0.1 and 10.0"
+        )
+    return value
+
+
+def get_executor_work_stall_after_seconds(
+    override: float | str | None = None,
+) -> float:
+    """Return overdue work age threshold before a live executor reads as stalled."""
+
+    return _get_positive_float_env(
+        name="EGP_EXECUTOR_WORK_STALL_AFTER_SECONDS",
+        default=300.0,
+        override=override,
+    )
+
+
+def get_crawl_run_stale_after_seconds(
+    override: float | str | None = None,
+) -> float:
+    """Return canonical active crawl-run staleness window (default 3 hours)."""
+
+    return _get_positive_float_env(
+        name="EGP_CRAWL_RUN_STALE_AFTER_SECONDS",
+        default=10_800.0,
+        override=override,
+    )
 
 
 def get_browser_cdp_port_base(override: int | str | None = None) -> int:

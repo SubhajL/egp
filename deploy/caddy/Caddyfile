@@ -1,5 +1,7 @@
 {$EGP_API_DOMAIN} {
     encode gzip zstd
+    @blocked_metrics path /metrics /metrics/*
+    respond @blocked_metrics 403
     reverse_proxy api:8000
 }
 
