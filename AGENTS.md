@@ -4,7 +4,7 @@
 
 - Repo type: lightweight polyglot monorepo without a workspace orchestrator.
 - Primary stack: Python 3.12 services/packages, FastAPI, PostgreSQL SQL migrations targeting Supabase-managed Postgres, Next.js 15 + React 19 + TypeScript.
-- Current state: the repo now has working API, worker, database, shared-package, and web slices for Phases 1 and 2, while the legacy crawler (`egp_crawler.py`) remains as an extraction reference and operational fallback.
+- Current state: the repo now has working API, worker, database, shared-package, and web slices for Phases 1 and 2. The legacy standalone crawler (`egp_crawler.py`) is explicitly retired under D-09 (not an operational fallback); use the packaged worker JSON job workflow (`python -m egp_worker.main`, `apps/worker/src/egp_worker/main.py`, reading a JSON job payload on stdin) for supported crawls.
 - Closest-file wins: check the nearest `AGENTS.md` before editing. Root guidance is universal; app/package files are more specific.
 
 ## Root Setup Commands
@@ -56,7 +56,7 @@ docker compose -f docker-compose-localdev.yml up -d postgres
 - Database package: `packages/db/` → [see `packages/db/AGENTS.md`](packages/db/AGENTS.md)
 - Shared enums/types: `packages/shared-types/` → [see `packages/shared-types/AGENTS.md`](packages/shared-types/AGENTS.md)
 - Migration numbering policy: [`docs/MIGRATION_POLICY.md`](docs/MIGRATION_POLICY.md)
-- Legacy crawler: `egp_crawler.py` and `test_egp_crawler.py` stay useful as extraction references and anti-pattern warnings.
+- Legacy crawler (retired under D-09): standalone `egp_crawler.py` CLI and crawl/bootstrap entrypoints fail closed (not an operational fallback; use `python -m egp_worker.main` with a JSON job payload on stdin). `egp_crawler.py` and `test_egp_crawler.py` remain strictly as non-executable extraction references and helper regression tests.
 
 ### Quick Find Commands
 

@@ -89,8 +89,10 @@ cd apps/worker && ../../.venv/bin/python -m src.main
 # Frontend
 cd apps/web && npm install && npm run dev
 
-# Run existing crawler script (legacy, during migration)
-cd . && ./.venv/bin/python egp_crawler.py --profile tor
+# Legacy standalone crawler (`egp_crawler.py`) is RETIRED under D-09 and is NOT an operational fallback.
+# Supported crawl route: packaged worker JSON job workflow via stdin (apps/worker/src/egp_worker/main.py),
+# dispatching on `"command"` (e.g., `"command": "discover"` with `database_url`, `tenant_id`, etc.):
+#   ./.venv/bin/python -m egp_worker.main < discovery-job.json
 ```
 
 ### Testing
@@ -134,7 +136,7 @@ cd apps/web && npx tsc --noEmit && npx eslint src/
 
 ### Legacy (being migrated)
 
-- **`egp_crawler.py`** — Original 2200-line monolithic crawler script (source for extraction)
+- **`egp_crawler.py`** — Retired legacy monolithic crawler script (D-09: standalone CLI/crawl/bootstrap entrypoints fail closed; not an operational fallback; retained only as non-executable extraction reference and helper test surface; use `python -m egp_worker.main` reading a JSON job payload from stdin)
 - **`test_egp_crawler.py`** — Existing test suite (pure logic tests, no browser)
 - **`project_list.xlsx`** — Legacy Excel state store (being replaced by PostgreSQL)
 - **`USER_MANUAL_TH.md`** — Thai user manual for the original script
@@ -379,7 +381,7 @@ CHROME_PATH=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome
 CDP_PORT=9222
 ```
 
-### Legacy Crawler (env vars read by `egp_crawler.py`)
+### Legacy Crawler (historical reference only — standalone `egp_crawler.py` is retired under D-09)
 
 ```
 EGP_CHROME_PATH, EGP_CDP_PORT, EGP_DOWNLOAD_DIR, EGP_EXCEL_PATH

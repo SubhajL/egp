@@ -1,41 +1,42 @@
 #!/usr/bin/env python3
 """
-e-GP Thailand Government Procurement Crawler
+e-GP Thailand Government Procurement Crawler — [RETIRED under D-09]
 
-Searches gprocurement.go.th for government projects matching specified keywords,
-downloads TOR documents, and logs projects to an Excel spreadsheet.
+Standalone execution of `egp_crawler.py` (CLI and legacy crawl/bootstrap
+entrypoints) is explicitly retired and unsupported under decision D-09.
+This script is NOT an operational fallback because its legacy hardcoded
+results-table positional layout assumptions are invalid against live e-GP.
 
-Launches your real Chrome browser and connects Playwright to it via CDP
-(Chrome DevTools Protocol). Since it's your actual Chrome, Cloudflare
-Turnstile treats it as a normal browser and passes automatically.
+Supported replacement:
+    Packaged worker JSON job workflow (`python -m egp_worker.main` /
+    `apps/worker/src/egp_worker/main.py`), which reads a JSON job payload from
+    stdin via the control-plane/worker workflow.
+    For read-only live row diagnostics, use `scripts/diagnose_search_rows.py`.
 
-Usage:
-    source .venv/bin/activate
-    python egp_crawler.py                  # TOR profile (default)
-    python egp_crawler.py --profile tor    # TOR: IT/data projects → OneDrive/Download/TOR
-    python egp_crawler.py --profile toe    # TOE: AV/display equipment → OneDrive/Download/TOE
-    python egp_crawler.py --profile lue    # LUE: PR/ads/training/web/online → OneDrive/Download/LUE
+This module is retained strictly as a non-executable extraction reference and
+pure/reference helper test surface (`test_egp_crawler.py`).
 
-Configuration (optional environment variables):
-    EGP_ENV_FILE                 Path to .env file (default: ./ .env or script dir)
-    EGP_CHROME_PATH              Chrome executable path
-    EGP_CDP_PORT                 Chrome remote debugging port (default 9222)
-    EGP_DOWNLOAD_DIR             Where project folders/files are stored
-    EGP_EXCEL_PATH               Full path to project_list.xlsx
-    EGP_BROWSER_PROFILE_DIR      Dedicated Chrome profile dir (keep out of OneDrive)
-    EGP_LOCAL_FALLBACK_DIR       Local fallback dir if OneDrive is inaccessible
-    EGP_TEMP_DOWNLOAD_DIR        Temp download dir (defaults to system temp)
-    EGP_MAIN_PAGE_URL            e-GP landing page URL
-    EGP_SEARCH_URL               e-GP search URL
-    EGP_KEYWORDS                 Comma/newline-separated keywords list
-    EGP_MAX_PAGES_PER_KEYWORD    Pagination cap per keyword (default 15)
-    EGP_NAV_TIMEOUT_MS           Page navigation timeout in ms (default 60000)
-    EGP_CLOUDFLARE_TIMEOUT_MS    Cloudflare wait timeout in ms (default 120000)
+Historical configuration reference (legacy environment variables; standalone CLI
+exits with status 2 before reading `.env` or launching a browser):
+    EGP_ENV_FILE                 Path to .env file (historical)
+    EGP_CHROME_PATH              Chrome executable path (historical)
+    EGP_CDP_PORT                 Chrome remote debugging port (historical)
+    EGP_DOWNLOAD_DIR             Project folder storage path (historical)
+    EGP_EXCEL_PATH               Full path to project_list.xlsx (historical)
+    EGP_BROWSER_PROFILE_DIR      Dedicated Chrome profile dir (historical)
+    EGP_LOCAL_FALLBACK_DIR       Local fallback dir (historical)
+    EGP_TEMP_DOWNLOAD_DIR        Temp download dir (resolved lazily via get_temp_download_dir)
+    EGP_MAIN_PAGE_URL            e-GP landing page URL (historical)
+    EGP_SEARCH_URL               e-GP search URL (historical)
+    EGP_KEYWORDS                 Comma/newline-separated keywords list (historical)
+    EGP_MAX_PAGES_PER_KEYWORD    Pagination cap per keyword (historical)
+    EGP_NAV_TIMEOUT_MS           Page navigation timeout in ms (historical)
+    EGP_CLOUDFLARE_TIMEOUT_MS    Cloudflare wait timeout in ms (historical)
     EGP_CLOUDFLARE_RELOAD_RETRIES  Page reload retries after Cloudflare timeout
     EGP_SEARCH_PAGE_RECOVERY_RETRIES  Fresh search-page retries after CF failure
-    EGP_DOWNLOAD_TIMEOUT_MS      Ctrl+S/new-tab save timeout in ms (default 30000)
-    EGP_SUBPAGE_DOWNLOAD_TIMEOUT_MS  Large TOR file timeout in ms (default 90000)
-    EGP_DOWNLOAD_EVENT_TIMEOUT_MS    Wait for download event start in ms (default 15000)
+    EGP_DOWNLOAD_TIMEOUT_MS      Ctrl+S/new-tab save timeout in ms (historical)
+    EGP_SUBPAGE_DOWNLOAD_TIMEOUT_MS  Large TOR file timeout in ms (historical)
+    EGP_DOWNLOAD_EVENT_TIMEOUT_MS    Wait for download event start in ms (historical)
 """
 
 import argparse
@@ -49,13 +50,14 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 from egp_document_classifier import derive_artifact_bucket
@@ -66,7 +68,38 @@ from egp_shared_types.enums import (
     ProjectState,
 )
 from openpyxl import Workbook, load_workbook
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+# ---------------------------------------------------------------------------
+# D-09 Explicit Retirement Contract
+# ---------------------------------------------------------------------------
+
+STANDALONE_CRAWLER_RETIRED_EXIT_CODE: int = 2
+SUPPORTED_WORKER_ROUTE: str = "python -m egp_worker.main"
+
+
+class StandaloneCrawlerRetiredError(RuntimeError):
+    """Raised when a retired standalone egp_crawler.py entrypoint is invoked."""
+
+
+def build_standalone_retired_message(entrypoint: str) -> str:
+    """Return deterministic retirement guidance for a disabled standalone entrypoint."""
+    return (
+        f"[RETIRED] Standalone entrypoint '{entrypoint}' is retired and unsupported "
+        "(decision D-09). Standalone egp_crawler.py is NOT an operational fallback "
+        "because its legacy hardcoded results-table layout assumptions no longer "
+        "match live e-GP.\n"
+        "Use the supported packaged worker JSON job workflow instead:\n"
+        f"  {SUPPORTED_WORKER_ROUTE}  "
+        "(apps/worker/src/egp_worker/main.py - reads a JSON job payload from stdin)\n"
+        "For read-only live row diagnostics, use scripts/diagnose_search_rows.py."
+    )
+
+
+def _raise_standalone_retired(entrypoint: str) -> NoReturn:
+    """Fail closed before any dotenv, profile, browser, log, or workbook side effect."""
+    raise StandaloneCrawlerRetiredError(build_standalone_retired_message(entrypoint))
+
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -129,6 +162,15 @@ def env_get_float(
     return n
 
 
+def _safe_expanduser(raw: str) -> Path:
+    """Expand a user home prefix without crashing import on unresolvable ~user paths."""
+    path = Path(raw)
+    try:
+        return path.expanduser()
+    except RuntimeError:
+        return path
+
+
 def env_get_path(var: str, default: Path) -> Path:
     raw = os.getenv(var)
     if raw is None:
@@ -136,7 +178,17 @@ def env_get_path(var: str, default: Path) -> Path:
     raw = raw.strip()
     if not raw:
         return default
-    return Path(raw).expanduser()
+    return _safe_expanduser(raw)
+
+
+def _env_get_optional_path(var: str) -> Path | None:
+    raw = os.getenv(var)
+    if raw is None:
+        return None
+    raw = raw.strip()
+    if not raw:
+        return None
+    return _safe_expanduser(raw)
 
 
 def parse_keywords(text: str) -> list[str]:
@@ -266,7 +318,9 @@ def apply_env_config_overrides() -> None:
 
     DOWNLOAD_DIR = env_get_path("EGP_DOWNLOAD_DIR", DOWNLOAD_DIR)
     BROWSER_PROFILE_DIR = env_get_path("EGP_BROWSER_PROFILE_DIR", BROWSER_PROFILE_DIR)
-    TEMP_DOWNLOAD_DIR = env_get_path("EGP_TEMP_DOWNLOAD_DIR", TEMP_DOWNLOAD_DIR)
+    temp_download_override = _env_get_optional_path("EGP_TEMP_DOWNLOAD_DIR")
+    if temp_download_override is not None:
+        TEMP_DOWNLOAD_DIR = temp_download_override
     LOCAL_FALLBACK_DIR = env_get_path("EGP_LOCAL_FALLBACK_DIR", LOCAL_FALLBACK_DIR)
 
     EXCEL_PATH = env_get_path("EGP_EXCEL_PATH", DOWNLOAD_DIR / "project_list.xlsx")
@@ -384,10 +438,11 @@ PROFILE_DEFAULTS: dict[str, dict] = {
 
 
 def apply_profile_defaults(profile: str) -> None:
-    """Seed EGP_* env vars from the selected profile using setdefault.
+    """Seed legacy EGP_* env vars from the selected profile using setdefault.
 
-    Called at the very start of main(), before .env loading and
-    apply_env_config_overrides(), so the full priority chain is preserved:
+    Retained for helper compatibility tests only (standalone main() is retired
+    under D-09 and raises StandaloneCrawlerRetiredError immediately).
+    Historical priority chain:
       shell env var  >  --profile flag  >  .env file  >  hardcoded default
     """
     cfg = PROFILE_DEFAULTS[profile]
@@ -414,11 +469,17 @@ BROWSER_PROFILE_DIR = env_get_path(
     "EGP_BROWSER_PROFILE_DIR",
     Path.home() / "download" / "TOR" / ".browser_profile",
 )
-# Temp download dir outside OneDrive — files are moved to DOWNLOAD_DIR after completion
-TEMP_DOWNLOAD_DIR = env_get_path(
-    "EGP_TEMP_DOWNLOAD_DIR",
-    Path(tempfile.gettempdir()) / "egp_downloads",
-)
+# Temp download dir outside OneDrive — resolved lazily via get_temp_download_dir()
+TEMP_DOWNLOAD_DIR: Path | None = _env_get_optional_path("EGP_TEMP_DOWNLOAD_DIR")
+
+
+def get_temp_download_dir() -> Path:
+    """Resolve the temp download directory lazily so imports remain side-effect free."""
+    if TEMP_DOWNLOAD_DIR is not None:
+        return TEMP_DOWNLOAD_DIR
+    return Path(tempfile.gettempdir()) / "egp_downloads"
+
+
 EXCEL_PATH = env_get_path("EGP_EXCEL_PATH", DOWNLOAD_DIR / "project_list.xlsx")
 
 TARGET_STATUS = "หนังสือเชิญชวน/ประกาศเชิญชวน"
@@ -670,66 +731,14 @@ def _safe_remove_dir(path: Path, label: str) -> None:
         _log_message(f"{label}: could not delete folder {path}: {e}", level="WARN")
 
 
-def configure_runtime_paths() -> None:
-    """Configure runtime storage paths with fallback when OneDrive is inaccessible."""
-    global DOWNLOAD_DIR, EXCEL_PATH, _USING_LOCAL_EXCEL_FALLBACK, _ONEDRIVE_EXCEL_PATH
-
-    _USING_LOCAL_EXCEL_FALLBACK = False
-    one_drive_download = DOWNLOAD_DIR
-    one_drive_excel = one_drive_download / EXCEL_PATH.name
-    _ONEDRIVE_EXCEL_PATH = one_drive_excel
-
-    if not _can_write_dir(one_drive_download):
-        fallback_download = LOCAL_FALLBACK_DIR
-        _log_message(
-            f"WARNING: cannot write download directory {one_drive_download}; using {fallback_download}",
-            level="WARN",
-        )
-        DOWNLOAD_DIR = fallback_download
-        EXCEL_PATH = DOWNLOAD_DIR / EXCEL_PATH.name
-
-    if not _can_read_file_with_retry(one_drive_excel):
-        fallback_excel = LOCAL_FALLBACK_DIR / one_drive_excel.name
-        _log_message(
-            f"WARNING: cannot read Excel file {one_drive_excel}; using local fallback {fallback_excel}",
-            level="WARN",
-        )
-        # If OneDrive becomes readable during retries, seed local copy from latest.
-        if _can_read_file_with_retry(one_drive_excel, retries=1):
-            _safe_copy_file(one_drive_excel, fallback_excel, "Excel fallback seed")
-        EXCEL_PATH = fallback_excel
-        _USING_LOCAL_EXCEL_FALLBACK = True
-
-    # Final guard: ensure fallback parent is writable.
-    if not _can_write_dir(EXCEL_PATH.parent):
-        emergency_excel = Path.cwd() / EXCEL_PATH.name
-        _log_message(
-            f"WARNING: cannot write Excel parent {EXCEL_PATH.parent}; using {emergency_excel}",
-            level="WARN",
-        )
-        EXCEL_PATH = emergency_excel
+def configure_runtime_paths() -> NoReturn:
+    """Retired standalone storage path bootstrap (decision D-09)."""
+    _raise_standalone_retired("egp_crawler.configure_runtime_paths")
 
 
-def sync_excel_back_to_onedrive() -> None:
-    """If fallback Excel was used, try syncing it back to OneDrive."""
-    if not _USING_LOCAL_EXCEL_FALLBACK:
-        return
-    if not _ONEDRIVE_EXCEL_PATH:
-        return
-    if EXCEL_PATH == _ONEDRIVE_EXCEL_PATH:
-        return
-    if not EXCEL_PATH.exists():
-        _log_message(
-            "Excel sync skipped: local fallback file does not exist", level="WARN"
-        )
-        return
-    if not _can_write_dir(_ONEDRIVE_EXCEL_PATH.parent):
-        _log_message(
-            f"Excel sync skipped: OneDrive directory not writable {_ONEDRIVE_EXCEL_PATH.parent}",
-            level="WARN",
-        )
-        return
-    _safe_copy_file(EXCEL_PATH, _ONEDRIVE_EXCEL_PATH, "Excel fallback sync")
+def sync_excel_back_to_onedrive() -> NoReturn:
+    """Retired standalone OneDrive Excel sync helper (decision D-09)."""
+    _raise_standalone_retired("egp_crawler.sync_excel_back_to_onedrive")
 
 
 # ---------------------------------------------------------------------------
@@ -1462,50 +1471,14 @@ CHROME_PATH = env_get_str(
 CDP_PORT = env_get_int("EGP_CDP_PORT", 9222, min_value=1, max_value=65535)
 
 
-def launch_real_chrome() -> subprocess.Popen:
-    """Launch the real Chrome browser with remote debugging enabled.
-
-    Uses a dedicated profile directory so it doesn't interfere with
-    the user's normal Chrome sessions.
-    """
-    BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-
-    proc = subprocess.Popen(
-        [
-            CHROME_PATH,
-            f"--remote-debugging-port={CDP_PORT}",
-            f"--user-data-dir={BROWSER_PROFILE_DIR}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--window-size=1280,900",
-            "--disable-features=DownloadBubble",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    # Wait for Chrome to start CDP listener (Chrome can be slow to boot).
-    if not wait_for_local_tcp_listen("127.0.0.1", CDP_PORT, timeout_seconds=15):
-        print(
-            f"WARNING: Chrome did not open CDP port {CDP_PORT} yet. "
-            "If connection fails, close existing Chrome and retry."
-        )
-    return proc
+def launch_real_chrome() -> NoReturn:
+    """Retired standalone Chrome launcher (decision D-09)."""
+    _raise_standalone_retired("egp_crawler.launch_real_chrome")
 
 
-def connect_playwright_to_chrome(pw):
-    """Connect Playwright to the running Chrome instance via CDP."""
-    if not wait_for_local_tcp_listen("127.0.0.1", CDP_PORT, timeout_seconds=15):
-        raise RuntimeError(
-            f"Chrome CDP port {CDP_PORT} is not reachable. "
-            "Make sure Chrome launched with --remote-debugging-port, "
-            "or set EGP_CDP_PORT to an unused port. "
-            "If you have Chrome already open, fully quit it and retry."
-        )
-    browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{CDP_PORT}")
-    context = browser.contexts[0] if browser.contexts else browser.new_context()
-    context.set_default_timeout(NAV_TIMEOUT)
-    page = context.pages[0] if context.pages else context.new_page()
-    return browser, page
+def connect_playwright_to_chrome(pw: Any) -> NoReturn:
+    """Retired standalone Playwright CDP connector (decision D-09)."""
+    _raise_standalone_retired("egp_crawler.connect_playwright_to_chrome")
 
 
 def _goto_with_retries(
@@ -2126,97 +2099,14 @@ def clear_search(page) -> None:
         wait_for_cloudflare(page)
 
 
-def collect_eligible_project_links(page) -> list[dict]:
-    """
-    Scan results table across all pages. Collect projects where
-    สถานะโครงการ = 'หนังสือเชิญชวน/ประกาศเชิญชวน'.
-    Returns list of dicts with 'row_index' and basic info for identification.
-    """
-    eligible = []
-    page_num = 1
-
-    while True:
-        print(f"    Scanning results page {page_num}...")
-        rows = get_results_rows(page)
-
-        for row in rows:
-            cells = row.query_selector_all("td")
-            if len(cells) < 6:
-                continue
-
-            status_text = cells[4].inner_text().strip()
-            if not status_matches_target(status_text):
-                continue
-
-            project_name = cells[2].inner_text().strip()
-            org = cells[1].inner_text().strip()
-
-            # Get the ดูข้อมูล link/button in the last column
-            view_btn = cells[5].query_selector("a, button, [role='button'], svg, i")
-
-            eligible.append(
-                {
-                    "project_name_preview": project_name[:80],
-                    "organization_preview": org,
-                    "view_element": view_btn,
-                    "row": row,
-                }
-            )
-
-        # Check for next page
-        next_btn = page.query_selector(
-            "button[aria-label='next'], "
-            "a:has-text('»'), "
-            "li.next:not(.disabled) a, "
-            "button:has-text('ถัดไป'), "
-            "[class*='next']:not([class*='disabled'])"
-        )
-
-        if next_btn and next_btn.is_visible() and next_btn.is_enabled():
-            previous_marker = get_results_page_marker(page)
-            next_btn.click()
-            logged_sleep(2)
-            if not wait_for_results_page_change(page, previous_marker):
-                break
-            page_num += 1
-        else:
-            break
-
-    print(f"    Found {len(eligible)} eligible projects")
-    return eligible
+def collect_eligible_project_links(page: Any) -> NoReturn:
+    """Retired legacy positional results-table scanner (decision D-09)."""
+    _raise_standalone_retired("egp_crawler.collect_eligible_project_links")
 
 
-def navigate_to_project_by_row(page, row_index: int) -> bool:
-    """
-    Re-query the table and click ดูข้อมูล for the row at given index.
-    Returns True if navigation succeeds.
-    """
-    rows = get_results_rows(page)
-
-    # Find eligible rows again and click the one at row_index
-    eligible_idx = 0
-    for row in rows:
-        cells = row.query_selector_all("td")
-        if len(cells) < 6:
-            continue
-        status_text = cells[4].inner_text().strip()
-        if TARGET_STATUS not in status_text:
-            continue
-
-        if eligible_idx == row_index:
-            view_btn = cells[5].query_selector("a, button, [role='button'], svg, i")
-            if view_btn:
-                view_btn.click()
-                logged_sleep(2)
-                return True
-            # Try clicking the cell itself
-            cells[5].click()
-            logged_sleep(2)
-            return True
-
-        eligible_idx += 1
-
-    return False
+def navigate_to_project_by_row(page: Any, row_index: int) -> NoReturn:
+    """Retired legacy positional row navigator (decision D-09)."""
+    _raise_standalone_retired("egp_crawler.navigate_to_project_by_row")
 
 
 def check_has_preliminary_pricing(page) -> bool:
@@ -2468,11 +2358,12 @@ def _save_download_to_project(
     Downloading directly to OneDrive can trigger native macOS OneDrive popups
     that block the browser. We save to /tmp first, then move.
     """
-    TEMP_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    temp_dir = get_temp_download_dir()
+    temp_dir.mkdir(parents=True, exist_ok=True)
     project_dir.mkdir(parents=True, exist_ok=True)
 
     fname = filename or download.suggested_filename
-    tmp_path = TEMP_DOWNLOAD_DIR / fname
+    tmp_path = temp_dir / fname
     download.save_as(tmp_path)
 
     final_path = project_dir / fname
@@ -2496,10 +2387,11 @@ def _save_bytes_to_project(project_dir: Path, filename: str, data: bytes) -> str
     """Save raw bytes via temp dir, then move to project dir in OneDrive."""
     if not filename:
         return None
-    TEMP_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    temp_dir = get_temp_download_dir()
+    temp_dir.mkdir(parents=True, exist_ok=True)
     project_dir.mkdir(parents=True, exist_ok=True)
 
-    tmp_path = TEMP_DOWNLOAD_DIR / filename
+    tmp_path = temp_dir / filename
     tmp_path.write_bytes(data)
 
     final_path = project_dir / filename
@@ -3281,7 +3173,7 @@ def go_back_to_results(page) -> None:
 
 
 def _process_one_project(
-    page,
+    page: Any,
     row_idx: int,
     preview: str,
     search_name: str,
@@ -3289,476 +3181,71 @@ def _process_one_project(
     project_dir_base: Path,
     project_folder_map: dict[str, str] | None = None,
     keyword: str = "",
-) -> str:
-    """Process a single project: click into it, check eligibility, download docs, update Excel.
-
-    processed_projects is a dict mapping keys → tor_downloaded (bool).
-    Keys include project_name, search_name, and project_number.
-    Raises Exception on browser crash (caller should handle reconnection).
-
-    Returns:
-        "downloaded" — TOR successfully downloaded
-        "skipped"    — blacklisted or prelim pricing (no action needed)
-        "incomplete" — visited but TOR not available yet
-    """
-    dismiss_modal(page)
-
-    # Re-query rows (DOM may have changed from previous project)
-    rows = get_results_rows(page)
-    if row_idx >= len(rows):
-        print("      Row index out of range, skipping")
-        return "skipped"
-
-    cells = rows[row_idx].query_selector_all("td")
-    if len(cells) < 6:
-        return "skipped"
-
-    # Click ดูข้อมูล (JS click to bypass any modal overlay)
-    view_el = cells[5].query_selector(
-        "a[href], a[onclick], button:not([disabled]), [role='button']"
-    )
-    if not view_el:
-        view_el = cells[5].query_selector("a, button, [role='button']")
-    if view_el:
-        page.evaluate("(el) => el.click()", view_el)
-    else:
-        page.evaluate("(el) => el.click()", cells[5])
-    logged_sleep(3)
-
-    # Check for preliminary pricing → mark done, delete folder, update Excel
-    if check_has_preliminary_pricing(page):
-        info = extract_project_info(page)
-        project_name = info["project_name"] or preview
-        info["project_name"] = project_name
-        safe_name = sanitize_dirname(project_name)
-        project_number = str(info.get("project_number", "") or "").strip()
-        if project_folder_map is not None and project_number:
-            existing_safe = project_folder_map.get(project_number)
-            if existing_safe:
-                safe_name = existing_safe
-            else:
-                project_folder_map[project_number] = safe_name
-        project_dir = project_dir_base / safe_name
-
-        print("      Has preliminary pricing — marking complete")
-        tracking_status, closed_reason = derive_tracking_status(
-            project_name=project_name,
-            organization=str(info.get("organization", "") or ""),
-            artifact_bucket=ArtifactBucket.NO_ARTIFACT_EVIDENCE,
-            prelim_pricing=True,
-        )
-        info["keyword"] = keyword
-        info["search_name"] = search_name
-        info["prelim_pricing"] = "Yes"
-        info["tor_downloaded"] = "No"
-        info["tracking_status"] = tracking_status.value
-        info["closed_reason"] = closed_reason.value if closed_reason else ""
-        info["artifact_bucket"] = ArtifactBucket.NO_ARTIFACT_EVIDENCE.value
-        update_excel(info)
-
-        # Delete downloaded files — bidding is closed, no longer needed
-        _safe_remove_dir(project_dir, "Prelim pricing cleanup")
-
-        processed_projects[search_name] = True
-        processed_projects[project_name] = True
-        if info.get("project_number"):
-            processed_projects[info["project_number"]] = True
-        return "skipped"
-
-    # Extract project info
-    info = extract_project_info(page)
-    project_name = info["project_name"] or preview
-    info["project_name"] = project_name
-    org = info.get("organization", "")
-
-    # Skip projects with blacklisted keywords in name or organization
-    if any(sk in project_name or sk in org for sk in SKIP_KEYWORDS_IN_PROJECT):
-        print("      Skipping (blacklisted keyword in name/org)")
-        processed_projects[search_name] = True
-        return "skipped"
-
-    safe_name = sanitize_dirname(project_name)
-    project_number = str(info.get("project_number", "") or "").strip()
-    if project_folder_map is not None and project_number:
-        existing_safe = project_folder_map.get(project_number)
-        if existing_safe:
-            safe_name = existing_safe
-        else:
-            project_folder_map[project_number] = safe_name
-    project_dir = project_dir_base / safe_name
-
-    print(f"      Project: {project_name[:60]}")
-    print(f"      Budget: {info['budget']}")
-
-    # Check if announcement is stale before downloading
-    stale = check_announcement_stale(page)
-
-    # Download documents (each doc has its own try/except inside)
-    document_summary = download_project_documents(page, project_dir)
-    dismiss_modal(page)
-
-    # If announcement is stale and TOR still not available, clean up
-    if stale and not document_summary.tor_downloaded:
-        print("      Stale announcement — deleting folder, marking complete")
-        _safe_remove_dir(project_dir, "Stale announcement cleanup")
-        tracking_status, closed_reason = derive_tracking_status(
-            project_name=project_name,
-            organization=str(org or ""),
-            artifact_bucket=document_summary.artifact_bucket,
-            stale_without_tor=True,
-        )
-        info["keyword"] = keyword
-        info["search_name"] = search_name
-        info["tor_downloaded"] = "No"
-        info["prelim_pricing"] = "No"
-        info["tracking_status"] = tracking_status.value
-        info["closed_reason"] = closed_reason.value if closed_reason else ""
-        info["artifact_bucket"] = document_summary.artifact_bucket.value
-        update_excel(info)
-        processed_projects[search_name] = True
-        processed_projects[project_name] = True
-        if info.get("project_number"):
-            processed_projects[info["project_number"]] = True
-        return "skipped"
-
-    # Update Excel with keyword, search_name, and tor_downloaded status
-    tracking_status, closed_reason = derive_tracking_status(
-        project_name=project_name,
-        organization=str(org or ""),
-        artifact_bucket=document_summary.artifact_bucket,
-    )
-    info["keyword"] = keyword
-    info["search_name"] = search_name
-    info["tor_downloaded"] = "Yes" if document_summary.tor_downloaded else "No"
-    info["prelim_pricing"] = "No"
-    info["tracking_status"] = tracking_status.value
-    info["closed_reason"] = closed_reason.value if closed_reason else ""
-    info["artifact_bucket"] = document_summary.artifact_bucket.value
-    update_excel(info)
-    if project_dir.exists():
-        write_project_manifest(
-            project_dir=project_dir,
-            project_info=info,
-            tracking_status=tracking_status,
-            closed_reason=closed_reason,
-            artifact_bucket=document_summary.artifact_bucket,
-        )
-    processed_projects[search_name] = document_summary.tor_downloaded
-    processed_projects[project_name] = document_summary.tor_downloaded
-    if info.get("project_number"):
-        processed_projects[info["project_number"]] = document_summary.tor_downloaded
-    return "downloaded" if document_summary.tor_downloaded else "incomplete"
+) -> NoReturn:
+    """Retired legacy positional single-project processor (decision D-09)."""
+    _raise_standalone_retired("egp_crawler._process_one_project")
 
 
 # ---------------------------------------------------------------------------
-# Main orchestrator
+# Main orchestrator (RETIRED under D-09)
 # ---------------------------------------------------------------------------
 
 
 def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse command-line arguments for the crawler.
+    """Parse legacy CLI arguments (retained for compatibility tests; CLI is retired).
 
     Returns a namespace with `.profile` set to "tor" (default), "toe", or "lue".
     Accepts an explicit argv list so the function is unit-testable without
     touching sys.argv.
     """
     parser = argparse.ArgumentParser(
-        description="e-GP Thailand Government Procurement Crawler",
+        description=(
+            "[RETIRED] Legacy e-GP standalone crawler (retired under D-09; "
+            "not an operational fallback)."
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "Profiles:\n"
-            "  tor  IT/data/consulting projects  →  OneDrive/Download/TOR  (default)\n"
-            "  toe  AV/display equipment         →  OneDrive/Download/TOE\n"
-            "  lue  PR/ads/training/web/online   →  OneDrive/Download/LUE\n"
+            "Supported replacement:\n"
+            f"  {SUPPORTED_WORKER_ROUTE}  "
+            "(apps/worker/src/egp_worker/main.py - reads a JSON job payload from stdin)\n"
+            "  scripts/diagnose_search_rows.py  (read-only live row diagnostics)\n\n"
+            "Historical profiles (no longer executable via standalone CLI):\n"
+            "  tor  IT/data/consulting projects  (default)\n"
+            "  toe  AV/display equipment\n"
+            "  lue  PR/ads/training/web/online\n"
         ),
     )
     parser.add_argument(
         "--profile",
         choices=("tor", "toe", "lue"),
         default="tor",
-        help="Keyword/output profile to run (default: tor)",
+        help="Retired legacy keyword/output profile option (default: tor; CLI exits 2)",
     )
     return parser.parse_args(argv)
 
 
-def main(profile: str = "tor") -> None:
-    """Run the full crawling workflow across all keywords."""
-    apply_profile_defaults(profile)
-    dotenv_path = load_dotenv_from_default_locations(override=False)
-    apply_env_config_overrides()
-    configure_runtime_paths()
-    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+def main(profile: str = "tor") -> NoReturn:
+    """Retired standalone crawling entrypoint (decision D-09)."""
+    _raise_standalone_retired("egp_crawler.main")
 
-    # Load previously downloaded projects: dict of project_name → tor_downloaded (bool)
-    existing_projects = load_existing_projects()
-    project_folder_map = load_existing_project_folder_map()
-    total_project_rows, complete_rows, incomplete_rows = (
-        load_existing_project_row_stats()
-    )
-    processed_projects: dict[str, bool] = dict(existing_projects)
-    total_processed = 0
-    total_tor_downloaded = 0
 
-    print("=" * 60)
-    print("e-GP Procurement Crawler")
-    print(f"Download directory: {DOWNLOAD_DIR}")
-    print(f"Browser profile: {BROWSER_PROFILE_DIR}")
-    print(f"Excel file: {EXCEL_PATH}")
-    if dotenv_path:
-        print(f"Env file loaded: {dotenv_path}")
-    print(f"Keywords to search: {len(KEYWORDS)}")
-    if total_project_rows:
-        print(
-            f"Existing projects: {total_project_rows} "
-            f"({complete_rows} complete, {incomplete_rows} need TOR check)"
-        )
-    print("=" * 60)
-
-    print("\nLaunching Chrome browser...", flush=True)
-    chrome_proc = launch_real_chrome()
-
-    pw = sync_playwright().start()
-    browser, page = connect_playwright_to_chrome(pw)
-    print("Connected to Chrome via CDP.\n", flush=True)
+def run_cli(argv: list[str] | None = None) -> int:
+    """Fail-closed CLI entrypoint for retired standalone egp_crawler.py."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv in (["-h"], ["--help"]):
+        try:
+            parse_cli_args(raw_argv)
+        except SystemExit as exc:
+            return int(exc.code or 0)
+        return 0
 
     try:
-        # Step 1: Go to main page first to warm up Cloudflare cookies
-        print("Step 1: Opening main e-GP page...")
-        _goto_with_retries(page, MAIN_PAGE_URL, label="main e-GP page")
-        logged_sleep(3)
-        wait_for_cloudflare(page)
-
-        # Step 2: Navigate to the search page
-        print("\nStep 2: Opening search page...")
-        _goto_with_retries(page, SEARCH_URL, label="search page")
-        logged_sleep(5)
-        wait_for_cloudflare(page)
-        print("Ready to search.\n")
-
-        kw_idx = 0
-        resume_state: KeywordResumeState | None = None
-        while kw_idx < len(KEYWORDS):
-            keyword = KEYWORDS[kw_idx]
-            print(f"\n[{kw_idx + 1}/{len(KEYWORDS)}] Keyword: {keyword}")
-            print("-" * 40)
-            page_num = 1
-
-            try:
-                if resume_state is not None and resume_state.keyword_index == kw_idx:
-                    restore_results_page(page, keyword, resume_state.page_num)
-                    page_num = resume_state.page_num
-                else:
-                    if kw_idx > 0:
-                        clear_search(page)
-
-                    search_keyword(page, keyword)
-
-                    # Check if search returned any results at all (avoid false positives from body text)
-                    if is_no_results_page(page):
-                        print("    No results for this keyword")
-                        log_results_debug_snapshot(page, keyword, "no-results")
-                        kw_idx += 1
-                        resume_state = None
-                        continue
-
-                # Process page-by-page to avoid stale DOM references
-                while page_num <= MAX_PAGES_PER_KEYWORD:
-                    print(f"    Scanning results page {page_num}...")
-                    rows = get_results_rows(page)
-                    eligible_indices = []
-
-                    for i, row in enumerate(rows):
-                        cells = row.query_selector_all("td")
-                        if len(cells) < 6:
-                            continue
-                        status_text = cells[4].inner_text().strip()
-                        if status_matches_target(status_text):
-                            project_text = cells[2].inner_text().strip()
-                            project_preview = project_text[:80]
-
-                            # Skip projects with blacklisted keywords
-                            if any(
-                                sk in project_text for sk in SKIP_KEYWORDS_IN_PROJECT
-                            ):
-                                continue
-
-                            # Check dedup: skip only if TOR already downloaded
-                            # Exact lookup by search-table name (O(1) dict lookup)
-                            if processed_projects.get(project_text, False):
-                                continue  # TOR downloaded — fully done
-                            eligible_indices.append((i, project_preview, project_text))
-
-                    print(
-                        f"    Found {len(eligible_indices)} new eligible projects on this page"
-                    )
-
-                    # Process each eligible project
-                    for idx, (row_idx, preview, search_name) in enumerate(
-                        eligible_indices
-                    ):
-                        print(
-                            f"\n      [{idx + 1}/{len(eligible_indices)}] {preview}..."
-                        )
-
-                        try:
-                            result = _process_one_project(
-                                page,
-                                row_idx,
-                                preview,
-                                search_name,
-                                processed_projects,
-                                project_dir_base=DOWNLOAD_DIR,
-                                project_folder_map=project_folder_map,
-                                keyword=keyword,
-                            )
-                            total_processed += 1
-                            if result == "downloaded":
-                                total_tor_downloaded += 1
-                            print(
-                                f"      Done ({result}). "
-                                f"Processed: {total_processed}, TOR downloaded: {total_tor_downloaded}"
-                            )
-                        except Exception as proj_err:
-                            err_msg = str(proj_err)
-                            if "has been closed" in err_msg:
-                                raise  # Bubble up browser crash to keyword handler
-                            print(f"      ERROR on project, skipping: {err_msg}")
-                            # Don't mark as TOR-complete on error — allow revisit
-                            if search_name not in processed_projects:
-                                processed_projects[search_name] = False
-
-                        # Always try to go back to results after each project
-                        try:
-                            go_back_to_results(page)
-                            logged_sleep(2)
-                        except Exception:
-                            pass
-
-                    # Check if there are page numbers (1, 2, 3...) — no numbers means
-                    # no more pages. We rely on ถัดไป being present+enabled rather than
-                    # specific tag names for numeric page links.
-                    dismiss_modal(page)
-                    previous_marker = get_results_page_marker(page)
-                    next_btn = page.query_selector(
-                        "a:has-text('ถัดไป'), button:has-text('ถัดไป')"
-                    )
-                    if not (next_btn and next_btn.is_visible()):
-                        break
-
-                    try:
-                        state = next_btn.evaluate(
-                            """el => {
-                                const li = el.closest('li');
-                                const src = li || el;
-                                return {
-                                    ariaDisabled: el.getAttribute('aria-disabled') ||
-                                                 (src && src.getAttribute ? src.getAttribute('aria-disabled') : null),
-                                    disabled: ('disabled' in el) ? el.disabled : null,
-                                    className: (src && src.className) ? String(src.className) : '',
-                                };
-                            }"""
-                        )
-                    except Exception:
-                        state = None
-
-                    if state and pagination_button_is_disabled(
-                        state.get("ariaDisabled"),
-                        state.get("disabled"),
-                        state.get("className"),
-                    ):
-                        break
-
-                    try:
-                        next_btn.scroll_into_view_if_needed()
-                    except Exception:
-                        pass
-
-                    try:
-                        page.evaluate("(el) => el.click()", next_btn)
-                    except Exception:
-                        try:
-                            next_btn.click(timeout=10_000)
-                        except Exception:
-                            break
-
-                    logged_sleep(3)
-                    if not wait_for_results_page_change(page, previous_marker):
-                        break
-                    # Check if we landed on an empty page
-                    if is_no_results_page(page):
-                        break
-                    page_num += 1
-
-                resume_state = None
-                kw_idx += 1
-
-            except Exception as e:
-                error_msg = str(e)
-                print(f"  ERROR processing keyword '{keyword}': {error_msg}")
-
-                if "has been closed" in error_msg:
-                    resume_state = KeywordResumeState(
-                        keyword_index=kw_idx,
-                        keyword=keyword,
-                        page_num=page_num,
-                    )
-                    # Chrome crashed — restart browser and reconnect
-                    print("  Chrome crashed. Restarting browser...")
-                    try:
-                        browser.close()
-                    except Exception:
-                        pass
-                    try:
-                        pw.stop()
-                    except Exception:
-                        pass
-                    try:
-                        chrome_proc.kill()
-                        chrome_proc.wait(timeout=5)
-                    except Exception:
-                        pass
-
-                    logged_sleep(3)
-                    chrome_proc = launch_real_chrome()
-                    pw = sync_playwright().start()
-                    browser, page = connect_playwright_to_chrome(pw)
-                    print("  Reconnected to Chrome.")
-
-                    # Navigate to search page
-                    _goto_with_retries(page, MAIN_PAGE_URL, label="main e-GP page")
-                    logged_sleep(3)
-                    wait_for_cloudflare(page)
-                    _goto_with_retries(page, SEARCH_URL, label="search page")
-                    logged_sleep(5)
-                    wait_for_cloudflare(page)
-                    continue
-                else:
-                    resume_state = None
-                    kw_idx += 1
-                    # Non-crash error — try to navigate back to search
-                    try:
-                        _goto_with_retries(
-                            page, SEARCH_URL, label="search page recovery", attempts=2
-                        )
-                        logged_sleep(3)
-                        wait_for_cloudflare(page)
-                    except Exception:
-                        pass
-
-    finally:
-        safe_shutdown(
-            browser=browser, pw=pw, chrome_proc=chrome_proc, ignore_sigint=True
-        )
-        sync_excel_back_to_onedrive()
-
-    print("\n" + "=" * 60)
-    print("Crawling complete.")
-    print(f"  Projects processed: {total_processed}")
-    print(f"  TOR downloaded:     {total_tor_downloaded}")
-    print(f"  Excel file: {EXCEL_PATH}")
-    print("=" * 60)
+        main()
+    except StandaloneCrawlerRetiredError as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.stderr.flush()
+        return STANDALONE_CRAWLER_RETIRED_EXIT_CODE
 
 
 if __name__ == "__main__":
-    _args = parse_cli_args()
-    main(profile=_args.profile)
+    raise SystemExit(run_cli())
