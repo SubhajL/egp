@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://egp.local/schemas/di03_population.v1.schema.json",
+  "title": "DI-03 Unified Project-Deduplicated Population Record",
+  "description": "Schema for each JSONL line in di03_population.jsonl (schema_version = di03.v1).",
+  "type": "object",
+  "required": [
+    "record_type",
+    "schema_version",
+    "canonical_id",
+    "canonical_fingerprint",
+    "project_number",
+    "aliases",
+    "data_origin",
+    "source_origins",
+    "source_inputs",
+    "project_name",
+    "agency",
+    "purchasing_unit",
+    "keyword",
+    "keywords",
+    "matched_profiles",
+    "assigned_profile",
+    "declared_site_year",
+    "budget_thb",
+    "budget_band",
+    "procurement_method",
+    "procurement_method_code",
+    "procurement_method_source",
+    "source_status_text",
+    "stage_eligibility",
+    "policies",
+    "human_review"
+  ],
+  "properties": {
+    "record_type": { "const": "di03_project" },
+    "schema_version": { "const": "di03.v1" },
+    "canonical_id": { "type": "string" },
+    "canonical_fingerprint": { "type": "string" },
+    "project_number": { "type": ["string", "null"] },
+    "aliases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["alias_type", "alias_value"],
+        "properties": {
+          "alias_type": { "type": "string" },
+          "alias_value": { "type": "string" }
+        }
+      }
+    },
+    "data_origin": {
+      "enum": ["pre_filter_search_row", "post_filter_index", "downloads_only"]
+    },
+    "source_origins": {
+      "type": "array",
+      "items": {
+        "enum": ["pre_filter_search_row", "post_filter_index", "downloads_only"]
+      }
+    },
+    "source_inputs": { "type": "array", "items": { "type": "string" } },
+    "project_name": { "type": ["string", "null"] },
+    "agency": { "type": ["string", "null"] },
+    "purchasing_unit": { "type": ["string", "null"] },
+    "keyword": { "type": ["string", "null"] },
+    "keywords": { "type": "array", "items": { "type": "string" } },
+    "matched_profiles": { "type": "array", "items": { "type": "string" } },
+    "assigned_profile": { "type": "string" },
+    "declared_site_year": { "type": ["integer", "null"] },
+    "budget_thb": { "type": ["number", "null"] },
+    "budget_band": { "type": "string" },
+    "proposal_submission_date": { "type": ["string", "null"] },
+    "procurement_method": { "type": ["string", "null"] },
+    "procurement_method_code": { "type": "string" },
+    "procurement_method_source": {
+      "enum": ["explicit", "inferred_from_project_name", "unknown"]
+    },
+    "source_status_text": { "type": ["string", "null"] },
+    "stage_eligibility": {
+      "type": "object",
+      "required": [
+        "eligible",
+        "outcome",
+        "is_invitation_stage",
+        "is_discoverable_stage",
+        "is_preliminary_pricing"
+      ]
+    },
+    "top_level_artifact_count": { "type": "integer", "minimum": 0 },
+    "total_artifact_occurrence_count": { "type": "integer", "minimum": 0 },
+    "policies": {
+      "type": "object",
+      "required": [
+        "policy_a_current",
+        "policy_b_it_maintenance",
+        "policy_c_all_maintenance_scored",
+        "policy_d_profile_specific"
+      ]
+    },
+    "human_review": {
+      "type": ["object", "null"],
+      "properties": {
+        "business_relevant": { "enum": ["yes", "no", "unsure"] },
+        "business_category": { "type": "string" },
+        "reviewer_notes": { "type": "string" }
+      }
+    }
+  }
+}

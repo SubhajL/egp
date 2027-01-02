@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://egp.local/schemas/di02_eval_metrics.v1.schema.json",
+  "title": "DI-02 Classification Benchmark & Evaluation Metrics",
+  "description": "Schema for di02_eval_metrics.json (schema_version = di02.v1).",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "tool_version",
+    "source_di01_schema_version",
+    "evaluation_mode",
+    "taxonomy",
+    "corpus_counts",
+    "review_queue_summary",
+    "baseline_distributions",
+    "project_artifact_buckets_by_baseline",
+    "baseline_disagreements",
+    "saved_unclassified_coverage",
+    "supervised_evaluation",
+    "regression_fixture_summary",
+    "sanitization_stats"
+  ],
+  "properties": {
+    "schema_version": { "const": "di02.v1" },
+    "tool_version": { "type": "string" },
+    "source_di01_schema_version": { "const": "di01.v1" },
+    "evaluation_mode": { "enum": ["pre_review_baseline", "supervised_evaluation"] },
+    "taxonomy": {
+      "type": "object",
+      "required": ["document_types", "document_phases", "review_statuses"]
+    },
+    "corpus_counts": {
+      "type": "object",
+      "required": [
+        "projects",
+        "artifact_occurrences",
+        "hashed_occurrences",
+        "unhashed_occurrences",
+        "unique_sha256_contents",
+        "deduplication_reduction_ratio"
+      ]
+    },
+    "review_queue_summary": {
+      "type": "object",
+      "required": [
+        "total_unique_contents",
+        "in_priority_review_sample_count",
+        "stratified_sample_per_class",
+        "counts_by_priority_bucket",
+        "priority_sample_by_bucket"
+      ]
+    },
+    "baseline_distributions": {
+      "type": "object",
+      "required": ["deduplicated_unique_content", "all_occurrences"]
+    },
+    "project_artifact_buckets_by_baseline": { "type": "object" },
+    "baseline_disagreements": {
+      "type": "object",
+      "required": ["b1_vs_b2", "b2_vs_b3", "b1_vs_b3"]
+    },
+    "saved_unclassified_coverage": {
+      "type": "object",
+      "required": [
+        "unique_content_saved_unclassified_count",
+        "occurrence_saved_unclassified_count",
+        "generic_zips_promoted_unique_count",
+        "generic_zips_saved_unclassified_unique_count",
+        "baseline3_promotion_reasons_unique"
+      ]
+    },
+    "supervised_evaluation": { "type": ["object", "null"] },
+    "regression_fixture_summary": {
+      "type": "object",
+      "required": ["case_count", "covered_categories"]
+    },
+    "sanitization_stats": { "type": "object" }
+  }
+}

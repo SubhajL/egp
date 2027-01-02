@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://egp.local/schemas/di02_pr_c3_regression_fixture.v1.schema.json",
+  "title": "DI-02 PR-C3 Sanitized Regression Fixture",
+  "description": "Anonymized, metadata-only regression fixture JSON for PR-C3 document classification & saved_unclassified contracts.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "fixture_type",
+    "tool_version",
+    "contains_raw_bytes",
+    "contains_pii",
+    "taxonomy",
+    "case_count",
+    "covered_categories",
+    "cases"
+  ],
+  "properties": {
+    "schema_version": { "const": "di02.v1" },
+    "fixture_type": { "const": "pr_c3_regression_fixture" },
+    "tool_version": { "type": "string" },
+    "contains_raw_bytes": { "const": false },
+    "contains_pii": { "const": false },
+    "taxonomy": {
+      "type": "object",
+      "required": ["document_types", "document_phases", "candidate_states"]
+    },
+    "case_count": { "type": "integer", "minimum": 1 },
+    "covered_categories": { "type": "array", "items": { "type": "string" } },
+    "cases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "fixture_id",
+          "category",
+          "origin",
+          "ground_truth_source",
+          "input",
+          "observed_baselines",
+          "expected_c3_contract"
+        ],
+        "properties": {
+          "fixture_id": { "type": "string" },
+          "category": { "type": "string" },
+          "origin": {
+            "enum": ["derived_from_bundle_anonymized", "canonical_synthetic_edge_case"]
+          },
+          "ground_truth_source": {
+            "enum": ["human_reviewed", "proposed_c3_contract"]
+          },
+          "input": { "type": "object" },
+          "observed_baselines": { "type": "object" },
+          "expected_c3_contract": {
+            "type": "object",
+            "required": [
+              "document_type",
+              "document_phase",
+              "class_label",
+              "saved_unclassified",
+              "must_not_be_tor_final",
+              "rationale"
+            ]
+          }
+        }
+      }
+    }
+  }
+}
