@@ -335,3 +335,67 @@ def require_internal_worker_token(request: Request) -> None:
         raise HTTPException(status_code=401, detail="missing internal worker token")
     if not hmac.compare_digest(provided_token, configured_token):
         raise HTTPException(status_code=403, detail="invalid internal worker token")
+
+
+def _is_strict_ascii_bearer_token(value: str) -> bool:
+    if not value:
+        return False
+    return all(0x21 <= ord(ch) <= 0x7E and ch != "," for ch in value)
+
+
+def validate_metrics_scrape_authorization(
+    request: Request,
+) -> tuple[int, str] | None:
+    """Validate dedicated Bearer monitoring token for ``/metrics`` scrapes.
+
+    Returns ``None`` when authorized, or ``(status_code, detail)`` for direct
+    ``JSONResponse`` returns from middleware without raising ``HTTPException``.
+    Rejects missing/unconfigured tokens (503), missing/duplicate/comma-folded/
+    non-ASCII/Unicode-whitespace/malformed ``Authorization`` headers (401), and
+    wrong tokens or customer JWTs (403).
+    """
+
+    configured_token = getattr(request.app.state, "metrics_scrape_token", None)
+    if (
+        not isinstance(configured_token, str)
+        or not _is_strict_ascii_bearer_token(configured_token)
+    ):
+        return 503, "metrics scrape auth not configured"
+
+    auth_values = request.headers.getlist("authorization")
+    if not auth_values:
+        return 401, "missing metrics scrape bearer token"
+    if len(auth_values) > 1:
+        return 401, "invalid metrics scrape bearer token"
+
+    raw_header = auth_values[0]
+    if not raw_header.isascii() or "," in raw_header or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_header
+    ):
+        return 401, "invalid metrics scrape bearer token"
+
+    # Strict single ASCII-space separator (rejects tabs, NBSP, multiple spaces)
+    trimmed = raw_header.strip(" ")
+    scheme, sep, provided_token = trimmed.partition(" ")
+    if (
+        sep != " "
+        or scheme.lower() != "bearer"
+        or not _is_strict_ascii_bearer_token(provided_token)
+    ):
+        return 401, "invalid metrics scrape bearer token"
+
+    if not hmac.compare_digest(
+        provided_token.encode("ascii"),
+        configured_token.encode("ascii"),
+    ):
+        return 403, "invalid metrics scrape token"
+    return None
+
+
+def require_metrics_scrape_token(request: Request) -> None:
+    """Route-level defense-in-depth guard enforcing ``EGP_METRICS_SCRAPE_TOKEN``."""
+
+    error = validate_metrics_scrape_authorization(request)
+    if error is not None:
+        status_code, detail = error
+        raise HTTPException(status_code=status_code, detail=detail)

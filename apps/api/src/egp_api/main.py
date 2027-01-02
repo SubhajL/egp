@@ -10,6 +10,7 @@ from fastapi import FastAPI
 
 from egp_observability.metrics import instrument_fastapi_app
 
+from egp_api.auth import require_metrics_scrape_token
 from egp_api.bootstrap.background import (
     build_lifespan,
     discovery_dispatch_loop_enabled_for_database_url as _discovery_dispatch_loop_enabled_for_database_url,
@@ -35,6 +36,7 @@ from egp_api.services.discovery_worker_dispatcher import (
     DISCOVER_WORKER_TIMEOUT_SECONDS as _DISCOVER_WORKER_TIMEOUT_SECONDS,
     SubprocessDiscoveryDispatcher,
 )
+from egp_api.services.executor_drain_health import COMPATIBILITY_GAUGE_NAMES
 from egp_api.services.google_drive import (
     GoogleDriveOAuthConfig,
 )
@@ -160,7 +162,10 @@ def create_app(
     payment_callback_secret: str | None = None,
     web_allowed_origins: list[str] | None = None,
     internal_worker_token: str | None = None,
+    metrics_scrape_token: str | None = None,
     background_runtime_mode: BackgroundRuntimeMode | str | None = None,
+    expected_executor_topology: str | None = None,
+    crawler_agent_id: str | None = None,
     bootstrap_schema: bool = False,
     public_signup_enabled: bool | str | None = None,
     pilot_exposure_mode: str | None = None,
@@ -193,6 +198,7 @@ def create_app(
         onedrive_oauth_config=onedrive_oauth_config,
         onedrive_client=onedrive_client,
         internal_worker_token=internal_worker_token,
+        metrics_scrape_token=metrics_scrape_token,
         bootstrap_schema=bootstrap_schema,
     )
     resolved_background_runtime_mode = validate_background_runtime_topology(
@@ -231,11 +237,18 @@ def create_app(
         pilot_exposure_mode=pilot_exposure_mode,
         pilot_allowed_tenant_ids=pilot_allowed_tenant_ids,
         pilot_invited_user_emails=pilot_invited_user_emails,
+        expected_executor_topology=expected_executor_topology,
+        crawler_agent_id=crawler_agent_id,
     )
     configure_http_pipeline(
         app=app,
         resolved_web_allowed_origins=resolved_web_allowed_origins,
         resolved_web_allow_origin_regex=resolved_web_allow_origin_regex,
     )
-    instrument_fastapi_app(app)
+    instrument_fastapi_app(
+        app,
+        extra_collectors=(app.state.executor_drain_health_collector,),
+        suppressed_process_metric_names=COMPATIBILITY_GAUGE_NAMES,
+        auth_guard=require_metrics_scrape_token,
+    )
     return app

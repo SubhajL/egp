@@ -1726,3 +1726,143 @@ def test_qcheck_hardening_regressions(
 
     monkeypatch.setattr(oracles.urllib.request.OpenerDirector, "open", _boom_open)
     assert oracles.check_api_live("http://127.0.0.1:8000/live").status == "FAIL"
+
+
+def test_bt9_metrics_token_isolated_to_api_metrics_and_scrubbed_from_child_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.launch_gate_oracles as oracles
+
+    secret_token = "metrics-scrape-secret-isolation-token-9876543210"
+    token_file = tmp_path / "metrics.token"
+    token_file.write_text(f"{secret_token}\n", encoding="utf-8")
+
+    # 1. Both shell wrapper and python CLI reject --metrics-token on argv (exit 2)
+    for bad_flag in (["--metrics-token", secret_token], [f"--metrics-token={secret_token}"]):
+        p_sh = subprocess.run(
+            ["bash", str(SCRIPT_PATH), *bad_flag],
+            capture_output=True,
+            text=True,
+        )
+        assert p_sh.returncode == 2
+        assert "--metrics-token" in p_sh.stderr
+        assert secret_token not in p_sh.stdout
+        assert secret_token not in p_sh.stderr
+
+        p_py = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts/launch_gate_oracles.py"), *bad_flag],
+            capture_output=True,
+            text=True,
+        )
+        assert p_py.returncode == 2
+
+    # 2. _scrubbed_child_env strips EGP_METRICS_SCRAPE_TOKEN and *_METRICS_TOKEN / *_SCRAPE_TOKEN
+    monkeypatch.setenv("EGP_METRICS_SCRAPE_TOKEN", secret_token)
+    monkeypatch.setenv("CUSTOM_METRICS_TOKEN", "custom-secret-1")
+    monkeypatch.setenv("ALT_SCRAPE_TOKEN", "custom-secret-2")
+    scrubbed = oracles._scrubbed_child_env()
+    assert "EGP_METRICS_SCRAPE_TOKEN" not in scrubbed
+    assert "CUSTOM_METRICS_TOKEN" not in scrubbed
+    assert "ALT_SCRAPE_TOKEN" not in scrubbed
+
+    # 3. Separate API & worker stub servers: Bearer token sent ONLY to API metrics_url,
+    # NEVER to worker_metrics_url, and NEVER echoed in stdout/stderr.
+    api_auth_seen: list[str | None] = []
+    worker_auth_seen: list[str | None] = []
+
+    class _AuthRecordingHandler(http.server.BaseHTTPRequestHandler):
+        auth_log: list[str | None] = []
+        expected_token: str | None = None
+        body_bytes: bytes = b""
+
+        def do_GET(self) -> None:  # noqa: N802
+            auth = self.headers.get("Authorization")
+            self.auth_log.append(auth)
+            if self.path == "/live":
+                payload = json.dumps({"status": "ok"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path == "/ready":
+                payload = json.dumps({"status": "ready"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path == "/metrics":
+                if self.expected_token is not None:
+                    if auth != f"Bearer {self.expected_token}":
+                        self.send_response(403)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(b'{"detail":"forbidden"}')
+                        return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4")
+                self.end_headers()
+                self.wfile.write(self.body_bytes)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    class _ApiHandler(_AuthRecordingHandler):
+        auth_log = api_auth_seen
+        expected_token = secret_token
+        body_bytes = _render_api_metrics().encode("utf-8")
+
+    class _WorkerHandler(_AuthRecordingHandler):
+        auth_log = worker_auth_seen
+        expected_token = None
+        body_bytes = _render_worker_metrics().encode("utf-8")
+
+    api_srv = socketserver.TCPServer(("127.0.0.1", 0), _ApiHandler)
+    worker_srv = socketserver.TCPServer(("127.0.0.1", 0), _WorkerHandler)
+    api_thread = threading.Thread(target=api_srv.serve_forever, daemon=True)
+    worker_thread = threading.Thread(target=worker_srv.serve_forever, daemon=True)
+    api_thread.start()
+    worker_thread.start()
+    try:
+        api_port = api_srv.server_address[1]
+        worker_port = worker_srv.server_address[1]
+        p = subprocess.run(
+            [
+                "bash",
+                str(SCRIPT_PATH),
+                "--api-url",
+                f"http://127.0.0.1:{api_port}",
+                "--metrics-token-file",
+                str(token_file),
+                "--worker-metrics-url",
+                f"http://127.0.0.1:{worker_port}/metrics",
+                "--json",
+            ],
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(tmp_path),
+                "EGP_BROWSER_PROFILE_ROOT": str(tmp_path / "missing"),
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert p.returncode == 1  # missing DB/evidence, but metrics gates ran
+        assert secret_token not in p.stdout
+        assert secret_token not in p.stderr
+        parsed_out = json.loads(p.stdout)
+        gate_map = {g["gate_id"]: g["status"] for g in parsed_out["gates"]}
+        assert gate_map["api_metrics"] == "PASS"
+        assert f"Bearer {secret_token}" in api_auth_seen
+        assert worker_auth_seen == [None], (
+            f"worker_metrics_url must never receive API metrics token, saw {worker_auth_seen}"
+        )
+    finally:
+        api_srv.shutdown()
+        worker_srv.shutdown()
+        api_srv.server_close()
+        worker_srv.server_close()

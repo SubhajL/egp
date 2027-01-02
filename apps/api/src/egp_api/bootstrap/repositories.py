@@ -21,6 +21,7 @@ from egp_api.config import (
     get_jwt_audience,
     get_jwt_clock_skew_seconds,
     get_jwt_issuer,
+    get_metrics_scrape_token,
     get_onedrive_client_id,
     get_onedrive_client_secret,
     get_onedrive_redirect_uri,
@@ -71,6 +72,9 @@ from egp_db.repositories.recrawl_request_repo import create_recrawl_request_repo
 from egp_db.repositories.run_repo import create_run_repository
 from egp_db.repositories.support_repo import create_support_repository
 from egp_db.repositories.tenant_entitlement_repo import create_tenant_entitlement_repository
+from egp_db.repositories.webhook_heartbeat_repo import (
+    create_webhook_heartbeat_repository,
+)
 from egp_db.tenant_storage_resolver import TenantArtifactStoreResolver
 
 
@@ -85,6 +89,7 @@ class RepositoryBundle:
     resolved_supabase_service_role_key: str | None
     resolved_auth_required: bool
     resolved_internal_worker_token: str | None
+    resolved_metrics_scrape_token: str | None
     resolved_jwt_secret: str | None
     resolved_jwt_validation_policy: JwtValidationPolicy | None
     resolved_storage_credentials_secret: str | None
@@ -117,6 +122,7 @@ class RepositoryBundle:
     line_payment_repository: object
     crawler_runtime_repository: object
     operator_authority_repository: object
+    webhook_heartbeat_repository: object
     managed_artifact_store: object
 
 
@@ -142,12 +148,14 @@ def build_repository_bundle(
     onedrive_oauth_config: OneDriveOAuthConfig | None,
     onedrive_client: object | None,
     internal_worker_token: str | None,
+    metrics_scrape_token: str | None = None,
     bootstrap_schema: bool = False,
 ) -> RepositoryBundle:
     resolved_artifact_root = get_artifact_root(artifact_root)
     resolved_database_url = get_database_url(database_url, artifact_root=resolved_artifact_root)
     resolved_auth_required = get_auth_required(auth_required)
     resolved_internal_worker_token = get_internal_worker_token(internal_worker_token)
+    resolved_metrics_scrape_token = get_metrics_scrape_token(metrics_scrape_token)
     resolved_jwt_secret = get_jwt_secret(jwt_secret)
     if resolved_auth_required and resolved_jwt_secret is None:
         raise RuntimeError("EGP_JWT_SECRET is required when authentication is enabled")
@@ -256,6 +264,7 @@ def build_repository_bundle(
         resolved_supabase_service_role_key=resolved_supabase_service_role_key,
         resolved_auth_required=resolved_auth_required,
         resolved_internal_worker_token=resolved_internal_worker_token,
+        resolved_metrics_scrape_token=resolved_metrics_scrape_token,
         resolved_jwt_secret=resolved_jwt_secret,
         resolved_jwt_validation_policy=resolved_jwt_validation_policy,
         resolved_storage_credentials_secret=resolved_storage_credentials_secret,
@@ -351,6 +360,11 @@ def build_repository_bundle(
             bootstrap_schema=bootstrap_schema,
         ),
         operator_authority_repository=create_operator_authority_repository(
+            database_url=resolved_database_url,
+            engine=shared_engine,
+            bootstrap_schema=bootstrap_schema,
+        ),
+        webhook_heartbeat_repository=create_webhook_heartbeat_repository(
             database_url=resolved_database_url,
             engine=shared_engine,
             bootstrap_schema=bootstrap_schema,

@@ -23,6 +23,18 @@ from egp_shared_types.enums import NotificationType
 
 
 @dataclass(frozen=True, slots=True)
+class WebhookDeliveryBatchSummary:
+    claimed: int = 0
+    delivered: int = 0
+    retried: int = 0
+    failed: int = 0
+
+    @property
+    def processed_count(self) -> int:
+        return self.delivered + self.retried + self.failed
+
+
+@dataclass(frozen=True, slots=True)
 class WebhookTransportResult:
     status_code: int
     body: str | None = None
@@ -252,15 +264,32 @@ class WebhookDeliveryProcessor:
         self._monotonic = monotonic
 
     def process_pending(self, *, limit: int | None = None) -> int:
+        return self.process_pending_with_summary(limit=limit).processed_count
+
+    def process_pending_with_summary(
+        self, *, limit: int | None = None
+    ) -> WebhookDeliveryBatchSummary:
         deliveries = self._repository.claim_pending_webhook_deliveries(
             limit=self._claim_limit if limit is None else max(1, int(limit)),
             stale_after_seconds=self._claim_stale_after_seconds,
         )
-        processed_count = 0
+        delivered = 0
+        retried = 0
+        failed = 0
         for delivery in deliveries:
-            self.process_delivery(delivery=delivery)
-            processed_count += 1
-        return processed_count
+            result = self.process_delivery(delivery=delivery)
+            if result.delivery_status == "delivered":
+                delivered += 1
+            elif result.delivery_status == "pending":
+                retried += 1
+            else:
+                failed += 1
+        return WebhookDeliveryBatchSummary(
+            claimed=len(deliveries),
+            delivered=delivered,
+            retried=retried,
+            failed=failed,
+        )
 
     def process_delivery(
         self, *, delivery: WebhookDeliveryRecord

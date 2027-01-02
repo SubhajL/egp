@@ -28,7 +28,13 @@ from egp_api.config import (
     get_discovery_lease_seconds,
     get_discovery_worker_count,
     get_crawler_agent_inbox_stale_after_seconds,
+    get_crawler_agent_id,
     get_crawler_heartbeat_stale_after_seconds,
+    get_crawl_run_stale_after_seconds,
+    get_executor_work_stall_after_seconds,
+    get_expected_executor_topology,
+    get_metrics_collector_timeout_seconds,
+    get_webhook_executor_stale_after_seconds,
     get_promptpay_proxy_id,
     get_opn_public_key,
     get_opn_secret_key,
@@ -50,6 +56,10 @@ from egp_api.services.dashboard_service import DashboardService
 from egp_api.services.discovery_dispatch import DiscoveryDispatchProcessor
 from egp_api.services.discovery_dispatch import DiscoveryDispatcher
 from egp_api.services.export_service import ExportService
+from egp_api.services.executor_drain_health import (
+    ExecutorDrainHealthCollector,
+    resolve_executor_topology_contract,
+)
 from egp_api.services.line_integration import HttpLineMessagingClient
 from egp_api.services.line_slip_service import LineSlipService
 from egp_api.services.operator_admission_service import OperatorAdmissionService
@@ -97,6 +107,8 @@ def configure_services(
     pilot_exposure_mode: str | None = None,
     pilot_allowed_tenant_ids: list[str] | tuple[str, ...] | frozenset[str] | str | None = None,
     pilot_invited_user_emails: list[str] | tuple[str, ...] | frozenset[str] | str | None = None,
+    expected_executor_topology: str | None = None,
+    crawler_agent_id: str | None = None,
 ) -> None:
     resolved_public_signup_enabled = get_public_signup_enabled(public_signup_enabled)
     resolved_verified_artifact_serving_enforced = get_verified_artifact_serving_enforced()
@@ -356,6 +368,27 @@ def configure_services(
     )
     app.state.auth_required = bundle.resolved_auth_required
     app.state.internal_worker_token = bundle.resolved_internal_worker_token
+    app.state.metrics_scrape_token = bundle.resolved_metrics_scrape_token
+    app.state.webhook_heartbeat_repository = bundle.webhook_heartbeat_repository
+    topology_contract = resolve_executor_topology_contract(
+        configured_profile=get_expected_executor_topology(expected_executor_topology),
+        background_runtime_mode=background_runtime_mode,
+        pilot_exposure_mode=pilot_exposure_policy.mode,
+        expected_discovery_agent_id=get_crawler_agent_id(crawler_agent_id),
+    )
+    app.state.executor_topology_contract = topology_contract
+    app.state.executor_drain_health_collector = ExecutorDrainHealthCollector(
+        database_url=bundle.resolved_database_url,
+        topology_contract=topology_contract,
+        discovery_stale_after_seconds=get_crawler_heartbeat_stale_after_seconds(),
+        inbox_stale_after_seconds=app.state.crawler_agent_inbox_stale_after_seconds,
+        webhook_stale_after_seconds=get_webhook_executor_stale_after_seconds(),
+        work_stall_after_seconds=get_executor_work_stall_after_seconds(),
+        crawl_run_stale_after_seconds=get_crawl_run_stale_after_seconds(),
+        timeout_seconds=get_metrics_collector_timeout_seconds(),
+        pilot_mode=pilot_exposure_policy.is_pilot_mode,
+        sole_allowed_tenant_id=discovery_admission_policy.sole_allowed_tenant_id,
+    )
     app.state.jwt_secret = bundle.resolved_jwt_secret
     app.state.jwt_validation_policy = bundle.resolved_jwt_validation_policy
     app.state.session_cookie_name = bundle.session_cookie_name

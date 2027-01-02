@@ -60,6 +60,7 @@ class CatalogDriftReport:
     mismatched_nullability: tuple[str, ...]
     missing_composite_uniques: tuple[str, ...]
     missing_partial_uniques: tuple[str, ...]
+    unexpected_global_columns: tuple[str, ...] = ()
 
     @property
     def is_clean(self) -> bool:
@@ -74,6 +75,7 @@ class CatalogDriftReport:
                 self.mismatched_nullability,
                 self.missing_composite_uniques,
                 self.missing_partial_uniques,
+                self.unexpected_global_columns,
             )
         )
 
@@ -89,6 +91,7 @@ class CatalogDriftReport:
             "mismatched_nullability": list(self.mismatched_nullability),
             "missing_composite_uniques": list(self.missing_composite_uniques),
             "missing_partial_uniques": list(self.missing_partial_uniques),
+            "unexpected_global_columns": list(self.unexpected_global_columns),
         }
 
 
@@ -300,6 +303,10 @@ def check_catalog_drift(cur: Cursor[Any]) -> CatalogDriftReport:
     }
     missing_columns_list: list[str] = []
     mismatched_nullability_list: list[str] = []
+    unexpected_global_columns_list: list[str] = []
+    live_columns_by_table: dict[str, set[str]] = {}
+    for tbl_name, col_name in live_columns:
+        live_columns_by_table.setdefault(tbl_name, set()).add(col_name)
     for entry in TENANT_TABLE_INVENTORY:
         if entry.table_name not in live_tables:
             continue
@@ -320,6 +327,11 @@ def check_catalog_drift(cur: Cursor[Any]) -> CatalogDriftReport:
                     f"{entry.table_name}.{col_name}: "
                     f"expected_nullable={expected_nullable} actual_nullable={live_columns[col_key]}"
                 )
+        if entry.exact_allowed_columns is not None:
+            allowed_set = set(entry.exact_allowed_columns)
+            actual_cols = live_columns_by_table.get(entry.table_name, set())
+            for extra_col in sorted(actual_cols - allowed_set):
+                unexpected_global_columns_list.append(f"{entry.table_name}.{extra_col}")
 
     # 4. Composite parent UNIQUE constraints
     cur.execute(
@@ -409,6 +421,7 @@ def check_catalog_drift(cur: Cursor[Any]) -> CatalogDriftReport:
         mismatched_nullability=tuple(sorted(mismatched_nullability_list)),
         missing_composite_uniques=tuple(sorted(missing_composite_uniques_list)),
         missing_partial_uniques=tuple(sorted(missing_partial_uniques_list)),
+        unexpected_global_columns=tuple(sorted(unexpected_global_columns_list)),
     )
 
 

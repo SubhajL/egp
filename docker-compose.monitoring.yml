@@ -22,6 +22,8 @@ services:
     volumes:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - egp_prometheus_data:/prometheus
+    secrets:
+      - egp_metrics_token
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -47,3 +49,7 @@ volumes:
     name: egp_prometheus_data
   egp_grafana_data:
     name: egp_grafana_data
+
+secrets:
+  egp_metrics_token:
+    environment: EGP_METRICS_SCRAPE_TOKEN

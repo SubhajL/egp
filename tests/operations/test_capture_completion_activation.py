@@ -119,20 +119,20 @@ def test_t20_capture_completion_capability_passes_live_and_dynamic_future_migrat
     cap = verify_capture_completion_capability(live_manifest, repo_root=REPO_ROOT)
     assert cap["completion_protocol_version"] == "c1-v1"
     assert cap["required_migration"] == "041_capture_completion_receipts.sql"
-    assert cap["latest_migration"] == "043_operator_authority_and_pilot_admission.sql"
+    assert cap["latest_migration"] == "044_webhook_executor_heartbeats.sql"
     assert (
         cap["migrations_manifest_sha256"]
         == live_manifest["migrations"]["manifest_sha256"]
     )
 
-    # Dynamic future migration 044+
-    repo_044 = _clone_minimal_repo(tmp_path / "repo-044")
-    mig_dir = repo_044 / "packages/db/src/migrations"
-    (mig_dir / "044_future_additive.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    # Dynamic future migration 045+
+    repo_045 = _clone_minimal_repo(tmp_path / "repo-045")
+    mig_dir = repo_045 / "packages/db/src/migrations"
+    (mig_dir / "045_future_additive.sql").write_text("SELECT 1;\n", encoding="utf-8")
     (mig_dir / "manifest.sha256").write_text(render_manifest(mig_dir), encoding="utf-8")
-    future_manifest = _generate_manifest_for_repo(repo_044, tmp_path / "bundle-044")
-    cap_044 = verify_capture_completion_capability(future_manifest, repo_root=repo_044)
-    assert cap_044["latest_migration"] == "044_future_additive.sql"
+    future_manifest = _generate_manifest_for_repo(repo_045, tmp_path / "bundle-045")
+    cap_045 = verify_capture_completion_capability(future_manifest, repo_root=repo_045)
+    assert cap_045["latest_migration"] == "045_future_additive.sql"
 
 
 def test_t20_capture_completion_capability_fails_closed_on_tampering(
