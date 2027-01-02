@@ -1,15 +1,22 @@
 """Unit tests for egp_crawler.py — tests pure functions without browser."""
 
+import ast
 from datetime import datetime, date
+import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import socket
+import subprocess
+import sys
+import tempfile
 
 from egp_shared_types.enums import ArtifactBucket, ClosedReason, ProjectState
 from openpyxl import Workbook, load_workbook
+import pytest
 
-import os
-
+import egp_crawler as crawler
 from egp_crawler import (
     DOCS_TO_DOWNLOAD,
     DOWNLOAD_TIMEOUT,
@@ -67,6 +74,58 @@ from egp_crawler import (
     write_project_manifest,
     search_keyword,
 )
+
+
+_ISOLATED_PROFILE_ENV_KEYS = (
+    "EGP_KEYWORDS",
+    "EGP_DOWNLOAD_DIR",
+    "EGP_LOCAL_FALLBACK_DIR",
+    "EGP_EXCEL_PATH",
+    "EGP_TEMP_DOWNLOAD_DIR",
+    "EGP_BROWSER_PROFILE_DIR",
+    "EGP_ENV_FILE",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_crawler_filesystem_globals(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Keep all root tests isolated from OneDrive, home dirs, and shared temp paths."""
+    isolated_root = tmp_path / "_isolated_crawler_env"
+    download_dir = isolated_root / "download"
+    isolated_tmp = isolated_root / "tmp"
+    isolated_tmp.mkdir(parents=True, exist_ok=True)
+    fallback_log_dir = isolated_root / "fallback_log"
+
+    monkeypatch.setattr(tempfile, "tempdir", str(isolated_tmp))
+    monkeypatch.setattr(crawler, "DOWNLOAD_DIR", download_dir)
+    monkeypatch.setattr(crawler, "EXCEL_PATH", download_dir / "project_list.xlsx")
+    monkeypatch.setattr(
+        crawler, "BROWSER_PROFILE_DIR", isolated_root / "browser_profile"
+    )
+    monkeypatch.setattr(crawler, "TEMP_DOWNLOAD_DIR", isolated_root / "temp_downloads")
+    monkeypatch.setattr(crawler, "LOCAL_FALLBACK_DIR", isolated_root / "local_fallback")
+    monkeypatch.setattr(crawler, "_ONEDRIVE_EXCEL_PATH", None)
+    monkeypatch.setattr(crawler, "_USING_LOCAL_EXCEL_FALLBACK", False)
+    monkeypatch.setattr(
+        crawler,
+        "_runtime_log_paths",
+        lambda: [
+            Path(crawler.EXCEL_PATH).with_name(crawler.RUNTIME_LOG_FILENAME),
+            fallback_log_dir / crawler.RUNTIME_LOG_FILENAME,
+        ],
+    )
+
+    saved_env = {key: os.environ.get(key) for key in _ISOLATED_PROFILE_ENV_KEYS}
+    try:
+        yield
+    finally:
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 # ---------------------------------------------------------------------------
@@ -1966,3 +2025,964 @@ class TestNewTabFallback:
                 "timeout": SUBPAGE_DOWNLOAD_TIMEOUT,
             }
         ]
+
+
+# ---------------------------------------------------------------------------
+# D-09 Explicit Retirement Contract (PR-C5)
+# ---------------------------------------------------------------------------
+
+_REPO_ROOT = Path(__file__).resolve().parent
+_BASELINE_EGP_ENV_VARS = frozenset(
+    {
+        "EGP_BROWSER_PROFILE_DIR",
+        "EGP_CDP_PORT",
+        "EGP_CHROME_PATH",
+        "EGP_CLOUDFLARE_RELOAD_RETRIES",
+        "EGP_CLOUDFLARE_TIMEOUT_MS",
+        "EGP_DOWNLOAD_CLICK_RETRIES",
+        "EGP_DOWNLOAD_DIR",
+        "EGP_DOWNLOAD_EVENT_TIMEOUT_MS",
+        "EGP_DOWNLOAD_TIMEOUT_MS",
+        "EGP_ENV_FILE",
+        "EGP_EXCEL_ACCESS_RETRIES",
+        "EGP_EXCEL_ACCESS_RETRY_SECONDS",
+        "EGP_EXCEL_PATH",
+        "EGP_KEYWORDS",
+        "EGP_LOCAL_FALLBACK_DIR",
+        "EGP_MAIN_PAGE_URL",
+        "EGP_MAX_PAGES_PER_KEYWORD",
+        "EGP_NAV_TIMEOUT_MS",
+        "EGP_SEARCH_PAGE_RECOVERY_RETRIES",
+        "EGP_SEARCH_URL",
+        "EGP_SUBPAGE_DOWNLOAD_TIMEOUT_MS",
+        "EGP_TEMP_DOWNLOAD_DIR",
+    }
+)
+
+
+def _create_sentinel_workbook(path: Path) -> tuple[str, int]:
+    """Write a valid openpyxl sentinel workbook and return (sha256_hex, mtime_ns)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb = Workbook()
+    ws = wb.active
+    ws.append(EXCEL_HEADERS)
+    ws.append(
+        [
+            "2027-01-01",
+            "Sentinel Project",
+            "Sentinel Org",
+            "69010000001",
+            "1,000,000",
+            "2027-01-15",
+            "วิเคราะห์ข้อมูล",
+            "No",
+            "No",
+            "Sentinel Project",
+            ProjectState.OPEN_INVITATION.value,
+            "",
+            ArtifactBucket.NO_ARTIFACT_EVIDENCE.value,
+        ]
+    )
+    wb.save(path)
+    wb.close()
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return digest, path.stat().st_mtime_ns
+
+
+def _snapshot_tree(root: Path) -> set[str]:
+    return {str(p.relative_to(root)) for p in root.rglob("*")}
+
+
+def _make_tripwire(calls: list[str], name: str):
+    def _trip(*args, **kwargs):
+        calls.append(name)
+        raise AssertionError(f"Prohibited side effect invoked: {name}")
+
+    return _trip
+
+
+class _ExplodingObject:
+    def __init__(self, label: str) -> None:
+        object.__setattr__(self, "_label", label)
+        object.__setattr__(self, "accesses", [])
+
+    def __getattr__(self, name: str):
+        accesses = object.__getattribute__(self, "accesses")
+        label = object.__getattribute__(self, "_label")
+        accesses.append(name)
+        raise AssertionError(f"Unexpected attribute access on {label}: {name}")
+
+
+def _build_clean_subprocess_env(
+    *,
+    home_dir: Path,
+    tmp_dir: Path,
+    excel_path: Path,
+    download_dir: Path,
+    profile_dir: Path,
+    temp_download_dir: Path,
+    fallback_dir: Path,
+    env_file: Path | None = None,
+    pythonpath: Path | None = None,
+) -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HOME": str(home_dir),
+        "TMPDIR": str(tmp_dir),
+        "EGP_CHROME_PATH": str(tmp_dir / "nonexistent_chrome_binary"),
+        "EGP_CDP_PORT": "1",
+        "EGP_EXCEL_PATH": str(excel_path),
+        "EGP_DOWNLOAD_DIR": str(download_dir),
+        "EGP_BROWSER_PROFILE_DIR": str(profile_dir),
+        "EGP_TEMP_DOWNLOAD_DIR": str(temp_download_dir),
+        "EGP_LOCAL_FALLBACK_DIR": str(fallback_dir),
+    }
+    if env_file is not None:
+        env["EGP_ENV_FILE"] = str(env_file)
+    if pythonpath is not None:
+        env["PYTHONPATH"] = str(pythonpath)
+    return env
+
+
+class _MissingRetiredError(Exception):
+    """Sentinel used before StandaloneCrawlerRetiredError exists so RED hits behavioral failures."""
+
+
+def _retired_error_cls() -> type[BaseException]:
+    return getattr(crawler, "StandaloneCrawlerRetiredError", _MissingRetiredError)
+
+
+def test_retired_standalone_rejects_before_browser_or_output_writes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """T1: Programmatic main() fails closed before dotenv, profile, browser, log, or workbook writes."""
+    fixture_dir = tmp_path / "fixture"
+    excel_path = fixture_dir / "project_list.xlsx"
+    excel_sha_before, excel_mtime_before = _create_sentinel_workbook(excel_path)
+    dotenv_path = fixture_dir / ".env"
+    dotenv_path.write_text("RETIREMENT_DOTENV_SENTINEL=1\n", encoding="utf-8")
+
+    download_dir = tmp_path / "download_absent"
+    profile_dir = tmp_path / "profile_absent"
+    temp_dl_dir = tmp_path / "temp_dl_absent"
+    fallback_dir = tmp_path / "fallback_absent"
+    prohibited_dirs = (download_dir, profile_dir, temp_dl_dir, fallback_dir)
+
+    monkeypatch.setattr(crawler, "DOWNLOAD_DIR", download_dir)
+    monkeypatch.setattr(crawler, "EXCEL_PATH", excel_path)
+    monkeypatch.setattr(crawler, "BROWSER_PROFILE_DIR", profile_dir)
+    monkeypatch.setattr(crawler, "TEMP_DOWNLOAD_DIR", temp_dl_dir)
+    monkeypatch.setattr(crawler, "LOCAL_FALLBACK_DIR", fallback_dir)
+    monkeypatch.setattr(crawler, "_ONEDRIVE_EXCEL_PATH", None)
+    monkeypatch.setattr(crawler, "_USING_LOCAL_EXCEL_FALLBACK", False)
+    monkeypatch.setenv("EGP_ENV_FILE", str(dotenv_path))
+    monkeypatch.delenv("RETIREMENT_DOTENV_SENTINEL", raising=False)
+
+    env_before = dict(os.environ)
+    tripwire_calls: list[str] = []
+
+    for attr_name in (
+        "apply_profile_defaults",
+        "load_dotenv_from_default_locations",
+        "load_dotenv_file",
+        "apply_env_config_overrides",
+        "configure_runtime_paths",
+        "load_existing_projects",
+        "load_existing_project_folder_map",
+        "load_existing_project_row_stats",
+        "launch_real_chrome",
+        "connect_playwright_to_chrome",
+        "update_excel",
+        "write_project_manifest",
+        "sync_excel_back_to_onedrive",
+        "_append_runtime_log",
+        "print",
+    ):
+        monkeypatch.setattr(
+            crawler, attr_name, _make_tripwire(tripwire_calls, f"crawler.{attr_name}")
+        )
+
+    import playwright.sync_api as playwright_sync_api
+
+    monkeypatch.setattr(
+        playwright_sync_api,
+        "sync_playwright",
+        _make_tripwire(tripwire_calls, "playwright.sync_api.sync_playwright"),
+    )
+    if hasattr(crawler, "sync_playwright"):
+        monkeypatch.setattr(
+            crawler,
+            "sync_playwright",
+            _make_tripwire(tripwire_calls, "crawler.sync_playwright"),
+        )
+
+    retired_error_cls = _retired_error_cls()
+
+    invocations = [
+        lambda: crawler.main(),
+        lambda: crawler.main(profile="tor"),
+        lambda: crawler.main(profile="toe"),
+        lambda: crawler.main(profile="lue"),
+        lambda: crawler.main(profile=""),
+        lambda: crawler.main(profile="invalid"),
+        lambda: crawler.main(profile="untrusted-caller-profile-sentinel"),
+    ]
+    for invoke in invocations:
+        with pytest.raises(retired_error_cls) as exc_info:
+            invoke()
+        msg = str(exc_info.value)
+        lowered = msg.lower()
+        assert "egp_crawler.main" in msg
+        assert "retired" in lowered
+        assert "not an operational fallback" in lowered
+        assert "python -m egp_worker.main" in msg
+        assert "json" in lowered
+        assert "invalid" not in lowered
+        assert "untrusted-caller-profile-sentinel" not in lowered
+
+    assert hasattr(crawler, "StandaloneCrawlerRetiredError")
+    assert issubclass(crawler.StandaloneCrawlerRetiredError, RuntimeError)
+
+    assert tripwire_calls == []
+    assert dict(os.environ) == env_before
+    for absent_dir in prohibited_dirs:
+        assert not absent_dir.exists()
+    assert list(tmp_path.rglob("egp_crawler_runtime.log")) == []
+    assert hashlib.sha256(excel_path.read_bytes()).hexdigest() == excel_sha_before
+    assert excel_path.stat().st_mtime_ns == excel_mtime_before
+
+
+class TestRetiredStandaloneCrawlHelpers:
+    def test_legacy_positional_crawl_helpers_fail_closed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """T2: Layout-broken crawl/navigation helpers fail closed and drop cells[...] subscripts."""
+        retired_error_cls = _retired_error_cls()
+        page = _ExplodingObject("page")
+        tripwire_calls: list[str] = []
+        monkeypatch.setattr(
+            crawler, "print", _make_tripwire(tripwire_calls, "crawler.print")
+        )
+        monkeypatch.setattr(
+            crawler,
+            "_append_runtime_log",
+            _make_tripwire(tripwire_calls, "crawler._append_runtime_log"),
+        )
+
+        processed_projects = {"seed": False}
+        project_folder_map = {"6901": "seed"}
+        proj_out = tmp_path / "proj_out"
+
+        with pytest.raises(retired_error_cls) as exc_collect:
+            crawler.collect_eligible_project_links(page)
+        assert "egp_crawler.collect_eligible_project_links" in str(exc_collect.value)
+        assert "python -m egp_worker.main" in str(exc_collect.value)
+
+        with pytest.raises(retired_error_cls) as exc_nav:
+            crawler.navigate_to_project_by_row(page, 0)
+        assert "egp_crawler.navigate_to_project_by_row" in str(exc_nav.value)
+        assert "python -m egp_worker.main" in str(exc_nav.value)
+
+        with pytest.raises(retired_error_cls) as exc_proc:
+            crawler._process_one_project(
+                page,
+                0,
+                "preview",
+                "search",
+                processed_projects,
+                proj_out,
+                project_folder_map=project_folder_map,
+                keyword="kw",
+            )
+        assert "egp_crawler._process_one_project" in str(exc_proc.value)
+        assert "python -m egp_worker.main" in str(exc_proc.value)
+
+        assert tripwire_calls == []
+        assert page.accesses == []
+        assert processed_projects == {"seed": False}
+        assert project_folder_map == {"6901": "seed"}
+        assert not proj_out.exists()
+
+        # Scoped AST check: retired crawl/layout functions no longer index cells[...]
+        tree = ast.parse((_REPO_ROOT / "egp_crawler.py").read_text(encoding="utf-8"))
+        funcs = {
+            node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+        }
+        retired_layout_fns = (
+            "collect_eligible_project_links",
+            "navigate_to_project_by_row",
+            "_process_one_project",
+            "main",
+        )
+        for fn_name in retired_layout_fns:
+            fn_node = funcs[fn_name]
+            cell_subscripts = [
+                sub
+                for sub in ast.walk(fn_node)
+                if isinstance(sub, ast.Subscript)
+                and isinstance(sub.value, ast.Name)
+                and sub.value.id == "cells"
+            ]
+            assert cell_subscripts == [], (
+                f"Retired function {fn_name} still contains cells[...] subscripts"
+            )
+
+        # Document-table helpers remain intact
+        assert "_download_one_document" in funcs
+        assert "_download_documents_from_current_view" in funcs
+
+
+class TestRetiredStandaloneBootstrapCallables:
+    def test_standalone_bootstrap_and_sync_callables_fail_closed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """T3: Zero-caller standalone bootstrap/sync callables fail closed with zero side effects."""
+        retired_error_cls = _retired_error_cls()
+        profile_absent = tmp_path / "profile_absent"
+        onedrive_absent = tmp_path / "onedrive_absent" / "project_list.xlsx"
+        monkeypatch.setattr(crawler, "BROWSER_PROFILE_DIR", profile_absent)
+
+        tripwire_calls: list[str] = []
+        monkeypatch.setattr(
+            subprocess, "Popen", _make_tripwire(tripwire_calls, "subprocess.Popen")
+        )
+        for attr_name in (
+            "wait_for_local_tcp_listen",
+            "_can_write_dir",
+            "_safe_copy_file",
+            "_append_runtime_log",
+            "print",
+        ):
+            monkeypatch.setattr(
+                crawler,
+                attr_name,
+                _make_tripwire(tripwire_calls, f"crawler.{attr_name}"),
+            )
+
+        with pytest.raises(retired_error_cls) as exc_cfg:
+            crawler.configure_runtime_paths()
+        assert "egp_crawler.configure_runtime_paths" in str(exc_cfg.value)
+        assert "python -m egp_worker.main" in str(exc_cfg.value)
+
+        for fallback_active in (True, False):
+            monkeypatch.setattr(crawler, "_USING_LOCAL_EXCEL_FALLBACK", fallback_active)
+            monkeypatch.setattr(crawler, "_ONEDRIVE_EXCEL_PATH", onedrive_absent)
+            with pytest.raises(retired_error_cls) as exc_sync:
+                crawler.sync_excel_back_to_onedrive()
+            assert "egp_crawler.sync_excel_back_to_onedrive" in str(exc_sync.value)
+            assert "python -m egp_worker.main" in str(exc_sync.value)
+
+        with pytest.raises(retired_error_cls) as exc_chrome:
+            crawler.launch_real_chrome()
+        assert "egp_crawler.launch_real_chrome" in str(exc_chrome.value)
+        assert "python -m egp_worker.main" in str(exc_chrome.value)
+
+        pw_fake = _ExplodingObject("pw")
+        with pytest.raises(retired_error_cls) as exc_cdp:
+            crawler.connect_playwright_to_chrome(pw_fake)
+        assert "egp_crawler.connect_playwright_to_chrome" in str(exc_cdp.value)
+        assert "python -m egp_worker.main" in str(exc_cdp.value)
+
+        assert tripwire_calls == []
+        assert pw_fake.accesses == []
+        assert not profile_absent.exists()
+        assert not onedrive_absent.parent.exists()
+
+
+class TestStandaloneCliSubprocessGuard:
+    def test_cli_subprocess_matrix_exits_2_with_zero_writes(
+        self, tmp_path: Path
+    ) -> None:
+        """T4: CLI script/module invocations exit 2 on stderr with zero filesystem/dotenv/process writes."""
+        work_cwd = tmp_path / "work_cwd"
+        home_dir = tmp_path / "home"
+        tmp_dir = tmp_path / "tmp"
+        fixture_dir = tmp_path / "fixture"
+        for d in (work_cwd, home_dir, tmp_dir, fixture_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        excel_path = fixture_dir / "project_list.xlsx"
+        excel_sha_before, excel_mtime_before = _create_sentinel_workbook(excel_path)
+        explicit_env_file = fixture_dir / "explicit.env"
+        explicit_env_file.write_text("RETIREMENT_DOTENV_SENTINEL=1\n", encoding="utf-8")
+        (work_cwd / ".env").write_text(
+            "RETIREMENT_DOTENV_SENTINEL=1\n", encoding="utf-8"
+        )
+
+        download_dir = tmp_path / "download_absent"
+        profile_dir = tmp_path / "profile_absent"
+        temp_dl_dir = tmp_path / "temp_dl_absent"
+        fallback_dir = tmp_path / "fallback_absent"
+        tree_before = _snapshot_tree(tmp_path)
+
+        script_path = str(_REPO_ROOT / "egp_crawler.py")
+        matrix: list[tuple[list[str], Path | None, Path | None]] = [
+            ([sys.executable, "-B", script_path], explicit_env_file, None),
+            ([sys.executable, "-B", script_path], None, None),
+            (
+                [sys.executable, "-B", script_path, "--profile", "tor"],
+                explicit_env_file,
+                None,
+            ),
+            (
+                [sys.executable, "-B", script_path, "--profile", "toe"],
+                explicit_env_file,
+                None,
+            ),
+            (
+                [sys.executable, "-B", script_path, "--profile", "lue"],
+                explicit_env_file,
+                None,
+            ),
+            (
+                [sys.executable, "-B", script_path, "--profile", "invalid"],
+                explicit_env_file,
+                None,
+            ),
+            (
+                [sys.executable, "-B", script_path, "--profile"],
+                explicit_env_file,
+                None,
+            ),
+            (
+                [sys.executable, "-B", script_path, "--unknown"],
+                explicit_env_file,
+                None,
+            ),
+            (
+                [sys.executable, "-B", script_path, "--help", "--profile", "tor"],
+                explicit_env_file,
+                None,
+            ),
+            (
+                [sys.executable, "-B", "-m", "egp_crawler", "--profile", "tor"],
+                explicit_env_file,
+                _REPO_ROOT,
+            ),
+        ]
+
+        for cmd, env_file, py_path in matrix:
+            env = _build_clean_subprocess_env(
+                home_dir=home_dir,
+                tmp_dir=tmp_dir,
+                excel_path=excel_path,
+                download_dir=download_dir,
+                profile_dir=profile_dir,
+                temp_download_dir=temp_dl_dir,
+                fallback_dir=fallback_dir,
+                env_file=env_file,
+                pythonpath=py_path,
+            )
+            proc = subprocess.run(
+                cmd,
+                cwd=work_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 2, (
+                f"cmd={cmd!r} rc={proc.returncode} err={proc.stderr!r}"
+            )
+            assert proc.stdout == "", f"cmd={cmd!r} unexpected stdout={proc.stdout!r}"
+            lowered_err = proc.stderr.lower()
+            assert "retired" in lowered_err, f"cmd={cmd!r} stderr={proc.stderr!r}"
+            assert "not an operational fallback" in lowered_err
+            assert "python -m egp_worker.main" in proc.stderr
+            assert "json" in lowered_err
+
+        # Malformed legacy ~user path overrides must not crash import before retirement guidance
+        malformed_script_env = _build_clean_subprocess_env(
+            home_dir=home_dir,
+            tmp_dir=tmp_dir,
+            excel_path=excel_path,
+            download_dir=download_dir,
+            profile_dir=profile_dir,
+            temp_download_dir=temp_dl_dir,
+            fallback_dir=fallback_dir,
+            env_file=explicit_env_file,
+        )
+        malformed_script_env["EGP_TEMP_DOWNLOAD_DIR"] = "~egp_no_such_user_77/download"
+        malformed_script_proc = subprocess.run(
+            [sys.executable, "-B", script_path],
+            cwd=work_cwd,
+            env=malformed_script_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert malformed_script_proc.returncode == 2, malformed_script_proc.stderr
+        assert malformed_script_proc.stdout == ""
+        assert "retired" in malformed_script_proc.stderr.lower()
+        assert "python -m egp_worker.main" in malformed_script_proc.stderr
+
+        malformed_help_env = _build_clean_subprocess_env(
+            home_dir=home_dir,
+            tmp_dir=tmp_dir,
+            excel_path=excel_path,
+            download_dir=download_dir,
+            profile_dir=profile_dir,
+            temp_download_dir=temp_dl_dir,
+            fallback_dir=fallback_dir,
+            pythonpath=_REPO_ROOT,
+        )
+        malformed_help_env["EGP_EXCEL_PATH"] = "~egp_no_such_user_77/a.xlsx"
+        malformed_help_proc = subprocess.run(
+            [sys.executable, "-B", "-m", "egp_crawler", "--help"],
+            cwd=work_cwd,
+            env=malformed_help_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert malformed_help_proc.returncode == 0, malformed_help_proc.stderr
+        assert malformed_help_proc.stderr == ""
+        assert "[RETIRED]" in malformed_help_proc.stdout
+        assert "python -m egp_worker.main" in malformed_help_proc.stdout
+
+        # Audit-hook probe catching transient pathlib/io/builtins writes, mkdir/unlink/rename,
+        # Popen, socket, and tempfile.gettempdir, plus observed executed-source provenance.
+        probe_script = """
+import io, json, os, pathlib, runpy, sys, tempfile
+
+events = []
+observed_crawler_reads = []
+write_flags_mask = (
+    getattr(os, "O_WRONLY", 0)
+    | getattr(os, "O_RDWR", 0)
+    | getattr(os, "O_CREAT", 0)
+    | getattr(os, "O_APPEND", 0)
+    | getattr(os, "O_TRUNC", 0)
+)
+orig_gettempdir = tempfile.gettempdir
+
+def spy_gettempdir(*args, **kwargs):
+    events.append("tempfile.gettempdir")
+    return orig_gettempdir(*args, **kwargs)
+
+def audit_hook(event, args):
+    if event == "open":
+        path, mode, flags = args
+        path_str = os.fspath(path) if isinstance(path, (str, bytes, os.PathLike)) else str(path)
+        if isinstance(path_str, bytes):
+            path_str = path_str.decode("utf-8", errors="replace")
+        is_write_mode = isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
+        is_write_flags = isinstance(flags, int) and bool(flags & write_flags_mask)
+        if is_write_mode or is_write_flags:
+            events.append(f"open:{mode}:{path_str}")
+        elif path_str.endswith("egp_crawler.py"):
+            observed_crawler_reads.append(str(pathlib.Path(path_str).resolve()))
+    elif event in ("os.mkdir", "os.remove", "os.unlink", "os.rename", "subprocess.Popen", "socket.connect"):
+        events.append(f"{event}:{args[0] if args else ''}")
+
+sys.addaudithook(audit_hook)
+tempfile.gettempdir = spy_gettempdir
+
+# Positive control: verify transient pathlib write+unlink is caught by the audit hook.
+control_path = pathlib.Path(sys.argv[2])
+control_path.write_text("control", encoding="utf-8")
+control_path.unlink()
+positive_control_events = list(events)
+events.clear()
+observed_crawler_reads.clear()
+
+script_path = sys.argv[1]
+sys.argv = [script_path, "--profile", "tor"]
+cap_out = io.StringIO()
+cap_err = io.StringIO()
+orig_stdout, orig_stderr = sys.stdout, sys.stderr
+exit_code = None
+try:
+    sys.stdout, sys.stderr = cap_out, cap_err
+    runpy.run_path(script_path, run_name="__main__")
+except SystemExit as exc:
+    exit_code = exc.code
+finally:
+    sys.stdout, sys.stderr = orig_stdout, orig_stderr
+
+print(json.dumps({
+    "exit_code": exit_code,
+    "events": events,
+    "positive_control_events": positive_control_events,
+    "observed_crawler_reads": observed_crawler_reads,
+    "stdout": cap_out.getvalue(),
+    "stderr": cap_err.getvalue(),
+    "sentinel_in_env": "RETIREMENT_DOTENV_SENTINEL" in os.environ,
+}))
+"""
+        probe_env = _build_clean_subprocess_env(
+            home_dir=home_dir,
+            tmp_dir=tmp_dir,
+            excel_path=excel_path,
+            download_dir=download_dir,
+            profile_dir=profile_dir,
+            temp_download_dir=temp_dl_dir,
+            fallback_dir=fallback_dir,
+            env_file=explicit_env_file,
+            pythonpath=_REPO_ROOT,
+        )
+        control_file = tmp_dir / "audit_hook_control.tmp"
+        probe_proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe_script, script_path, str(control_file)],
+            cwd=work_cwd,
+            env=probe_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert probe_proc.returncode == 0, probe_proc.stderr
+        report = json.loads(probe_proc.stdout)
+        assert any(e.startswith("open:") for e in report["positive_control_events"])
+        assert any(
+            e.startswith("os.remove:") for e in report["positive_control_events"]
+        )
+        assert report["exit_code"] == 2
+        assert report["events"] == []
+        assert report["stdout"] == ""
+        assert "retired" in report["stderr"].lower()
+        assert "python -m egp_worker.main" in report["stderr"]
+        assert report["sentinel_in_env"] is False
+        assert (
+            str((_REPO_ROOT / "egp_crawler.py").resolve())
+            in report["observed_crawler_reads"]
+        )
+
+        assert _snapshot_tree(tmp_path) == tree_before
+        assert list(tmp_path.rglob("egp_crawler_runtime.log")) == []
+        assert hashlib.sha256(excel_path.read_bytes()).hexdigest() == excel_sha_before
+        assert excel_path.stat().st_mtime_ns == excel_mtime_before
+
+    def test_cli_help_and_run_cli_in_process_contract(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        """T5: Standalone -h/--help exits 0 with [RETIRED] help; in-process run_cli bypasses shadowed print."""
+        work_cwd = tmp_path / "help_cwd"
+        home_dir = tmp_path / "help_home"
+        tmp_dir = tmp_path / "help_tmp"
+        for d in (work_cwd, home_dir, tmp_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        tree_before = _snapshot_tree(tmp_path)
+
+        env = _build_clean_subprocess_env(
+            home_dir=home_dir,
+            tmp_dir=tmp_dir,
+            excel_path=tmp_path / "absent" / "project_list.xlsx",
+            download_dir=tmp_path / "download_absent",
+            profile_dir=tmp_path / "profile_absent",
+            temp_download_dir=tmp_path / "temp_dl_absent",
+            fallback_dir=tmp_path / "fallback_absent",
+        )
+        script_path = str(_REPO_ROOT / "egp_crawler.py")
+        for encoding_env in (env, {**env, "PYTHONIOENCODING": "ascii"}):
+            for flag in ("-h", "--help"):
+                proc = subprocess.run(
+                    [sys.executable, "-B", script_path, flag],
+                    cwd=work_cwd,
+                    env=encoding_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                assert proc.returncode == 0, proc.stderr
+                assert proc.stderr == ""
+                assert "[RETIRED]" in proc.stdout
+                assert "python -m egp_worker.main" in proc.stdout
+                assert "json" in proc.stdout.lower()
+
+        ascii_reject = subprocess.run(
+            [sys.executable, "-B", script_path, "--profile", "tor"],
+            cwd=work_cwd,
+            env={**env, "PYTHONIOENCODING": "ascii"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert ascii_reject.returncode == 2, ascii_reject.stderr
+        assert ascii_reject.stdout == ""
+        assert "retired" in ascii_reject.stderr.lower()
+        assert "python -m egp_worker.main" in ascii_reject.stderr
+
+        assert _snapshot_tree(tmp_path) == tree_before
+
+        tripwire_calls: list[str] = []
+        monkeypatch.setattr(
+            crawler, "print", _make_tripwire(tripwire_calls, "crawler.print")
+        )
+        monkeypatch.setattr(
+            crawler,
+            "_append_runtime_log",
+            _make_tripwire(tripwire_calls, "crawler._append_runtime_log"),
+        )
+
+        for rejected_argv in (
+            [],
+            ["--profile", "tor"],
+            ["--unknown"],
+            ["--help", "--profile", "tor"],
+        ):
+            rc = crawler.run_cli(rejected_argv)
+            captured = capsys.readouterr()
+            assert rc == 2
+            assert captured.out == ""
+            assert captured.err.isascii()
+            assert "retired" in captured.err.lower()
+            assert "python -m egp_worker.main" in captured.err
+
+        rc_help = crawler.run_cli(["--help"])
+        captured_help = capsys.readouterr()
+        assert rc_help == 0
+        assert captured_help.out.isascii()
+        assert "[RETIRED]" in captured_help.out
+        assert "python -m egp_worker.main" in captured_help.out
+        assert captured_help.err == ""
+        assert tripwire_calls == []
+
+
+class TestStandaloneImportAndBoundaryGuards:
+    def test_fresh_import_is_side_effect_free_and_isolated(
+        self, tmp_path: Path
+    ) -> None:
+        """T6: Fresh import does zero tempdir probes, zero file writes, zero dotenv loads, and drops sync_playwright."""
+        work_cwd = tmp_path / "import_cwd"
+        home_dir = tmp_path / "import_home"
+        tmp_dir = tmp_path / "import_tmp"
+        for d in (work_cwd, home_dir, tmp_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        (work_cwd / ".env").write_text(
+            "RETIREMENT_DOTENV_SENTINEL=1\n", encoding="utf-8"
+        )
+        tree_before = _snapshot_tree(tmp_path)
+
+        probe_script = """
+import json, os, sys, tempfile
+
+events = []
+write_flags_mask = (
+    getattr(os, "O_WRONLY", 0)
+    | getattr(os, "O_RDWR", 0)
+    | getattr(os, "O_CREAT", 0)
+    | getattr(os, "O_APPEND", 0)
+    | getattr(os, "O_TRUNC", 0)
+)
+orig_gettempdir = tempfile.gettempdir
+
+def spy_gettempdir(*args, **kwargs):
+    events.append("tempfile.gettempdir")
+    return orig_gettempdir(*args, **kwargs)
+
+def audit_hook(event, args):
+    if event == "open":
+        path, mode, flags = args
+        path_str = os.fspath(path) if isinstance(path, (str, bytes, os.PathLike)) else str(path)
+        if isinstance(path_str, bytes):
+            path_str = path_str.decode("utf-8", errors="replace")
+        is_write_mode = isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
+        is_write_flags = isinstance(flags, int) and bool(flags & write_flags_mask)
+        if is_write_mode or is_write_flags:
+            events.append(f"open:{mode}:{path_str}")
+    elif event in ("os.mkdir", "os.remove", "os.unlink", "os.rename", "subprocess.Popen", "socket.connect"):
+        events.append(f"{event}:{args[0] if args else ''}")
+
+sys.addaudithook(audit_hook)
+tempfile.gettempdir = spy_gettempdir
+
+env_before = dict(os.environ)
+import egp_crawler
+env_after = dict(os.environ)
+env_diff = {
+    k: (env_before.get(k), env_after.get(k))
+    for k in set(env_before) | set(env_after)
+    if env_before.get(k) != env_after.get(k)
+}
+forbidden_loaded = sorted(
+    name
+    for name in sys.modules
+    if name == "egp_worker"
+    or name.startswith("egp_worker.")
+    or name == "egp_db"
+    or name.startswith("egp_db.")
+    or name == "egp_api"
+    or name.startswith("egp_api.")
+)
+print(json.dumps({
+    "module_file": egp_crawler.__file__,
+    "events": events,
+    "env_diff": env_diff,
+    "forbidden_loaded": forbidden_loaded,
+    "has_sync_playwright": hasattr(egp_crawler, "sync_playwright"),
+    "has_playwright_timeout": hasattr(egp_crawler, "PlaywrightTimeout"),
+    "temp_download_dir_is_none": egp_crawler.TEMP_DOWNLOAD_DIR is None,
+}))
+"""
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "HOME": str(home_dir),
+            "TMPDIR": str(tmp_dir),
+            "PYTHONPATH": str(_REPO_ROOT),
+        }
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe_script],
+            cwd=work_cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        report = json.loads(proc.stdout)
+        assert (
+            Path(report["module_file"]).resolve()
+            == (_REPO_ROOT / "egp_crawler.py").resolve()
+        )
+        assert report["events"] == []
+        assert report["env_diff"] == {}
+        assert report["forbidden_loaded"] == []
+        assert report["has_sync_playwright"] is False
+        assert report["has_playwright_timeout"] is True
+        assert report["temp_download_dir_is_none"] is True
+        assert _snapshot_tree(tmp_path) == tree_before
+
+    def test_runtime_import_env_and_doc_boundaries(self) -> None:
+        """T7: Zero runtime/script imports of egp_crawler, exact 22-var EGP_* baseline, truthful docs."""
+        # 1. Zero runtime/script imports of exact module `egp_crawler`
+        offenders: list[str] = []
+        skip_parts = {".venv", "__pycache__", "node_modules"}
+        for base_name in ("apps", "packages", "scripts"):
+            base_dir = _REPO_ROOT / base_name
+            if not base_dir.exists():
+                continue
+            for py_file in sorted(base_dir.rglob("*.py")):
+                if any(part in skip_parts for part in py_file.parts):
+                    continue
+                tree = ast.parse(py_file.read_text(encoding="utf-8"))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            if alias.name == "egp_crawler" or alias.name.startswith(
+                                "egp_crawler."
+                            ):
+                                offenders.append(
+                                    f"{py_file.relative_to(_REPO_ROOT)}:{node.lineno}"
+                                )
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        if node.module == "egp_crawler" or node.module.startswith(
+                            "egp_crawler."
+                        ):
+                            offenders.append(
+                                f"{py_file.relative_to(_REPO_ROOT)}:{node.lineno}"
+                            )
+        assert offenders == [], f"Unexpected egp_crawler imports: {offenders}"
+
+        # 2. Exact 22-variable EGP_* baseline in egp_crawler.py (zero additions)
+        crawler_tree = ast.parse(
+            (_REPO_ROOT / "egp_crawler.py").read_text(encoding="utf-8")
+        )
+        egp_literals = frozenset(
+            node.value
+            for node in ast.walk(crawler_tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and re.fullmatch(r"EGP_[A-Z0-9_]+", node.value)
+        )
+        assert egp_literals == _BASELINE_EGP_ENV_VARS
+
+        # 3. AGENTS.md and CLAUDE.md accurately reflect D-09 retirement and supported worker route
+        agents_text = (_REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        agents_lower = agents_text.lower()
+        assert "retired" in agents_lower
+        assert "not an operational fallback" in agents_lower
+        assert "python -m egp_worker.main" in agents_text
+        assert "uv sync --frozen --all-packages --all-extras" in agents_text
+        assert "uv run --frozen" in agents_text
+
+        claude_text = (_REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        claude_lower = claude_text.lower()
+        assert "./.venv/bin/python egp_crawler.py --profile tor" not in claude_text
+        assert '"job_type"' not in claude_text
+        assert '"command": "discover"' in claude_text
+        assert "retired" in claude_lower
+        assert "not an operational fallback" in claude_lower
+        assert "python -m egp_worker.main" in claude_text
+        assert "uv sync --frozen --all-packages --all-extras" in claude_text
+        assert "uv run --frozen" in claude_text
+        assert "pytest test_egp_crawler.py" in claude_text
+        assert "Called at the very start of main()" not in (
+            crawler.apply_profile_defaults.__doc__ or ""
+        )
+
+    def test_get_temp_download_dir_lazy_fallback_and_override(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Lazy get_temp_download_dir() fallback, explicit override, and apply_env_config_overrides."""
+        gettempdir_calls: list[str] = []
+        fake_sys_tmp = tmp_path / "sys_tmp"
+
+        def _fake_gettempdir() -> str:
+            gettempdir_calls.append("called")
+            return str(fake_sys_tmp)
+
+        monkeypatch.setattr(tempfile, "gettempdir", _fake_gettempdir)
+        monkeypatch.setattr(crawler, "TEMP_DOWNLOAD_DIR", None)
+        assert crawler.get_temp_download_dir() == fake_sys_tmp / "egp_downloads"
+        assert gettempdir_calls == ["called"]
+
+        explicit_tmp = tmp_path / "explicit_tmp"
+        monkeypatch.setattr(crawler, "TEMP_DOWNLOAD_DIR", explicit_tmp)
+        assert crawler.get_temp_download_dir() == explicit_tmp
+        assert gettempdir_calls == ["called"]
+
+        # apply_env_config_overrides preserves None when unset/blank and sets override when present
+        monkeypatch.setattr(crawler, "TEMP_DOWNLOAD_DIR", None)
+        monkeypatch.delenv("EGP_TEMP_DOWNLOAD_DIR", raising=False)
+        crawler.apply_env_config_overrides()
+        assert crawler.TEMP_DOWNLOAD_DIR is None
+
+        monkeypatch.setenv("EGP_TEMP_DOWNLOAD_DIR", "   ")
+        crawler.apply_env_config_overrides()
+        assert crawler.TEMP_DOWNLOAD_DIR is None
+
+        override_path = tmp_path / "env_override_tmp"
+        monkeypatch.setenv("EGP_TEMP_DOWNLOAD_DIR", str(override_path))
+        crawler.apply_env_config_overrides()
+        assert crawler.TEMP_DOWNLOAD_DIR == override_path
+
+        # Unresolvable ~user path does not crash env_get_path / _env_get_optional_path
+        monkeypatch.setenv("EGP_TEMP_DOWNLOAD_DIR", "~egp_no_such_user_77/dl")
+        assert crawler._env_get_optional_path("EGP_TEMP_DOWNLOAD_DIR") == Path(
+            "~egp_no_such_user_77/dl"
+        )
+        assert crawler.env_get_path("EGP_TEMP_DOWNLOAD_DIR", explicit_tmp) == Path(
+            "~egp_no_such_user_77/dl"
+        )
+
+    def test_autouse_isolation_keeps_tempfiles_and_fallback_logs_in_tmp_path(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Autouse fixture keeps tempfile.gettempdir() and fallback runtime logs inside tmp_path."""
+        assert Path(tempfile.gettempdir()).resolve().is_relative_to(tmp_path.resolve())
+
+        # Force preferred runtime-log destination to fail (parent is a regular file, not a dir)
+        blocker_file = tmp_path / "not_a_dir"
+        blocker_file.write_text("block", encoding="utf-8")
+        monkeypatch.setattr(crawler, "EXCEL_PATH", blocker_file / "project_list.xlsx")
+
+        crawler._append_runtime_log("isolation-fallback-sentinel")
+
+        found_logs = list(tmp_path.rglob(crawler.RUNTIME_LOG_FILENAME))
+        assert len(found_logs) == 1
+        assert "isolation-fallback-sentinel" in found_logs[0].read_text(
+            encoding="utf-8"
+        )
+        assert found_logs[0].resolve().is_relative_to(tmp_path.resolve())
