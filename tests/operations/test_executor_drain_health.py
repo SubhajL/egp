@@ -246,7 +246,9 @@ def test_bt1_metrics_requires_scrape_token_and_caddy_denies_metrics(
         collector_calls += 1
         raise AssertionError("Collector must never run on denied /metrics requests")
 
-    unconfigured_app.state.executor_drain_health_collector._snapshot_loader = _boom_loader
+    unconfigured_app.state.executor_drain_health_collector._snapshot_loader = (
+        _boom_loader
+    )
     unconf_client = TestClient(unconfigured_app)
     r503 = unconf_client.get("/metrics", headers={"Origin": "https://app.example.com"})
     assert r503.status_code == 503
@@ -285,7 +287,10 @@ def test_bt1_metrics_requires_scrape_token_and_caddy_denies_metrics(
     assert "access-control-allow-origin" not in r401_missing.headers
 
     # Non-Bearer / comma-folded / duplicated -> 401
-    assert client.get("/metrics", headers={"Authorization": "Basic abc"}).status_code == 401
+    assert (
+        client.get("/metrics", headers={"Authorization": "Basic abc"}).status_code
+        == 401
+    )
     assert (
         client.get(
             "/metrics",
@@ -334,7 +339,9 @@ def test_bt1_metrics_requires_scrape_token_and_caddy_denies_metrics(
 
     # Wrong token & valid customer JWT -> 403
     assert (
-        client.get("/metrics", headers={"Authorization": "Bearer wrong-token"}).status_code
+        client.get(
+            "/metrics", headers={"Authorization": "Bearer wrong-token"}
+        ).status_code
         == 403
     )
     customer_jwt = mint_machine_jwt(
@@ -344,7 +351,9 @@ def test_bt1_metrics_requires_scrape_token_and_caddy_denies_metrics(
         role="owner",
     )
     assert (
-        client.get("/metrics", headers={"Authorization": f"Bearer {customer_jwt}"}).status_code
+        client.get(
+            "/metrics", headers={"Authorization": f"Bearer {customer_jwt}"}
+        ).status_code
         == 403
     )
 
@@ -355,7 +364,9 @@ def test_bt1_metrics_requires_scrape_token_and_caddy_denies_metrics(
     assert r_opt.headers.get("cache-control") == "no-store"
     assert "access-control-allow-origin" not in r_opt.headers
     assert (
-        client.post("/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}).status_code
+        client.post(
+            "/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}
+        ).status_code
         == 405
     )
 
@@ -372,7 +383,9 @@ def test_bt1_metrics_requires_scrape_token_and_caddy_denies_metrics(
                 "Origin": "https://app.example.com",
             },
         )
-        assert r404.status_code == 404, f"{bad_path} expected 404 got {r404.status_code}"
+        assert r404.status_code == 404, (
+            f"{bad_path} expected 404 got {r404.status_code}"
+        )
         assert "access-control-allow-origin" not in r404.headers
 
     # Zero collector invocations on all denials above
@@ -1019,7 +1032,16 @@ def test_bt5_imbalances_fault_injection_exclusion_and_sql_aggregation_boundary(
             "VALUES "
             "(%s, %s, %s, %s, 'ev-null-next', 'new_project', '{}'::jsonb, 'pending', NULL, NULL), "
             "(%s, %s, %s, %s, 'ev-bad-deliv', 'new_project', '{}'::jsonb, 'delivered', NULL, NULL)",
-            (str(uuid4()), tenant_id, sub_id, notif_id, str(uuid4()), tenant_id, sub_id, notif_id),
+            (
+                str(uuid4()),
+                tenant_id,
+                sub_id,
+                notif_id,
+                str(uuid4()),
+                tenant_id,
+                sub_id,
+                notif_id,
+            ),
         )
         conn.commit()
 
@@ -1082,7 +1104,9 @@ def test_bt5_imbalances_fault_injection_exclusion_and_sql_aggregation_boundary(
         )
     )
     samples = _parse_samples(
-        client.get("/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}).text
+        client.get(
+            "/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}
+        ).text
     )
     assert (
         _sample_value(
@@ -1117,10 +1141,22 @@ def test_bt5_imbalances_fault_injection_exclusion_and_sql_aggregation_boundary(
         )
         == 2.0
     )
-    assert _sample_value(samples, "egp_discovery_durable_active_runs", {"status": "queued"}) == 1.0
-    assert _sample_value(samples, "egp_discovery_durable_active_runs", {"status": "running"}) == 0.0
     assert (
-        _sample_value(samples, "egp_discovery_durable_runs_recent", {"outcome": "succeeded"})
+        _sample_value(
+            samples, "egp_discovery_durable_active_runs", {"status": "queued"}
+        )
+        == 1.0
+    )
+    assert (
+        _sample_value(
+            samples, "egp_discovery_durable_active_runs", {"status": "running"}
+        )
+        == 0.0
+    )
+    assert (
+        _sample_value(
+            samples, "egp_discovery_durable_runs_recent", {"outcome": "succeeded"}
+        )
         == 1.0
     )
 
@@ -1165,7 +1201,9 @@ def test_bt6_container_heartbeat_cannot_mask_stale_native_agent(
         )
     )
     samples = _parse_samples(
-        client.get("/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}).text
+        client.get(
+            "/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}
+        ).text
     )
     _assert_one_hot(
         samples,
@@ -1195,13 +1233,43 @@ def test_bt6_container_heartbeat_cannot_mask_stale_native_agent(
 
     # Symmetric topology + reserved agent-id validation (T1-H2 / T2-M2)
     for kwargs in (
-        dict(configured_profile="embedded_local", background_runtime_mode="external", pilot_exposure_mode="off"),
-        dict(configured_profile="supervised_legacy", background_runtime_mode="embedded", pilot_exposure_mode="off"),
-        dict(configured_profile="supervised_legacy_pilot", background_runtime_mode="external", pilot_exposure_mode="off"),
-        dict(configured_profile="supervised_legacy", background_runtime_mode="external", pilot_exposure_mode="shared_operator_only"),
-        dict(configured_profile="container_local", background_runtime_mode="external", pilot_exposure_mode="isolated_invited"),
-        dict(configured_profile="supervised_legacy", background_runtime_mode="external", pilot_exposure_mode="off", expected_discovery_agent_id="inbox-discovery-executor"),
-        dict(configured_profile="container_local", background_runtime_mode="external", pilot_exposure_mode="off", expected_discovery_agent_id="primary-mac-crawler"),
+        dict(
+            configured_profile="embedded_local",
+            background_runtime_mode="external",
+            pilot_exposure_mode="off",
+        ),
+        dict(
+            configured_profile="supervised_legacy",
+            background_runtime_mode="embedded",
+            pilot_exposure_mode="off",
+        ),
+        dict(
+            configured_profile="supervised_legacy_pilot",
+            background_runtime_mode="external",
+            pilot_exposure_mode="off",
+        ),
+        dict(
+            configured_profile="supervised_legacy",
+            background_runtime_mode="external",
+            pilot_exposure_mode="shared_operator_only",
+        ),
+        dict(
+            configured_profile="container_local",
+            background_runtime_mode="external",
+            pilot_exposure_mode="isolated_invited",
+        ),
+        dict(
+            configured_profile="supervised_legacy",
+            background_runtime_mode="external",
+            pilot_exposure_mode="off",
+            expected_discovery_agent_id="inbox-discovery-executor",
+        ),
+        dict(
+            configured_profile="container_local",
+            background_runtime_mode="external",
+            pilot_exposure_mode="off",
+            expected_discovery_agent_id="primary-mac-crawler",
+        ),
     ):
         with pytest.raises(RuntimeError):
             resolve_executor_topology_contract(**kwargs)
@@ -1258,7 +1326,9 @@ def test_bt7_db_unavailable_bounded_workers_and_end_to_end_deadline(
         )
     )
     samples = _parse_samples(
-        client.get("/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}).text
+        client.get(
+            "/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}
+        ).text
     )
     assert _sample_value(samples, "egp_executor_drain_health_unavailable") == 1.0
     _assert_one_hot(
@@ -1681,7 +1751,11 @@ def test_bt8_explain_plans_real_5000_truncation_and_zero_high_cardinality_leaks(
             FROM discovery_jobs j
             WHERE j.execution_backend = 'legacy' AND j.job_status = 'dispatched'
             """,
-            (now - timedelta(hours=2), now - timedelta(hours=2), now - timedelta(hours=2)),
+            (
+                now - timedelta(hours=2),
+                now - timedelta(hours=2),
+                now - timedelta(hours=2),
+            ),
         )
         cur.execute(
             "INSERT INTO webhook_subscriptions (id, tenant_id, name, url, signing_secret) "
@@ -1779,7 +1853,14 @@ def test_bt8_explain_plans_real_5000_truncation_and_zero_high_cardinality_leaks(
         cur.execute(
             "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
             + SQL_INBOX_IMBALANCE_AGGREGATE.format(p="%s"),
-            (MAX_SCAN_ROWS + 1, MAX_SCAN_ROWS, MAX_SCAN_ROWS + 1, MAX_SCAN_ROWS, MAX_SCAN_ROWS, MAX_SCAN_ROWS),
+            (
+                MAX_SCAN_ROWS + 1,
+                MAX_SCAN_ROWS,
+                MAX_SCAN_ROWS + 1,
+                MAX_SCAN_ROWS,
+                MAX_SCAN_ROWS,
+                MAX_SCAN_ROWS,
+            ),
         )
         imb_plan = cur.fetchone()[0][0]["Plan"]
 
@@ -1796,12 +1877,21 @@ def test_bt8_explain_plans_real_5000_truncation_and_zero_high_cardinality_leaks(
 
         # 3. Verify remaining core aggregate plans execute cleanly
         for sql_tpl, params in (
-            (SQL_DISCOVERY_PENDING_AGGREGATE, (5001, 5000, 0, "", "", now, now, 5000, now, now, now)),
-            (SQL_DISCOVERY_ACTIVE_RUNS_AGGREGATE, (5001, 5000, 5000, now - timedelta(hours=3))),
+            (
+                SQL_DISCOVERY_PENDING_AGGREGATE,
+                (5001, 5000, 0, "", "", now, now, 5000, now, now, now),
+            ),
+            (
+                SQL_DISCOVERY_ACTIVE_RUNS_AGGREGATE,
+                (5001, 5000, 5000, now - timedelta(hours=3)),
+            ),
             (SQL_DISCOVERY_LAST_DISPATCHED_AT, ()),
             (SQL_DISCOVERY_LAST_FAILED_AT, ()),
             (SQL_INBOX_QUEUED_AGGREGATE, (5001, 5000, 5000, now, now, now)),
-            (SQL_WEBHOOK_PENDING_AGGREGATE, (5001, 5000, 5000, now, now, now, now, now, now, now, now)),
+            (
+                SQL_WEBHOOK_PENDING_AGGREGATE,
+                (5001, 5000, 5000, now, now, now, now, now, now, now, now),
+            ),
             (SQL_WEBHOOK_IMBALANCE_AGGREGATE, (5001, 5000, 5000, 5000)),
         ):
             cur.execute(
@@ -1836,7 +1926,9 @@ def test_bt8_explain_plans_real_5000_truncation_and_zero_high_cardinality_leaks(
         background_runtime_mode="external",
     )
     client = TestClient(app)
-    raw = client.get("/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}).text
+    raw = client.get(
+        "/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}
+    ).text
     samples = _parse_samples(raw)
     assert (
         _sample_value(
@@ -1850,7 +1942,9 @@ def test_bt8_explain_plans_real_5000_truncation_and_zero_high_cardinality_leaks(
     # Zero high-cardinality labels & zero tenant/URL leaks anywhere in exposition
     for name, labels, _ in samples:
         forbidden_present = FORBIDDEN_LABEL_KEYS.intersection(labels.keys())
-        assert not forbidden_present, f"Forbidden label(s) {forbidden_present} on {name}"
+        assert not forbidden_present, (
+            f"Forbidden label(s) {forbidden_present} on {name}"
+        )
     assert tenant_id not in raw
     assert profile_id not in raw
     assert secret_url not in raw
@@ -1877,7 +1971,9 @@ def test_bt8_explain_plans_real_5000_truncation_and_zero_high_cardinality_leaks(
         )
         conn.commit()
     samples_agent_flood = _parse_samples(
-        client.get("/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}).text
+        client.get(
+            "/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}
+        ).text
     )
     assert (
         _sample_value(
@@ -1998,7 +2094,9 @@ def test_bt12_populated_043_to_044_pg15_upgrade_and_config_contracts(
     assert "credentials_file: /run/secrets/egp_metrics_token" in prom_text
     assert "scrape_timeout: 10s" in prom_text
 
-    env_text = (REPO_ROOT / "deploy/.env.production.example").read_text(encoding="utf-8")
+    env_text = (REPO_ROOT / "deploy/.env.production.example").read_text(
+        encoding="utf-8"
+    )
     assert "EGP_METRICS_SCRAPE_TOKEN=" in env_text
 
     stage_043 = tmp_path / "migs-043"

@@ -85,7 +85,9 @@ class _RecordingHeartbeatRecorder:
         self.fail_backlog = fail_backlog
         self.records: list[dict[str, object]] = []
 
-    def count_pending_webhook_deliveries(self, *, statement_timeout_ms: int = 2000) -> int:
+    def count_pending_webhook_deliveries(
+        self, *, statement_timeout_ms: int = 2000
+    ) -> int:
         if self.fail_backlog:
             raise RuntimeError("backlog probe failed")
         return self.backlog
@@ -210,7 +212,9 @@ async def test_webhook_executor_loop_writes_stopping_heartbeat_on_clean_exit() -
 
 
 @pytest.mark.asyncio
-async def test_webhook_executor_loop_cancellation_never_writes_running_after_stopping() -> None:
+async def test_webhook_executor_loop_cancellation_never_writes_running_after_stopping() -> (
+    None
+):
     started = threading.Event()
     release = threading.Event()
 
@@ -253,7 +257,9 @@ def test_webhook_executor_processor_id_rejects_invalid_grammar_at_startup() -> N
 
 
 @pytest.mark.asyncio
-async def test_webhook_executor_cancellation_preserves_inflight_error_and_batch_timestamps() -> None:
+async def test_webhook_executor_cancellation_preserves_inflight_error_and_batch_timestamps() -> (
+    None
+):
     from egp_notifications.webhook_delivery import WebhookDeliveryBatchSummary
 
     # Case A: cancelled while in-flight batch raises -> final heartbeat MUST be 'error'
@@ -311,7 +317,9 @@ async def test_webhook_executor_cancellation_preserves_inflight_error_and_batch_
         ) -> WebhookDeliveryBatchSummary:
             started_mix.set()
             release_mix.wait(timeout=3.0)
-            return WebhookDeliveryBatchSummary(claimed=2, delivered=1, retried=1, failed=0)
+            return WebhookDeliveryBatchSummary(
+                claimed=2, delivered=1, retried=1, failed=0
+            )
 
     mix_recorder = _RecordingHeartbeatRecorder(backlog=0)
     task_b = asyncio.create_task(

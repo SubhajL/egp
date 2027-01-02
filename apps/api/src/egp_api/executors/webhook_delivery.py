@@ -46,9 +46,7 @@ def get_webhook_executor_processor_id(override: str | None = None) -> str:
     if not normalized:
         return DEFAULT_WEBHOOK_EXECUTOR_PROCESSOR_ID
     if not SAFE_WEBHOOK_PROCESSOR_ID_RE.fullmatch(normalized):
-        raise RuntimeError(
-            "EGP_WEBHOOK_EXECUTOR_PROCESSOR_ID must match ^[A-Za-z0-9._-]{1,128}$"
-        )
+        raise RuntimeError("EGP_WEBHOOK_EXECUTOR_PROCESSOR_ID must match ^[A-Za-z0-9._-]{1,128}$")
     return normalized
 
 
@@ -149,11 +147,7 @@ def _emit_heartbeat_fail_open(
     backlog_depth = _probe_backlog_fail_open(recorder, resolved_logger=resolved_logger)
 
     def _write() -> None:
-        if (
-            not allow_after_shutdown
-            and shutdown_flag is not None
-            and shutdown_flag.is_set()
-        ):
+        if not allow_after_shutdown and shutdown_flag is not None and shutdown_flag.is_set():
             return
         try:
             recorder.record_webhook_heartbeat(
